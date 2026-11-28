@@ -2,7 +2,11 @@ import { HttpException } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { createServer, connect, Server, Socket } from 'net';
 import { Redis } from 'ioredis';
-import { PasswordService } from './password.service';
+import {
+  PasswordService,
+  RESET_REDIS_MAX_IN_FLIGHT,
+  RESET_UNOWNED_MISS_KEY,
+} from './password.service';
 import { TokenService } from './token.service';
 import { RedisService } from '@/redis/redis.service';
 import {
@@ -69,7 +73,6 @@ d('PasswordService reset attempts against a real Redis', () => {
     );
 
   const counterKey = () => `password-reset:token-failures:${tokenId}`;
-  const UNOWNED_MISS_KEY = 'password-reset:unowned-misses';
   const waitFor = async (condition: () => boolean) => {
     for (let i = 0; i < 600 && !condition(); i++) {
       await new Promise((resolve) => setTimeout(resolve, 10));
@@ -81,6 +84,7 @@ d('PasswordService reset attempts against a real Redis', () => {
   let testNumber = 0;
   let endpoint: ScratchRedisEndpoint;
   let sentinelWritten = false;
+  let unownedMissesPreexisted = true;
 
   const withinDeadline = async <T>(work: Promise<T>, what: string) => {
     let timer: NodeJS.Timeout | undefined;
@@ -139,6 +143,9 @@ d('PasswordService reset attempts against a real Redis', () => {
       connectionName: 'rt-reset-under-test',
     });
     await assertOnScratchDb(client, 'Client under test');
+    await assertOnScratchDb(admin, 'Admin connection');
+    unownedMissesPreexisted =
+      (await admin.exists(RESET_UNOWNED_MISS_KEY)) === 1;
     failWrites = false;
     tokens = new Map([
       [
@@ -199,7 +206,8 @@ d('PasswordService reset attempts against a real Redis', () => {
     client = undefined;
     if (!sentinelWritten) return;
     await assertOnScratchDb(admin, 'Admin connection');
-    await admin.del(counterKey(), UNOWNED_MISS_KEY);
+    await admin.del(counterKey());
+    if (!unownedMissesPreexisted) await admin.del(RESET_UNOWNED_MISS_KEY);
   });
 
   const replyProxy = async () => {
@@ -343,6 +351,28 @@ d('PasswordService reset attempts against a real Redis', () => {
       expect(await reset()).toBe(200);
       expect(tokens.size).toBe(0);
       expect(await admin.exists(counterKey())).toBe(0);
+    } finally {
+      await link.close();
+    }
+  }, 15_000);
+
+  it('keeps at most the in-flight cap of reset commands queued on a client whose replies never arrive', async () => {
+    const link = await replyProxy();
+    try {
+      service = serviceOn(link.client);
+      link.replies = 'dropped';
+      const queued = () =>
+        (link.client as unknown as { commandQueue: { length: number } })
+          .commandQueue.length;
+
+      const statuses = await Promise.all(
+        Array.from({ length: RESET_REDIS_MAX_IN_FLIGHT * 3 }, () =>
+          guessWrong(),
+        ),
+      );
+
+      expect(new Set(statuses)).toEqual(new Set([503]));
+      expect(queued()).toBeLessThanOrEqual(RESET_REDIS_MAX_IN_FLIGHT);
     } finally {
       await link.close();
     }

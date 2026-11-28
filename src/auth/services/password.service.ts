@@ -33,7 +33,8 @@ const RESET_CODE_LIFETIME_HOURS = 24;
 const RESET_CODE_LIFETIME_MS = RESET_CODE_LIFETIME_HOURS * 60 * 60 * 1000;
 const RESET_CODE_MAX_COLLISION_RETRIES = 5;
 const RESET_REDIS_TIMEOUT_MS = 2000;
-const RESET_UNOWNED_MISS_KEY = 'password-reset:unowned-misses';
+export const RESET_REDIS_MAX_IN_FLIGHT = 32;
+export const RESET_UNOWNED_MISS_KEY = 'password-reset:unowned-misses';
 
 const normalizeEmail = (email: string) => email.toLowerCase().trim();
 
@@ -54,11 +55,13 @@ export class PasswordService {
       redis.client,
       RESET_CODE_LIFETIME_MS,
       RESET_REDIS_TIMEOUT_MS,
+      RESET_REDIS_MAX_IN_FLIGHT,
     );
     this.issuances = new ResetAttemptCounter(
       redis.client,
       RESET_COUNTER_WINDOW_MS,
       RESET_REDIS_TIMEOUT_MS,
+      RESET_REDIS_MAX_IN_FLIGHT,
     );
   }
 

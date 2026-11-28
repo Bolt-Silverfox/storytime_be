@@ -24,38 +24,54 @@ export class RedisNotReadyError extends Error {
   }
 }
 
+export class RedisBusyError extends Error {
+  constructor() {
+    super('Too many reset commands awaiting Redis replies');
+    this.name = 'RedisBusyError';
+  }
+}
+
+const inFlightByClient = new WeakMap<Redis, number>();
+
 export class ResetAttemptCounter {
   constructor(
     private readonly client: Redis,
     private readonly windowMs: number,
     private readonly timeoutMs: number,
+    private readonly maxInFlight: number,
   ) {}
 
   async misses(key: string): Promise<number> {
-    this.assertReady();
-    const stored = await withHealthTimeout(
+    const stored = await this.send(() =>
       this.client.eval(READ_MISSES, 1, key, String(this.windowMs)),
-      this.timeoutMs,
     );
     return stored === null ? 0 : this.toCount(stored);
   }
 
   async chargeMiss(key: string): Promise<number> {
-    this.assertReady();
-    const misses = await withHealthTimeout(
+    const misses = await this.send(() =>
       this.client.eval(COUNT_MISS, 1, key, String(this.windowMs)),
-      this.timeoutMs,
     );
     return this.toCount(misses);
   }
 
   async clear(key: string): Promise<void> {
-    this.assertReady();
-    await withHealthTimeout(this.client.del(key), this.timeoutMs);
+    await this.send(() => this.client.del(key));
   }
 
-  private assertReady() {
+  private send<T>(command: () => Promise<T>): Promise<T> {
     if (this.client.status !== 'ready') throw new RedisNotReadyError();
+    const inFlight = inFlightByClient.get(this.client) ?? 0;
+    if (inFlight >= this.maxInFlight) throw new RedisBusyError();
+    inFlightByClient.set(this.client, inFlight + 1);
+    const release = () =>
+      inFlightByClient.set(
+        this.client,
+        (inFlightByClient.get(this.client) ?? 1) - 1,
+      );
+    const reply = command();
+    reply.then(release, release);
+    return withHealthTimeout(reply, this.timeoutMs);
   }
 
   private toCount(value: unknown): number {
