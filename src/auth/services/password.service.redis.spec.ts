@@ -95,6 +95,7 @@ d('PasswordService reset attempts against a real Redis', () => {
   const runId = `${process.pid}-${Date.now()}`;
   const unrelatedKey = `unrelated:${runId}`;
   const clientName = `rt-reset-under-test-${runId}`;
+  const noSelectUser = `rt-reset-noselect-${runId}`;
   const proxyName = `rt-reset-proxy-${runId}`;
   let testNumber = 0;
   let endpoint: ScratchRedisEndpoint;
@@ -165,7 +166,9 @@ d('PasswordService reset attempts against a real Redis', () => {
   afterAll(async () => {
     if (!admin) return;
     try {
-      if (sentinelWritten) await (await scratchAdmin()).del(unrelatedKey);
+      const cleanup = await scratchAdmin();
+      await cleanup.call('ACL', 'DELUSER', noSelectUser);
+      if (sentinelWritten) await cleanup.del(unrelatedKey);
     } finally {
       admin.disconnect();
     }
@@ -347,39 +350,60 @@ d('PasswordService reset attempts against a real Redis', () => {
     }
   });
 
-  it('answers 503 and keeps no count when the reset connection cannot select the scratch database', async () => {
-    const user = `rt-reset-noselect-${runId}`;
+  it('answers 503 and keeps no count on any database when the reset connection cannot select the scratch database', async () => {
     const secret = `rt-${runId}-${Math.random().toString(36).slice(2)}`;
-    await admin.call(
-      'ACL',
-      'SETUSER',
-      user,
-      'reset',
-      'on',
-      `>${secret}`,
-      '~*',
-      '&*',
-      '+@all',
-      '-select',
-    );
-    const restricted = new Redis({
+    let restricted: Redis | undefined;
+    const databaseZero = new Redis({
       ...endpoint,
-      username: user,
-      password: secret,
-      connectionName: clientName,
+      db: 0,
+      lazyConnect: true,
+      commandTimeout: 2000,
+      enableOfflineQueue: false,
+      autoResendUnfulfilledCommands: false,
+      maxRetriesPerRequest: 0,
+      retryStrategy: () => null,
     });
-    restricted.on('error', () => undefined);
     try {
+      await admin.call(
+        'ACL',
+        'SETUSER',
+        noSelectUser,
+        'reset',
+        'on',
+        `>${secret}`,
+        `~${counterKey()}`,
+        '+eval',
+        '+get',
+        '+incr',
+        '+pttl',
+        '+pexpire',
+        '+info',
+        '+ping',
+        '+quit',
+        '+client|setname',
+      );
+      restricted = new Redis({
+        ...endpoint,
+        username: noSelectUser,
+        password: secret,
+        connectionName: clientName,
+      });
+      restricted.on('error', () => undefined);
       service = serviceOn(restricted);
 
       expect(await guessWrong()).toBe(503);
-      expect(await admin.exists(counterKey())).toBe(0);
       expect(tokens.size).toBe(1);
+      expect(await admin.exists(counterKey())).toBe(0);
+      await withinDeadline(databaseZero.connect(), 'Database 0 reader');
+      const info = String(await databaseZero.call('CLIENT', 'INFO'));
+      expect(/(?:^| )db=(\d+)/.exec(info)?.[1]).toBe('0');
+      expect(await databaseZero.exists(counterKey())).toBe(0);
     } finally {
       await Promise.all(started.map(shutDown));
       started = [];
-      restricted.disconnect();
-      await admin.call('ACL', 'DELUSER', user);
+      restricted?.disconnect();
+      databaseZero.disconnect();
+      await (await scratchAdmin()).call('ACL', 'DELUSER', noSelectUser);
     }
   });
 
@@ -473,7 +497,7 @@ d('PasswordService reset attempts against a real Redis', () => {
     }
   }, 15_000);
 
-  it('keeps at most the in-flight cap of reset commands queued on a client whose replies never arrive', async () => {
+  it('fills the in-flight cap with reset commands on a client whose replies never arrive and sends nothing more while it is full', async () => {
     const link = await replyProxy();
     try {
       service = serviceOn(link.client);
@@ -481,16 +505,24 @@ d('PasswordService reset attempts against a real Redis', () => {
       link.replies = 'dropped';
       const before = link.evalsSent;
 
-      const statuses = await Promise.all(
-        Array.from({ length: RESET_REDIS_MAX_IN_FLIGHT * 3 }, () =>
+      const admitted = Array.from({ length: RESET_REDIS_MAX_IN_FLIGHT }, () =>
+        guessWrong(),
+      );
+      await waitFor(
+        () => link.evalsSent - before === RESET_REDIS_MAX_IN_FLIGHT,
+      );
+      expect(link.evalsSent - before).toBe(RESET_REDIS_MAX_IN_FLIGHT);
+
+      const refused = await Promise.all(
+        Array.from({ length: RESET_REDIS_MAX_IN_FLIGHT * 2 }, () =>
           guessWrong(),
         ),
       );
+      expect(new Set(refused)).toEqual(new Set([503]));
+      expect(link.evalsSent - before).toBe(RESET_REDIS_MAX_IN_FLIGHT);
 
-      expect(new Set(statuses)).toEqual(new Set([503]));
-      expect(link.evalsSent - before).toBeLessThanOrEqual(
-        RESET_REDIS_MAX_IN_FLIGHT,
-      );
+      expect(new Set(await Promise.all(admitted))).toEqual(new Set([503]));
+      expect(link.evalsSent - before).toBe(RESET_REDIS_MAX_IN_FLIGHT);
     } finally {
       await link.close();
     }
@@ -542,9 +574,11 @@ d('PasswordService reset attempts against a real Redis', () => {
     await waitFor(async () =>
       (await resetConnections(clientName)).some((c) => c.id !== killed.id),
     );
-    const [replacement] = await resetConnections(clientName);
-    expect(replacement.id).not.toBe(killed.id);
-    expect(replacement.db).toBe(String(endpoint.db));
+    const replacements = (await resetConnections(clientName)).filter(
+      (c) => c.id !== killed.id,
+    );
+    expect(replacements).toHaveLength(1);
+    expect(replacements[0].db).toBe(String(endpoint.db));
     expect(await reset()).toBe(200);
     expect(tokens.size).toBe(0);
     expect(await admin.exists(counterKey())).toBe(0);
@@ -567,8 +601,11 @@ d('PasswordService reset attempts against a real Redis', () => {
       await waitFor(async () =>
         (await resetConnections(proxyName)).some((c) => c.id !== dropped.id),
       );
-      const [replacement] = await resetConnections(proxyName);
-      expect(replacement.db).toBe(String(endpoint.db));
+      const replacements = (await resetConnections(proxyName)).filter(
+        (c) => c.id !== dropped.id,
+      );
+      expect(replacements).toHaveLength(1);
+      expect(replacements[0].db).toBe(String(endpoint.db));
 
       expect(await admin.get(key)).toBe('4');
       expect(await reset()).toBe(200);

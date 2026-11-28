@@ -26,6 +26,7 @@ import { AppEvents } from '@/shared/events';
 import { Role, OnboardingStatus, Prisma } from '@prisma/client';
 import { RedisService } from '@/redis/redis.service';
 import { FakeRedisClient, FakeReply } from '@/shared/testing/fake-redis';
+import { READ_MISSES } from './reset-attempt-counter';
 
 jest.mock('bcryptjs', () => ({
   compare: jest.fn(),
@@ -1531,35 +1532,108 @@ describe('PasswordService', () => {
         errorSpy.mockRestore();
       });
 
-      it('bounds a burst that read the counter before its misses landed: the valid code in the burst still resets and every miss is counted', async () => {
-        stubActiveToken();
+      const mixedBurst = async (
+        order: 'reset-claims-first' | 'misses-burn-first',
+      ) => {
+        let live = true;
+        const events: string[] = [];
+        authRepository.findTokensByUserEmail.mockImplementation(() =>
+          Promise.resolve(
+            live ? [makeToken({ type: TokenType.PASSWORD_RESET })] : [],
+          ),
+        );
         fakeRedis.seed('password-reset:token-failures:token-1', 4);
         tokenService.hashToken.mockImplementation((code) => `h:${code}`);
         authRepository.findTokenByHashedToken.mockImplementation((hash) =>
-          Promise.resolve(hash === 'h:raw-reset-token' ? mockResetToken : null),
+          Promise.resolve(
+            live && hash === 'h:raw-reset-token' ? mockResetToken : null,
+          ),
         );
         authRepository.updateUser.mockResolvedValue(makeUser());
+
+        let validCodeRead!: () => void;
+        const readByValidCode = new Promise<void>((resolve) => {
+          validCodeRead = resolve;
+        });
+        let tokenClaimed!: () => void;
+        const claimedByReset = new Promise<void>((resolve) => {
+          tokenClaimed = resolve;
+        });
+        let tokenDeleted!: () => void;
+        const deletedByMisses = new Promise<void>((resolve) => {
+          tokenDeleted = resolve;
+        });
+        authRepository.deleteToken.mockImplementation(() => {
+          if (live) events.push('burned');
+          live = false;
+          tokenDeleted();
+          return Promise.resolve();
+        });
+        resetTx.consumeToken.mockImplementation(async () => {
+          if (order === 'misses-burn-first') await deletedByMisses;
+          const claimed = live;
+          if (claimed) events.push('claimed');
+          live = false;
+          tokenClaimed();
+          return claimed;
+        });
+        const evalOnce = FakeRedisClient.prototype.eval;
+        jest.spyOn(fakeRedis, 'eval').mockImplementation(async function (
+          this: FakeRedisClient,
+          ...args
+        ) {
+          if (args[0] === READ_MISSES) {
+            const read = await evalOnce.apply(this, args);
+            validCodeRead();
+            return read;
+          }
+          await (order === 'reset-claims-first'
+            ? claimedByReset
+            : readByValidCode);
+          return evalOnce.apply(this, args);
+        });
 
         const results = await Promise.allSettled([
           attempt('raw-reset-token'),
           ...Array.from({ length: 20 }, (_, i) => attempt(`guess-${i}`)),
         ]);
         await new Promise((resolve) => setImmediate(resolve));
+        return { results, events };
+      };
+
+      const missesAllInvalid = (results: PromiseSettledResult<unknown>[]) =>
+        results
+          .slice(1)
+          .every(
+            (r) =>
+              r.status === 'rejected' && r.reason instanceof NotFoundException,
+          );
+
+      it('resets with the valid code of a mixed burst when it claims the code before the misses land, and counts every miss', async () => {
+        const { results, events } = await mixedBurst('reset-claims-first');
 
         expect(results[0].status).toBe('fulfilled');
-        expect(
-          results
-            .slice(1)
-            .every(
-              (r) =>
-                r.status === 'rejected' &&
-                r.reason instanceof NotFoundException,
-            ),
-        ).toBe(true);
+        expect(missesAllInvalid(results)).toBe(true);
         expect(authRepository.updateUser).toHaveBeenCalledTimes(1);
         expect(fakeRedis.applied.filter((op) => op === 'charge')).toHaveLength(
           20,
         );
+        expect(events).toEqual(['claimed']);
+      });
+
+      it('rejects the valid code of a mixed burst when the misses burn it before the reset claims it, and counts every miss', async () => {
+        const { results, events } = await mixedBurst('misses-burn-first');
+
+        expect(results[0]).toEqual({
+          status: 'rejected',
+          reason: new NotFoundException('Invalid reset token'),
+        });
+        expect(missesAllInvalid(results)).toBe(true);
+        expect(authRepository.updateUser).not.toHaveBeenCalled();
+        expect(fakeRedis.applied.filter((op) => op === 'charge')).toHaveLength(
+          20,
+        );
+        expect(events).toEqual(['burned']);
       });
 
       it('clears the counter after a successful reset', async () => {
