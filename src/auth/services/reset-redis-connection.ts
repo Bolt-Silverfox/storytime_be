@@ -61,6 +61,7 @@ export class ResetRedisConnection {
     waiters: number;
     stop: () => void;
   };
+  private selection?: { client: Redis; stream: unknown; done: Promise<void> };
 
   constructor(
     private readonly open: () => Redis,
@@ -84,7 +85,7 @@ export class ResetRedisConnection {
       this.inFlight--;
       if (probe) this.probing = false;
     };
-    const reply = command(client);
+    const reply = this.selectDatabase(client).then(() => command(client));
     reply.then(release, release);
     try {
       const value = await withHealthTimeout(reply, this.limits.timeoutMs);
@@ -148,6 +149,37 @@ export class ResetRedisConnection {
     }
     if (this.client !== client || this.closed) throw new RedisNotReadyError();
     return client;
+  }
+
+  private selectDatabase(client: Redis): Promise<void> {
+    const { stream } = client;
+    const current = this.selection;
+    if (current?.client === client && current.stream === stream) {
+      return current.done.then(() => this.assertSameSocket(client, stream));
+    }
+    const entry = {
+      client,
+      stream,
+      done: client.select(client.options.db ?? 0).then(
+        (reply) => {
+          if (reply !== 'OK') throw new RedisNotReadyError();
+        },
+        (error: unknown) => {
+          throw this.isTimeout(error) ? error : new RedisNotReadyError();
+        },
+      ),
+    };
+    this.selection = entry;
+    entry.done.catch(() => {
+      if (this.selection === entry) this.selection = undefined;
+    });
+    return entry.done.then(() => this.assertSameSocket(client, stream));
+  }
+
+  private assertSameSocket(client: Redis, stream: unknown) {
+    if (client.stream !== stream || this.client !== client) {
+      throw new RedisNotReadyError();
+    }
   }
 
   private readyWaitFor(client: Redis) {

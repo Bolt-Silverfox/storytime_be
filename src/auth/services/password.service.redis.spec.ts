@@ -125,10 +125,37 @@ d('PasswordService reset attempts against a real Redis', () => {
     }
   };
 
+  const openAdmin = async () => {
+    const opened = new Redis({
+      ...endpoint,
+      lazyConnect: true,
+      commandTimeout: 2000,
+      enableOfflineQueue: false,
+      autoResendUnfulfilledCommands: false,
+      maxRetriesPerRequest: 0,
+      retryStrategy: () => null,
+    });
+    try {
+      await withinDeadline(opened.connect(), 'Admin connection');
+      await assertOnScratchDb(opened, 'Admin connection');
+      return opened;
+    } catch (error) {
+      opened.disconnect();
+      throw error;
+    }
+  };
+  const scratchAdmin = async () => {
+    if (admin.status !== 'ready') {
+      admin.disconnect();
+      admin = await openAdmin();
+    }
+    await assertOnScratchDb(admin, 'Admin connection');
+    return admin;
+  };
+
   beforeAll(async () => {
     endpoint = scratchRedisEndpoint(url!);
-    admin = new Redis({ ...endpoint, commandTimeout: 2000 });
-    await assertOnScratchDb(admin, 'Admin connection');
+    admin = await openAdmin();
     if ((await admin.set(unrelatedKey, 'kept', 'EX', 600)) !== 'OK') {
       throw new Error('Sentinel key was not written');
     }
@@ -138,10 +165,7 @@ d('PasswordService reset attempts against a real Redis', () => {
   afterAll(async () => {
     if (!admin) return;
     try {
-      if (sentinelWritten) {
-        await assertOnScratchDb(admin, 'Admin connection');
-        await admin.del(unrelatedKey);
-      }
+      if (sentinelWritten) await (await scratchAdmin()).del(unrelatedKey);
     } finally {
       admin.disconnect();
     }
@@ -157,7 +181,7 @@ d('PasswordService reset attempts against a real Redis', () => {
       connectionName: clientName,
     });
     await assertOnScratchDb(client, 'Client under test');
-    await assertOnScratchDb(admin, 'Admin connection');
+    await scratchAdmin();
     failWrites = false;
     tokens = new Map([
       [
@@ -219,8 +243,7 @@ d('PasswordService reset attempts against a real Redis', () => {
     client?.disconnect();
     client = undefined;
     if (!sentinelWritten) return;
-    await assertOnScratchDb(admin, 'Admin connection');
-    await admin.del(counterKey(), spareCounterKey());
+    await (await scratchAdmin()).del(counterKey(), spareCounterKey());
   });
 
   const replyProxy = async () => {
@@ -303,6 +326,62 @@ d('PasswordService reset attempts against a real Redis', () => {
   const fourWrongGuesses = async () => {
     for (let i = 0; i < 4; i++) expect(await guessWrong()).toBe(404);
   };
+
+  it('refuses admin writes after the admin socket drops instead of replaying them on a new socket', async () => {
+    const dropped = await openAdmin();
+    const probeKey = `${counterKey()}-admin-probe`;
+    try {
+      const ended = new Promise((resolve) => dropped.once('end', resolve));
+      await admin.call(
+        'CLIENT',
+        'KILL',
+        'ID',
+        String(await dropped.call('CLIENT', 'ID')),
+      );
+      await withinDeadline(ended, 'Dropped admin connection');
+
+      await expect(dropped.set(probeKey, 'replayed')).rejects.toThrow();
+      expect(await admin.exists(probeKey)).toBe(0);
+    } finally {
+      dropped.disconnect();
+    }
+  });
+
+  it('answers 503 and keeps no count when the reset connection cannot select the scratch database', async () => {
+    const user = `rt-reset-noselect-${runId}`;
+    const secret = `rt-${runId}-${Math.random().toString(36).slice(2)}`;
+    await admin.call(
+      'ACL',
+      'SETUSER',
+      user,
+      'reset',
+      'on',
+      `>${secret}`,
+      '~*',
+      '&*',
+      '+@all',
+      '-select',
+    );
+    const restricted = new Redis({
+      ...endpoint,
+      username: user,
+      password: secret,
+      connectionName: clientName,
+    });
+    restricted.on('error', () => undefined);
+    try {
+      service = serviceOn(restricted);
+
+      expect(await guessWrong()).toBe(503);
+      expect(await admin.exists(counterKey())).toBe(0);
+      expect(tokens.size).toBe(1);
+    } finally {
+      await Promise.all(started.map(shutDown));
+      started = [];
+      restricted.disconnect();
+      await admin.call('ACL', 'DELUSER', user);
+    }
+  });
 
   it('burns the code after five wrong guesses and sets the window TTL', async () => {
     for (let i = 0; i < 5; i++) expect(await guessWrong()).toBe(404);

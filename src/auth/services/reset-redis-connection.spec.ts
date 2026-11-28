@@ -23,7 +23,7 @@ describe('ResetRedisConnection', () => {
     opened = [];
     connection = new ResetRedisConnection(
       () => {
-        const client = redis.duplicate();
+        const client = redis.duplicate({ db: 4 });
         opened.push(client);
         return client as unknown as Redis;
       },
@@ -106,6 +106,53 @@ describe('ResetRedisConnection', () => {
     expect(redis.eval).not.toHaveBeenCalled();
   });
 
+  describe('database selection', () => {
+    beforeEach(() => {
+      jest.mocked(redis.eval).mockResolvedValue(1);
+      jest.spyOn(redis, 'select');
+    });
+
+    it('selects its configured database once per socket, before the first counter command', async () => {
+      await expect(Promise.all([charge('a'), charge('b')])).resolves.toEqual([
+        '1',
+        '1',
+      ]);
+      await charge('c');
+
+      expect(jest.mocked(redis.select).mock.calls).toEqual([[4]]);
+      expect(
+        jest.mocked(redis.select).mock.invocationCallOrder[0],
+      ).toBeLessThan(jest.mocked(redis.eval).mock.invocationCallOrder[0]);
+    });
+
+    it('selects its database again after every reconnect', async () => {
+      await charge('a');
+      redis.disconnect();
+      redis.reconnect();
+      await charge('b');
+      redis.disconnect();
+      redis.reconnect();
+      await charge('c');
+
+      expect(jest.mocked(redis.select).mock.calls).toEqual([[4], [4], [4]]);
+    });
+
+    it('sends no counter command when a reconnect lands on database 0 and its select is refused', async () => {
+      await charge('a');
+      redis.selectReply = 'refused';
+      redis.disconnect();
+      redis.reconnect();
+      expect(opened[0].selectedDb).toBe(0);
+
+      await expect(charge('b')).resolves.toBe(RedisNotReadyError.name);
+      expect(redis.eval).toHaveBeenCalledTimes(1);
+
+      redis.selectReply = 'ok';
+      await expect(charge('c')).resolves.toBe('1');
+      expect(opened[0].selectedDb).toBe(4);
+    });
+  });
+
   describe('while its connection is still connecting', () => {
     let connecting: EventEmitter & { status: string };
     let warnings: Error[];
@@ -115,6 +162,9 @@ describe('ResetRedisConnection', () => {
       connecting = Object.assign(new EventEmitter(), {
         status: 'connecting',
         eval: () => Promise.resolve(3),
+        select: () => Promise.resolve('OK'),
+        stream: {},
+        options: {},
         disconnect: () => undefined,
         quit: () => Promise.resolve('OK'),
       });

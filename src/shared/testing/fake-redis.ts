@@ -2,7 +2,13 @@ import { COUNT_MISS, READ_MISSES } from '@/auth/services/reset-attempt-counter';
 
 export type FakeReply = 'ok' | 'down' | 'garbage' | 'slow' | 'late';
 
+export type FakeSelectReply = 'ok' | 'refused';
+
 export const FAKE_LATE_DELIVERY_MS = 3000;
+
+type Queued = { run: () => void; fail: (error: Error) => void };
+
+const closed = () => new Error('Connection is closed.');
 
 export class FakeRedisClient {
   readonly values = new Map<string, string>();
@@ -12,10 +18,17 @@ export class FakeRedisClient {
   readReply: FakeReply = 'ok';
   chargeReply: FakeReply = 'ok';
   writeReply: FakeReply = 'ok';
+  selectReply: FakeSelectReply = 'ok';
+  options: { db?: number } = {};
+  retired = false;
+  stream: object = {};
+  selectedDb = 0;
   private readonly deadlines = new Map<string, number>();
-  private offlineQueue: Array<() => void> = [];
+  private readonly connections: FakeRedisClient[] = [this];
+  private offlineQueue: Queued[] = [];
 
   get status() {
+    if (this.retired) return 'end';
     return this.online ? 'ready' : 'reconnecting';
   }
 
@@ -56,43 +69,50 @@ export class FakeRedisClient {
       .filter((count): count is number => count !== undefined);
   }
 
-  retired = false;
-
   disconnect() {
-    this.online = false;
+    if (this.isRoot()) this.online = false;
+    else this.retire();
   }
 
-  duplicate(): FakeRedisClient {
+  duplicate(options: { db?: number } = {}): FakeRedisClient {
     const connection = Object.create(this) as FakeRedisClient;
-    connection.retired = false;
-    connection.disconnect = () => {
-      connection.retired = true;
-    };
-    connection.quit = () => {
-      connection.retired = true;
-      return Promise.resolve('OK');
-    };
+    connection.attach(options);
     return connection;
   }
 
   quit(): Promise<string> {
-    this.online = false;
+    this.disconnect();
     return Promise.resolve('OK');
   }
 
   reconnect() {
     this.online = true;
-    const queued = this.offlineQueue;
-    this.offlineQueue = [];
-    queued.forEach((command) => command());
+    for (const connection of [...this.connections]) {
+      connection.handshake();
+      const queued = connection.offlineQueue;
+      connection.offlineQueue = [];
+      queued.forEach((command) => command.run());
+    }
   }
 
-  eval = (
+  select(db: number): Promise<string> {
+    return this.send(null, 'ok', () => {
+      if (this.selectReply === 'refused') {
+        throw new Error(
+          "NOPERM this user has no permissions to run the 'select' command",
+        );
+      }
+      this.selectedDb = db;
+      return 'OK';
+    });
+  }
+
+  eval(
     script: string,
     numKeys: number,
     key: string,
     windowMs: string,
-  ): Promise<unknown> => {
+  ): Promise<unknown> {
     if (numKeys !== 1) {
       return Promise.reject(new Error('ERR wrong number of keys'));
     }
@@ -127,15 +147,16 @@ export class FakeRedisClient {
       );
     }
     return Promise.reject(new Error('NOSCRIPT unexpected script'));
-  };
+  }
 
-  del = (...keys: string[]): Promise<number> =>
-    this.send(
+  del(...keys: string[]): Promise<number> {
+    return this.send(
       'del',
       this.writeReply,
       () => {
         let removed = 0;
         for (const key of keys) {
+          this.evictIfExpired(key);
           if (this.values.has(key)) removed++;
           this.forget(key);
         }
@@ -143,6 +164,32 @@ export class FakeRedisClient {
       },
       () => 0,
     );
+  }
+
+  private isRoot() {
+    return this.connections[0] === this;
+  }
+
+  private attach(options: { db?: number }) {
+    this.options = options;
+    this.retired = false;
+    this.offlineQueue = [];
+    this.connections.push(this);
+    this.handshake();
+  }
+
+  private handshake() {
+    this.stream = {};
+    this.selectedDb = this.selectReply === 'ok' ? (this.options.db ?? 0) : 0;
+  }
+
+  private retire() {
+    this.retired = true;
+    this.connections.splice(this.connections.indexOf(this), 1);
+    const queued = this.offlineQueue;
+    this.offlineQueue = [];
+    queued.forEach((command) => command.fail(closed()));
+  }
 
   private forget(key: string) {
     this.values.delete(key);
@@ -161,33 +208,39 @@ export class FakeRedisClient {
   }
 
   private send<T>(
-    name: string,
+    name: string | null,
     reply: FakeReply,
     apply: () => T,
-    garbage: () => T,
+    garbage: () => T = apply,
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
+      const applied = () => {
+        if (name !== null) this.applied.push(name);
+        try {
+          resolve(apply());
+        } catch (error) {
+          reject(error as Error);
+        }
+      };
       const run = () => {
+        if (this.retired) return reject(closed());
         switch (reply) {
           case 'down':
-            return reject(new Error('Connection is closed.'));
+            return reject(closed());
           case 'slow':
             return undefined;
           case 'garbage':
             return resolve(garbage());
           case 'late':
-            setTimeout(() => {
-              this.applied.push(name);
-              resolve(apply());
-            }, FAKE_LATE_DELIVERY_MS);
+            setTimeout(applied, FAKE_LATE_DELIVERY_MS);
             return undefined;
           default:
-            this.applied.push(name);
-            return resolve(apply());
+            return applied();
         }
       };
-      if (this.online) setImmediate(run);
-      else this.offlineQueue.push(run);
+      if (this.retired) reject(closed());
+      else if (this.online) setImmediate(run);
+      else this.offlineQueue.push({ run, fail: reject });
     });
   }
 }

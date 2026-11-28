@@ -854,10 +854,12 @@ describe('PasswordService', () => {
         makeToken({ id: 'token-2', type: TokenType.PASSWORD_RESET }),
       ]);
       fakeRedis.seed('password-reset:token-failures:token-1', 4);
-      const evalOnce = fakeRedis.eval;
+      const evalOnce = FakeRedisClient.prototype.eval;
       jest
         .spyOn(fakeRedis, 'eval')
-        .mockImplementationOnce(evalOnce)
+        .mockImplementationOnce(function (this: FakeRedisClient, ...args) {
+          return evalOnce.apply(this, args);
+        })
         .mockImplementationOnce(() =>
           Promise.reject(new Error('Connection is closed.')),
         );
@@ -879,15 +881,17 @@ describe('PasswordService', () => {
     it('sends no failure-count clear while the client is reconnecting, so nothing is queued to replay', async () => {
       jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
       authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
-      const evalOnce = fakeRedis.eval;
+      const evalOnce = FakeRedisClient.prototype.eval;
       jest
         .spyOn(fakeRedis, 'eval')
-        .mockImplementationOnce((...args) => {
-          const read = evalOnce(...args);
+        .mockImplementationOnce(function (this: FakeRedisClient, ...args) {
+          const read = evalOnce.apply(this, args);
           fakeRedis.disconnect();
           return read;
         })
-        .mockImplementation(evalOnce);
+        .mockImplementation(function (this: FakeRedisClient, ...args) {
+          return evalOnce.apply(this, args);
+        });
 
       await expect(
         service.resetPassword('raw-reset-token', 'test@example.com', 'x', {
@@ -999,20 +1003,24 @@ describe('PasswordService', () => {
         ...mockResetToken,
         expiresAt,
       });
-      const evalOnce = fakeRedis.eval;
+      const evalOnce = FakeRedisClient.prototype.eval;
       jest
         .spyOn(fakeRedis, 'eval')
-        .mockImplementationOnce(
-          (...args) =>
-            new Promise((resolve) => {
-              setTimeout(() => resolve(evalOnce(...args)), 1500);
-            }),
-        )
-        .mockImplementation(evalOnce);
+        .mockImplementationOnce(function (this: FakeRedisClient, ...args) {
+          return new Promise((resolve) => {
+            setTimeout(() => resolve(evalOnce.apply(this, args)), 1500);
+          });
+        })
+        .mockImplementation(function (this: FakeRedisClient, ...args) {
+          return evalOnce.apply(this, args);
+        });
 
       const outcome = validate('raw-reset-token', 'test@example.com').catch(
         (e: HttpException) => e,
       );
+      while (jest.mocked(fakeRedis.eval).mock.calls.length === 0) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
       await jest.advanceTimersByTimeAsync(1500);
 
       expect(await outcome).toEqual(
@@ -1029,11 +1037,14 @@ describe('PasswordService', () => {
       authRepository.deleteToken.mockRejectedValue(new Error('db down'));
       jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
       fakeRedis.seed('password-reset:token-failures:token-1', 4, 86_400_000);
-      const evalOnce = fakeRedis.eval;
+      const evalOnce = FakeRedisClient.prototype.eval;
       jest
         .spyOn(fakeRedis, 'eval')
-        .mockImplementationOnce(async (...args) => {
-          const read = await evalOnce(...args);
+        .mockImplementationOnce(async function (
+          this: FakeRedisClient,
+          ...args
+        ) {
+          const read = await evalOnce.apply(this, args);
           fakeRedis.seed(
             'password-reset:token-failures:token-1',
             5,
@@ -1041,7 +1052,9 @@ describe('PasswordService', () => {
           );
           return read;
         })
-        .mockImplementation(evalOnce);
+        .mockImplementation(function (this: FakeRedisClient, ...args) {
+          return evalOnce.apply(this, args);
+        });
 
       await expect(
         validate('raw-reset-token', 'test@example.com'),
@@ -1439,10 +1452,13 @@ describe('PasswordService', () => {
           makeToken({ id: 'token-2', type: TokenType.PASSWORD_RESET }),
         ]);
         const sent: string[] = [];
-        const evalOnce = fakeRedis.eval;
-        jest.spyOn(fakeRedis, 'eval').mockImplementation((...args) => {
+        const evalOnce = FakeRedisClient.prototype.eval;
+        jest.spyOn(fakeRedis, 'eval').mockImplementation(function (
+          this: FakeRedisClient,
+          ...args
+        ) {
           sent.push(args[2]);
-          return evalOnce(...args);
+          return evalOnce.apply(this, args);
         });
 
         await expect(
@@ -1464,14 +1480,15 @@ describe('PasswordService', () => {
         authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
         authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
         const ownerKey = `password-reset:token-failures:${mockResetToken.id}`;
-        const evalOnce = fakeRedis.eval;
-        jest
-          .spyOn(fakeRedis, 'eval')
-          .mockImplementation((...args) =>
-            args.includes(ownerKey)
-              ? new Promise(() => undefined)
-              : evalOnce(...args),
-          );
+        const evalOnce = FakeRedisClient.prototype.eval;
+        jest.spyOn(fakeRedis, 'eval').mockImplementation(function (
+          this: FakeRedisClient,
+          ...args
+        ) {
+          return args.includes(ownerKey)
+            ? new Promise(() => undefined)
+            : evalOnce.apply(this, args);
+        });
 
         await expect(
           attempt('raw-reset-token', 'other@example.com'),
