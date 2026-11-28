@@ -55,6 +55,12 @@ export class ResetRedisConnection {
   private openUntil = 0;
   private probing = false;
   private closed = false;
+  private readyWait?: {
+    client: Redis;
+    signal: Promise<void>;
+    waiters: number;
+    stop: () => void;
+  };
 
   constructor(
     private readonly open: () => Redis,
@@ -105,6 +111,7 @@ export class ResetRedisConnection {
     this.closed = true;
     const client = this.client;
     this.client = undefined;
+    this.readyWait?.stop();
     if (!client) return;
     try {
       await withHealthTimeout(client.quit(), this.limits.timeoutMs);
@@ -129,19 +136,48 @@ export class ResetRedisConnection {
     const client = (this.client ??= this.open());
     if (client.status === 'ready') return client;
     if (!CONNECTING.has(client.status)) throw new RedisNotReadyError();
-    await withHealthTimeout(
-      new Promise<void>((resolve) => client.once('ready', () => resolve())),
-      this.limits.timeoutMs,
-    ).catch(() => {
+    const wait = this.readyWaitFor(client);
+    wait.waiters++;
+    try {
+      await withHealthTimeout(wait.signal, this.limits.timeoutMs);
+    } catch {
       throw new RedisNotReadyError();
-    });
+    } finally {
+      wait.waiters--;
+      if (wait.waiters === 0) wait.stop();
+    }
     if (this.client !== client || this.closed) throw new RedisNotReadyError();
     return client;
+  }
+
+  private readyWaitFor(client: Redis) {
+    if (this.readyWait?.client === client) return this.readyWait;
+    this.readyWait?.stop();
+    let onReady: () => void = () => undefined;
+    const signal = new Promise<void>((resolve) => {
+      onReady = () => {
+        if (this.readyWait === wait) this.readyWait = undefined;
+        resolve();
+      };
+    });
+    const wait = {
+      client,
+      signal,
+      waiters: 0,
+      stop: () => {
+        client.removeListener('ready', onReady);
+        if (this.readyWait === wait) this.readyWait = undefined;
+      },
+    };
+    client.once('ready', onReady);
+    this.readyWait = wait;
+    return wait;
   }
 
   private retire() {
     const client = this.client;
     this.client = undefined;
+    this.readyWait?.stop();
     this.generation++;
     this.inFlight = 0;
     this.probing = false;

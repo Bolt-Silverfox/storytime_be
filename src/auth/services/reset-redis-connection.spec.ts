@@ -1,3 +1,4 @@
+import { EventEmitter } from 'events';
 import type { Redis } from 'ioredis';
 import { FakeRedisClient } from '@/shared/testing/fake-redis';
 import {
@@ -103,6 +104,71 @@ describe('ResetRedisConnection', () => {
 
     await expect(charge('a')).resolves.toBe(RedisNotReadyError.name);
     expect(redis.eval).not.toHaveBeenCalled();
+  });
+
+  describe('while its connection is still connecting', () => {
+    let connecting: EventEmitter & { status: string };
+    let warnings: Error[];
+    const onWarning = (warning: Error) => warnings.push(warning);
+
+    beforeEach(() => {
+      connecting = Object.assign(new EventEmitter(), {
+        status: 'connecting',
+        eval: () => Promise.resolve(3),
+        disconnect: () => undefined,
+        quit: () => Promise.resolve('OK'),
+      });
+      warnings = [];
+      process.on('warning', onWarning);
+      connection = new ResetRedisConnection(
+        () => connecting as unknown as Redis,
+        {
+          timeoutMs: 2000,
+          maxInFlight: 64,
+          tripAfterTimeouts: 2,
+          cooldownMs: 1000,
+        },
+      );
+    });
+
+    afterEach(() => {
+      process.off('warning', onWarning);
+    });
+
+    it('leaves no ready listener behind after waits that time out, one after another', async () => {
+      for (let i = 0; i < 20; i++) {
+        const waiting = charge(`k${i}`);
+        await jest.advanceTimersByTimeAsync(2000);
+        await expect(waiting).resolves.toBe(RedisNotReadyError.name);
+      }
+
+      expect(connecting.listenerCount('ready')).toBe(0);
+    });
+
+    it('shares one ready listener across concurrent waits, removes it when they time out, and raises no listener warning', async () => {
+      const waiting = Array.from({ length: 50 }, (_, i) => charge(`k${i}`));
+      await jest.advanceTimersByTimeAsync(0);
+      expect(connecting.listenerCount('ready')).toBe(1);
+
+      await jest.advanceTimersByTimeAsync(2000);
+      expect(new Set(await Promise.all(waiting))).toEqual(
+        new Set([RedisNotReadyError.name]),
+      );
+      expect(connecting.listenerCount('ready')).toBe(0);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(warnings).toEqual([]);
+    });
+
+    it('serves every concurrent wait once the connection becomes ready', async () => {
+      const waiting = Array.from({ length: 12 }, (_, i) => charge(`k${i}`));
+      await jest.advanceTimersByTimeAsync(0);
+
+      connecting.status = 'ready';
+      connecting.emit('ready');
+
+      expect(new Set(await Promise.all(waiting))).toEqual(new Set(['3']));
+      expect(connecting.listenerCount('ready')).toBe(0);
+    });
   });
 
   it('closes its connection on shutdown and accepts no more commands', async () => {
