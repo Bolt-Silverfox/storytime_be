@@ -1,0 +1,118 @@
+import type { Redis } from 'ioredis';
+import { FakeRedisClient } from '@/shared/testing/fake-redis';
+import {
+  RedisBusyError,
+  RedisCircuitOpenError,
+  RedisNotReadyError,
+  ResetRedisConnection,
+} from './reset-redis-connection';
+
+describe('ResetRedisConnection', () => {
+  let redis: FakeRedisClient;
+  let opened: FakeRedisClient[];
+  let connection: ResetRedisConnection;
+  const charge = (key: string) =>
+    connection
+      .run((client) => client.eval('return 1', 1, key, '60000'))
+      .then(String, (e: Error) => e.name);
+
+  beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    redis = new FakeRedisClient();
+    opened = [];
+    connection = new ResetRedisConnection(
+      () => {
+        const client = redis.duplicate();
+        opened.push(client);
+        return client as unknown as Redis;
+      },
+      {
+        timeoutMs: 2000,
+        maxInFlight: 2,
+        tripAfterTimeouts: 2,
+        cooldownMs: 1000,
+      },
+    );
+    jest
+      .spyOn(redis, 'eval')
+      .mockImplementation(() => new Promise(() => undefined));
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  it('opens its own connection lazily, on the first command', async () => {
+    expect(opened).toHaveLength(0);
+
+    const first = charge('a');
+    await jest.advanceTimersByTimeAsync(2000);
+    await first;
+
+    expect(opened).toHaveLength(1);
+  });
+
+  it('refuses commands past the in-flight cap while replies are outstanding', async () => {
+    const pending = [charge('a'), charge('b')];
+
+    await expect(charge('c')).resolves.toBe(RedisBusyError.name);
+    await jest.advanceTimersByTimeAsync(2000);
+    await Promise.all(pending);
+  });
+
+  it('retires a connection that stops replying, frees its slots, and serves again from a new connection after the cooldown', async () => {
+    const stalled = [charge('a'), charge('b')];
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(await Promise.all(stalled)).toEqual([
+      'HealthCheckTimeoutError',
+      'HealthCheckTimeoutError',
+    ]);
+    expect(opened[0].retired).toBe(true);
+
+    await expect(charge('c')).resolves.toBe(RedisCircuitOpenError.name);
+
+    await jest.advanceTimersByTimeAsync(1000);
+    jest.mocked(redis.eval).mockResolvedValue(7);
+    const probe = charge('d');
+    await expect(charge('e')).resolves.toBe(RedisCircuitOpenError.name);
+    await expect(probe).resolves.toBe('7');
+    expect(opened).toHaveLength(2);
+    await expect(Promise.all([charge('f'), charge('g')])).resolves.toEqual([
+      '7',
+      '7',
+    ]);
+  });
+
+  it('reopens the circuit when the half-open probe times out', async () => {
+    const stalled = [charge('a'), charge('b')];
+    await jest.advanceTimersByTimeAsync(2000);
+    await Promise.all(stalled);
+    await jest.advanceTimersByTimeAsync(1000);
+
+    const probe = charge('c');
+    await jest.advanceTimersByTimeAsync(2000);
+
+    await expect(probe).resolves.toBe('HealthCheckTimeoutError');
+    expect(opened[1].retired).toBe(true);
+    await expect(charge('d')).resolves.toBe(RedisCircuitOpenError.name);
+  });
+
+  it('fails fast without queueing while its connection is not ready', async () => {
+    redis.disconnect();
+
+    await expect(charge('a')).resolves.toBe(RedisNotReadyError.name);
+    expect(redis.eval).not.toHaveBeenCalled();
+  });
+
+  it('closes its connection on shutdown and accepts no more commands', async () => {
+    jest.mocked(redis.eval).mockResolvedValue(1);
+    await charge('a');
+
+    await connection.close();
+
+    expect(opened[0].retired).toBe(true);
+    await expect(charge('b')).resolves.toBe(RedisNotReadyError.name);
+    expect(opened).toHaveLength(1);
+  });
+});

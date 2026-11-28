@@ -1,4 +1,4 @@
-import { HttpException } from '@nestjs/common';
+import { HttpException, OnModuleDestroy } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { createServer, connect, Server, Socket } from 'net';
 import { Redis } from 'ioredis';
@@ -40,13 +40,27 @@ d('PasswordService reset attempts against a real Redis', () => {
   let failWrites: boolean;
   let repository: IAuthRepository;
 
-  const serviceOn = (redisClient: Redis) =>
-    new PasswordService(
+  let started: PasswordService[] = [];
+  const serviceOn = (redisClient: Redis) => {
+    const created = new PasswordService(
       repository,
       { emit: jest.fn() } as unknown as EventEmitter2,
       { hashToken: (code: string) => `h:${code}` } as unknown as TokenService,
       { client: redisClient } as unknown as RedisService,
     );
+    started.push(created);
+    return created;
+  };
+  const shutDown = (stopped: PasswordService) =>
+    (stopped as Partial<OnModuleDestroy>).onModuleDestroy?.();
+  const resetConnections = async () =>
+    String(await admin.call('CLIENT', 'LIST'))
+      .split('\n')
+      .filter((line) => / name=\S*:password-reset /.test(line))
+      .map((line) => ({
+        id: /(?:^| )id=(\d+)/.exec(line)![1],
+        db: /(?:^| )db=(\d+)/.exec(line)![1],
+      }));
 
   const statusOf = async (work: Promise<unknown>) =>
     work.then(
@@ -73,8 +87,8 @@ d('PasswordService reset attempts against a real Redis', () => {
     );
 
   const counterKey = () => `password-reset:token-failures:${tokenId}`;
-  const waitFor = async (condition: () => boolean) => {
-    for (let i = 0; i < 600 && !condition(); i++) {
+  const waitFor = async (condition: () => boolean | Promise<boolean>) => {
+    for (let i = 0; i < 600 && !(await condition()); i++) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   };
@@ -202,6 +216,8 @@ d('PasswordService reset attempts against a real Redis', () => {
   });
 
   afterEach(async () => {
+    await Promise.all(started.map(shutDown));
+    started = [];
     client?.disconnect();
     client = undefined;
     if (!sentinelWritten) return;
@@ -216,11 +232,17 @@ d('PasswordService reset attempts against a real Redis', () => {
     const state = {
       mode: 'passed' as 'passed' | 'held' | 'dropped',
     };
+    const stalled = new Set<Socket>();
+    let evalsSent = 0;
     const proxy: Server = createServer((downstream) => {
       const server = connect(endpoint.port, endpoint.host);
       sockets.push(downstream, server);
-      downstream.on('data', (chunk) => server.write(chunk));
+      downstream.on('data', (chunk) => {
+        evalsSent += (String(chunk).match(/\r\neval\r\n/gi) ?? []).length;
+        server.write(chunk);
+      });
       server.on('data', (chunk) => {
+        if (stalled.has(downstream)) return;
         if (state.mode === 'passed') downstream.write(chunk);
         else if (state.mode === 'held')
           held.push(() => downstream.write(chunk));
@@ -247,6 +269,7 @@ d('PasswordService reset attempts against a real Redis', () => {
       enableOfflineQueue: true,
       maxRetriesPerRequest: null,
       retryStrategy: () => 300,
+      connectionName: 'rt-reset-proxy',
     });
     const close = async () => {
       proxied.disconnect();
@@ -269,6 +292,10 @@ d('PasswordService reset attempts against a real Redis', () => {
         if (mode === 'passed') held.splice(0).forEach((flush) => flush());
       },
       reset: () => sockets.forEach((socket) => socket.destroy()),
+      stallOpenSockets: () => sockets.forEach((socket) => stalled.add(socket)),
+      get evalsSent() {
+        return evalsSent;
+      },
       close,
     };
   };
@@ -360,10 +387,9 @@ d('PasswordService reset attempts against a real Redis', () => {
     const link = await replyProxy();
     try {
       service = serviceOn(link.client);
+      expect(await validate()).toBe(200);
       link.replies = 'dropped';
-      const queued = () =>
-        (link.client as unknown as { commandQueue: { length: number } })
-          .commandQueue.length;
+      const before = link.evalsSent;
 
       const statuses = await Promise.all(
         Array.from({ length: RESET_REDIS_MAX_IN_FLIGHT * 3 }, () =>
@@ -372,27 +398,61 @@ d('PasswordService reset attempts against a real Redis', () => {
       );
 
       expect(new Set(statuses)).toEqual(new Set([503]));
-      expect(queued()).toBeLessThanOrEqual(RESET_REDIS_MAX_IN_FLIGHT);
+      expect(link.evalsSent - before).toBeLessThanOrEqual(
+        RESET_REDIS_MAX_IN_FLIGHT,
+      );
     } finally {
       await link.close();
     }
   }, 15_000);
 
+  it('replaces a reset connection whose socket stays open but never replies, so resets work again without a restart', async () => {
+    const link = await replyProxy();
+    try {
+      service = serviceOn(link.client);
+      expect(await validate()).toBe(200);
+      link.stallOpenSockets();
+
+      for (let i = 0; i < 3; i++) expect(await guessWrong()).toBe(503);
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+
+      expect(await validate()).toBe(200);
+      expect(await reset()).toBe(200);
+      const live = await resetConnections();
+      expect(live).toHaveLength(1);
+      expect(live[0].db).toBe(String(endpoint.db));
+    } finally {
+      await link.close();
+    }
+  }, 30_000);
+
+  it('opens its reset connection on the scratch database and closes it on shutdown', async () => {
+    expect(await validate()).toBe(200);
+    const live = await resetConnections();
+    expect(live.map((connection) => connection.db)).toEqual([
+      String(endpoint.db),
+    ]);
+
+    await shutDown(service);
+    await waitFor(async () => (await resetConnections()).length === 0);
+    expect(await resetConnections()).toEqual([]);
+  }, 15_000);
+
   it('fails fast while the connection is down and lets the owner reset after reconnecting', async () => {
-    const underTest = client!;
     await fourWrongGuesses();
-    const clientId = await underTest.client('ID');
-    expect(await admin.call('CLIENT', 'KILL', 'ID', String(clientId))).toBe(1);
-    await waitFor(() => underTest.status !== 'ready');
-    expect(underTest.status).not.toBe('ready');
+    const [killed] = await resetConnections();
+    expect(await admin.call('CLIENT', 'KILL', 'ID', killed.id)).toBe(1);
 
-    const started = Date.now();
+    const startedAt = Date.now();
     expect(await validate()).toBe(503);
-    expect(Date.now() - started).toBeLessThan(500);
+    expect(Date.now() - startedAt).toBeLessThan(500);
 
-    await waitFor(() => underTest.status === 'ready');
-    expect(underTest.status).toBe('ready');
-    await assertOnScratchDb(underTest, 'Reconnected client');
+    await waitFor(async () =>
+      (await resetConnections()).some((c) => c.id !== killed.id),
+    );
+    const [replacement] = await resetConnections();
+    expect(replacement.id).not.toBe(killed.id);
+    expect(replacement.db).toBe(String(endpoint.db));
     expect(await reset()).toBe(200);
     expect(tokens.size).toBe(0);
     expect(await admin.exists(counterKey())).toBe(0);
@@ -409,11 +469,14 @@ d('PasswordService reset attempts against a real Redis', () => {
       expect(await validate()).toBe(503);
       expect(await admin.get(key)).toBe('4');
 
+      const [dropped] = await resetConnections();
       link.replies = 'passed';
       link.reset();
-      await waitFor(() => link.client.status !== 'ready');
-      await waitFor(() => link.client.status === 'ready');
-      await assertOnScratchDb(link.client, 'Reconnected proxy client');
+      await waitFor(async () =>
+        (await resetConnections()).some((c) => c.id !== dropped.id),
+      );
+      const [replacement] = await resetConnections();
+      expect(replacement.db).toBe(String(endpoint.db));
 
       expect(await admin.get(key)).toBe('4');
       expect(await reset()).toBe(200);

@@ -5,6 +5,7 @@ import {
   UnauthorizedException,
   BadRequestException,
   Inject,
+  OnModuleDestroy,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { createHash } from 'crypto';
@@ -12,6 +13,10 @@ import { Prisma } from '@prisma/client';
 import { RedisService } from '@/redis/redis.service';
 import { TokenService } from './token.service';
 import { ResetAttemptCounter } from './reset-attempt-counter';
+import {
+  ResetRedisConnection,
+  resetRedisOptions,
+} from './reset-redis-connection';
 import { isTokenExpired } from './token-expiry';
 import { generateResetCode } from '@/shared/utils/generate-token';
 import {
@@ -34,13 +39,16 @@ const RESET_CODE_LIFETIME_MS = RESET_CODE_LIFETIME_HOURS * 60 * 60 * 1000;
 const RESET_CODE_MAX_COLLISION_RETRIES = 5;
 const RESET_REDIS_TIMEOUT_MS = 2000;
 export const RESET_REDIS_MAX_IN_FLIGHT = 32;
+export const RESET_REDIS_TRIP_AFTER_TIMEOUTS = 3;
+export const RESET_REDIS_COOLDOWN_MS = 1000;
 export const RESET_UNOWNED_MISS_KEY = 'password-reset:unowned-misses';
 
 const normalizeEmail = (email: string) => email.toLowerCase().trim();
 
 @Injectable()
-export class PasswordService {
+export class PasswordService implements OnModuleDestroy {
   private readonly logger = new Logger(PasswordService.name);
+  private readonly resetRedis: ResetRedisConnection;
   private readonly tokenFailures: ResetAttemptCounter;
   private readonly issuances: ResetAttemptCounter;
 
@@ -51,18 +59,33 @@ export class PasswordService {
     private readonly tokenService: TokenService,
     private readonly redis: RedisService,
   ) {
+    this.resetRedis = new ResetRedisConnection(
+      () =>
+        redis.client.duplicate(
+          resetRedisOptions(
+            RESET_REDIS_TIMEOUT_MS,
+            redis.client.options?.connectionName,
+          ),
+        ),
+      {
+        timeoutMs: RESET_REDIS_TIMEOUT_MS,
+        maxInFlight: RESET_REDIS_MAX_IN_FLIGHT,
+        tripAfterTimeouts: RESET_REDIS_TRIP_AFTER_TIMEOUTS,
+        cooldownMs: RESET_REDIS_COOLDOWN_MS,
+      },
+    );
     this.tokenFailures = new ResetAttemptCounter(
-      redis.client,
+      this.resetRedis,
       RESET_CODE_LIFETIME_MS,
-      RESET_REDIS_TIMEOUT_MS,
-      RESET_REDIS_MAX_IN_FLIGHT,
     );
     this.issuances = new ResetAttemptCounter(
-      redis.client,
+      this.resetRedis,
       RESET_COUNTER_WINDOW_MS,
-      RESET_REDIS_TIMEOUT_MS,
-      RESET_REDIS_MAX_IN_FLIGHT,
     );
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    await this.resetRedis.close();
   }
 
   private tokenFailuresKey(tokenId: string): string {

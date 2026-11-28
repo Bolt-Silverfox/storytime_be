@@ -42,8 +42,28 @@ export class FakeRedisClient {
     return [...this.values.keys()].map((key) => this.failures(key)!);
   }
 
+  retired = false;
+
   disconnect() {
     this.online = false;
+  }
+
+  duplicate(): FakeRedisClient {
+    const connection = Object.create(this) as FakeRedisClient;
+    connection.retired = false;
+    connection.disconnect = () => {
+      connection.retired = true;
+    };
+    connection.quit = () => {
+      connection.retired = true;
+      return Promise.resolve('OK');
+    };
+    return connection;
+  }
+
+  quit(): Promise<string> {
+    this.online = false;
+    return Promise.resolve('OK');
   }
 
   reconnect() {
