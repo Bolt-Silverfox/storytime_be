@@ -38,8 +38,22 @@ export class FakeRedisClient {
     return stored === undefined ? undefined : Number(stored);
   }
 
+  liveKeys(): string[] {
+    [...this.values.keys()].forEach((key) => this.evictIfExpired(key));
+    return [...this.values.keys()];
+  }
+
+  liveTtls(): number[] {
+    return this.liveKeys().flatMap((key) => {
+      const ttl = this.ttls.get(key);
+      return ttl === undefined ? [] : [ttl];
+    });
+  }
+
   counts(): number[] {
-    return [...this.values.keys()].map((key) => this.failures(key)!);
+    return [...this.values.keys()]
+      .map((key) => this.failures(key))
+      .filter((count): count is number => count !== undefined);
   }
 
   retired = false;

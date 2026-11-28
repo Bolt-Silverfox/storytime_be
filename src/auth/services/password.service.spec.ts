@@ -367,7 +367,7 @@ describe('PasswordService', () => {
         await request('two@example.com');
 
         expect(fakeRedis.counts()).toEqual([1, 1]);
-        expect([...fakeRedis.ttls.values()]).toEqual([3_600_000, 3_600_000]);
+        expect(fakeRedis.liveTtls()).toEqual([3_600_000, 3_600_000]);
       });
 
       it.each([
@@ -633,7 +633,7 @@ describe('PasswordService', () => {
       ]);
     };
 
-    const counterKeys = () => [...fakeRedis.values.keys()];
+    const counterKeys = () => fakeRedis.liveKeys();
 
     it('rejects a live token with a wrong email exactly like an unknown token', async () => {
       authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
@@ -829,7 +829,7 @@ describe('PasswordService', () => {
       await expect(validate('x', 'test@example.com')).rejects.toThrow(
         NotFoundException,
       );
-      expect([...fakeRedis.ttls.values()]).toEqual([86_400_000]);
+      expect(fakeRedis.liveTtls()).toEqual([86_400_000]);
     });
 
     it('gives a counter with no TTL an expiry on the next attempt', async () => {
@@ -844,7 +844,7 @@ describe('PasswordService', () => {
         NotFoundException,
       );
 
-      expect([...fakeRedis.ttls.values()]).toEqual([86_400_000]);
+      expect(fakeRedis.liveTtls()).toEqual([86_400_000]);
     });
 
     it('answers 503 when charging a later owned token fails, still burning the token whose charge reached the cap', async () => {
@@ -1558,7 +1558,7 @@ describe('PasswordService', () => {
 
         await attempt('raw-reset-token');
 
-        expect(fakeRedis.values.size).toBe(0);
+        expect(fakeRedis.liveKeys()).toEqual([]);
       });
     });
   });
