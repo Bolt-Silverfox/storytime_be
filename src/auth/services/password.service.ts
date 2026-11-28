@@ -123,18 +123,21 @@ export class PasswordService {
       ownedTokens.length > 0
         ? ownedTokens.map((owned) => this.tokenFailuresKey(owned.id))
         : [RESET_UNOWNED_MISS_KEY];
-    let failures: number[];
-    try {
-      failures = await Promise.all(
-        chargedKeys.map((key) => this.tokenFailures.chargeMiss(key)),
-      );
-    } catch (error) {
-      throw this.unavailable('Failed to count reset attempt', error);
-    }
+    const charges = await Promise.allSettled(
+      chargedKeys.map((key) => this.tokenFailures.chargeMiss(key)),
+    );
     for (const [i, owned] of ownedTokens.entries()) {
-      if (failures[i] >= RESET_MAX_FAILED_ATTEMPTS) {
+      const charge = charges[i];
+      if (
+        charge.status === 'fulfilled' &&
+        charge.value >= RESET_MAX_FAILED_ATTEMPTS
+      ) {
         await this.deleteQuietly(owned.id, 'Failed to burn reset code');
       }
+    }
+    const failed = charges.find((charge) => charge.status === 'rejected');
+    if (failed) {
+      throw this.unavailable('Failed to count reset attempt', failed.reason);
     }
   }
 

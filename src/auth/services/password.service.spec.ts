@@ -836,7 +836,7 @@ describe('PasswordService', () => {
       expect([...fakeRedis.ttls.values()]).toEqual([86_400_000]);
     });
 
-    it('answers 503 when charging a later owned token fails, keeping the wrong guess already counted', async () => {
+    it('answers 503 when charging a later owned token fails, still burning the token whose charge reached the cap', async () => {
       jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
       authRepository.findTokensByUserEmail.mockResolvedValue([
         makeToken({ id: 'token-1', type: TokenType.PASSWORD_RESET }),
@@ -861,7 +861,7 @@ describe('PasswordService', () => {
       expect(fakeRedis.failures('password-reset:token-failures:token-1')).toBe(
         5,
       );
-      expect(authRepository.deleteToken).not.toHaveBeenCalled();
+      expect(authRepository.deleteToken.mock.calls).toEqual([['token-1']]);
       jest.restoreAllMocks();
     });
 
