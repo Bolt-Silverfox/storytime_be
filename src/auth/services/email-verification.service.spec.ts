@@ -64,6 +64,7 @@ describe('EmailVerificationService', () => {
       findUserByEmail: jest.fn(),
       deleteUserTokensByType: jest.fn(),
       createToken: jest.fn(),
+      replaceUserToken: jest.fn(),
       findTokenByHashedToken: jest.fn(),
       deleteToken: jest.fn(),
       updateUser: jest.fn(),
@@ -123,8 +124,7 @@ describe('EmailVerificationService', () => {
     it('should send verification email successfully', async () => {
       // Arrange
       authRepository.findUserByEmail.mockResolvedValue(mockUser);
-      authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
-      authRepository.createToken.mockResolvedValue(makeToken());
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
 
       // Act
       const result = await service.sendEmailVerification('test@example.com');
@@ -134,14 +134,11 @@ describe('EmailVerificationService', () => {
       expect(authRepository.findUserByEmail).toHaveBeenCalledWith(
         'test@example.com',
       );
-      expect(authRepository.deleteUserTokensByType).toHaveBeenCalledWith(
-        'user-1',
-        TokenType.VERIFICATION,
-      );
+      expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
       expect(tokenService.hashToken).toHaveBeenCalledWith(
         'raw-verification-token',
       );
-      expect(authRepository.createToken).toHaveBeenCalledWith({
+      expect(authRepository.replaceUserToken).toHaveBeenCalledWith({
         userId: 'user-1',
         token: 'hashed-token',
         expiresAt: expect.any(Date),
@@ -167,24 +164,16 @@ describe('EmailVerificationService', () => {
       ).rejects.toThrow(ResourceNotFoundException);
     });
 
-    it('should delete existing verification tokens before creating new one', async () => {
-      // Arrange
-      const callOrder: string[] = [];
+    it('keeps the previous verification token when its replacement cannot be stored, and sends nothing', async () => {
       authRepository.findUserByEmail.mockResolvedValue(mockUser);
-      authRepository.deleteUserTokensByType.mockImplementation(() => {
-        callOrder.push('deleteTokens');
-        return Promise.resolve();
-      });
-      authRepository.createToken.mockImplementation(() => {
-        callOrder.push('createToken');
-        return Promise.resolve(makeToken());
-      });
+      authRepository.replaceUserToken.mockRejectedValue(new Error('db down'));
 
-      // Act
-      await service.sendEmailVerification('test@example.com');
+      await expect(
+        service.sendEmailVerification('test@example.com'),
+      ).rejects.toThrow('db down');
 
-      // Assert
-      expect(callOrder).toEqual(['deleteTokens', 'createToken']);
+      expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
     });
   });
 

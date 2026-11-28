@@ -92,6 +92,30 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
     expect(await found('%@rt.test')).toEqual([]);
   });
 
+  it('replaces the reset codes of one user with a new code in one step, keeping other types and users', async () => {
+    await repo.replaceUserToken({
+      userId: 'rt-owner',
+      token: 'rt-new',
+      expiresAt,
+      type: TokenType.PASSWORD_RESET,
+    });
+
+    expect(await remaining()).toEqual(['rt-2', 'rt-3', 'rt-4', 'rt-new']);
+  });
+
+  it('keeps the previous code when the replacement cannot be stored', async () => {
+    await expect(
+      repo.replaceUserToken({
+        userId: 'rt-owner',
+        token: 'rt-4',
+        expiresAt,
+        type: TokenType.PASSWORD_RESET,
+      }),
+    ).rejects.toMatchObject({ code: 'P2002' });
+
+    expect(await remaining()).toEqual(['rt-1', 'rt-2', 'rt-3', 'rt-4']);
+  });
+
   const claimAndWrite = (id: string, userId: string) =>
     repo.transaction(async (tx) => {
       const claimed = await tx.consumeToken(id);

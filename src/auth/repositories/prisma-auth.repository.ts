@@ -326,6 +326,20 @@ export class PrismaAuthRepository implements IAuthRepository {
     });
   }
 
+  async replaceUserToken(data: {
+    userId: string;
+    token: string;
+    expiresAt: Date;
+    type: TokenType;
+  }): Promise<Token> {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.token.deleteMany({
+        where: { userId: data.userId, type: data.type },
+      });
+      return tx.token.create({ data });
+    });
+  }
+
   // ==================== Security / IP Tracking Operations ====================
 
   async findKnownUserIP(

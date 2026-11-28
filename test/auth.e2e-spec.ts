@@ -678,6 +678,36 @@ describe('Authentication (e2e)', () => {
       expect(stale.status).toBe(404);
     });
 
+    it('keeps the earlier reset code usable when the fifth request of the hour fails to store its replacement', async () => {
+      const email = 'e2e-reissue-fails@example.com';
+      await registerUser(email);
+      seedToken(email, '45678901', TokenType.PASSWORD_RESET);
+      (app.get(RedisService).client as unknown as FakeRedisClient).seed(
+        `password-reset:issued:${createHash('sha256').update(email).digest('hex')}`,
+        4,
+      );
+      const tokenCreate = app.get<{ token: { create: jest.Mock } }>(
+        PrismaService,
+      ).token.create;
+      tokenCreate.mockImplementationOnce(() =>
+        Promise.reject(new Error('db unavailable')),
+      );
+
+      const res = await request(server)
+        .post('/api/v1/auth/request-password-reset')
+        .send({ email });
+
+      expect(res.status).toBe(500);
+      const capped = await request(server)
+        .post('/api/v1/auth/request-password-reset')
+        .send({ email });
+      expectSuccessResponse(capped, 200);
+      const kept = await request(server)
+        .post('/api/v1/auth/validate-reset-token')
+        .send({ token: '45678901', email });
+      expectSuccessResponse(kept, 201);
+    });
+
     it('should reject with invalid email format', async () => {
       const res = await request(server)
         .post('/api/v1/auth/request-password-reset')
@@ -1184,10 +1214,24 @@ function createMockPrismaService() {
       ),
     },
     $transaction: jest.fn(
-      (operations: unknown[] | ((tx: unknown) => Promise<unknown>)) =>
-        typeof operations === 'function'
-          ? operations(prisma as unknown)
-          : Promise.all(operations as Promise<unknown>[]),
+      async (operations: unknown[] | ((tx: unknown) => Promise<unknown>)) => {
+        if (typeof operations !== 'function') {
+          return Promise.all(operations as Promise<unknown>[]);
+        }
+        const stores = [users, sessions, tokens];
+        const snapshots = stores.map(
+          (store) => new Map([...store].map(([key, row]) => [key, { ...row }])),
+        );
+        try {
+          return await operations(prisma);
+        } catch (error) {
+          stores.forEach((store, i) => {
+            store.clear();
+            snapshots[i].forEach((row, key) => store.set(key, row));
+          });
+          throw error;
+        }
+      },
     ),
   };
   return prisma;

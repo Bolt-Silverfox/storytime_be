@@ -224,7 +224,7 @@ export class PasswordService implements OnModuleDestroy {
     for (let attempt = 1; ; attempt++) {
       const { token, expiresAt } = generateResetCode(RESET_CODE_LIFETIME_HOURS);
       try {
-        await this.authRepository.createToken({
+        await this.authRepository.replaceUserToken({
           userId,
           token: this.tokenService.hashToken(token),
           expiresAt,
@@ -294,12 +294,6 @@ export class PasswordService implements OnModuleDestroy {
         // Continue with the password reset — security alerting must not block it.
       }
     }
-
-    // Delete any existing reset tokens
-    await this.authRepository.deleteUserTokensByType(
-      user.id,
-      TokenType.PASSWORD_RESET,
-    );
 
     const token = await this.issueResetCode(user.id);
 

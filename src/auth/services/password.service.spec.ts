@@ -85,6 +85,7 @@ describe('PasswordService', () => {
       findUserById: jest.fn(),
       deleteUserTokensByType: jest.fn(),
       createToken: jest.fn(),
+      replaceUserToken: jest.fn(),
       findTokenByHashedToken: jest.fn(),
       findTokensByUserEmail: jest.fn().mockResolvedValue([]),
       deleteToken: jest.fn(),
@@ -143,12 +144,12 @@ describe('PasswordService', () => {
         ...mockUser,
         email: 'Test@Example.com',
       });
-      authRepository.createToken.mockResolvedValue(makeToken());
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
 
       await expect(
         service.requestPasswordReset({ email: 'test@example.com' }),
       ).resolves.toEqual({ message: 'Password reset token sent' });
-      expect(authRepository.createToken).toHaveBeenCalledWith(
+      expect(authRepository.replaceUserToken).toHaveBeenCalledWith(
         expect.objectContaining({ userId: mockUser.id }),
       );
     });
@@ -157,7 +158,7 @@ describe('PasswordService', () => {
       // Arrange
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
       authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
-      authRepository.createToken.mockResolvedValue(makeToken());
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
 
       // Act
       const result = await service.requestPasswordReset({
@@ -169,11 +170,8 @@ describe('PasswordService', () => {
       expect(authRepository.findUserByEmailIgnoringCase).toHaveBeenCalledWith(
         'test@example.com',
       );
-      expect(authRepository.deleteUserTokensByType).toHaveBeenCalledWith(
-        'user-1',
-        TokenType.PASSWORD_RESET,
-      );
-      expect(authRepository.createToken).toHaveBeenCalledWith({
+      expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
+      expect(authRepository.replaceUserToken).toHaveBeenCalledWith({
         userId: 'user-1',
         token: 'hashed-reset-token',
         expiresAt: expect.any(Date),
@@ -193,7 +191,7 @@ describe('PasswordService', () => {
       beforeEach(() => {
         authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
         authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
-        authRepository.createToken.mockResolvedValue(makeToken());
+        authRepository.replaceUserToken.mockResolvedValue(makeToken());
       });
 
       const uniqueViolation = () =>
@@ -223,7 +221,7 @@ describe('PasswordService', () => {
           .mockReturnValueOnce({ token: 'code-a', expiresAt: new Date() })
           .mockReturnValueOnce({ token: 'code-b', expiresAt: new Date() });
         tokenService.hashToken.mockImplementation((t) => `h:${t}`);
-        authRepository.createToken
+        authRepository.replaceUserToken
           .mockRejectedValueOnce(uniqueViolation())
           .mockResolvedValueOnce(makeToken());
 
@@ -231,8 +229,8 @@ describe('PasswordService', () => {
           service.requestPasswordReset({ email: 'test@example.com' }),
         ).resolves.toEqual({ message: 'Password reset token sent' });
 
-        expect(authRepository.createToken).toHaveBeenCalledTimes(2);
-        expect(authRepository.createToken).toHaveBeenLastCalledWith(
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(2);
+        expect(authRepository.replaceUserToken).toHaveBeenLastCalledWith(
           expect.objectContaining({ token: 'h:code-b' }),
         );
         expect(eventEmitter.emit).toHaveBeenCalledWith(
@@ -245,7 +243,7 @@ describe('PasswordService', () => {
         (generateResetCode as jest.Mock)
           .mockReturnValueOnce({ token: 'code-a', expiresAt: new Date() })
           .mockReturnValueOnce({ token: 'code-b', expiresAt: new Date() });
-        authRepository.createToken
+        authRepository.replaceUserToken
           .mockRejectedValueOnce(uniqueViolation())
           .mockResolvedValueOnce(makeToken());
 
@@ -258,13 +256,13 @@ describe('PasswordService', () => {
       });
 
       it('gives up with the original error after repeated collisions', async () => {
-        authRepository.createToken.mockRejectedValue(uniqueViolation());
+        authRepository.replaceUserToken.mockRejectedValue(uniqueViolation());
 
         await expect(
           service.requestPasswordReset({ email: 'test@example.com' }),
         ).rejects.toThrow('Unique constraint failed');
 
-        expect(authRepository.createToken).toHaveBeenCalledTimes(5);
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(5);
         expect(eventEmitter.emit).not.toHaveBeenCalledWith(
           'password.reset_requested',
           expect.anything(),
@@ -272,17 +270,32 @@ describe('PasswordService', () => {
       });
 
       it('does not retry unrelated persistence errors', async () => {
-        authRepository.createToken.mockRejectedValue(new Error('db down'));
+        authRepository.replaceUserToken.mockRejectedValue(new Error('db down'));
 
         await expect(
           service.requestPasswordReset({ email: 'test@example.com' }),
         ).rejects.toThrow('db down');
 
-        expect(authRepository.createToken).toHaveBeenCalledTimes(1);
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(1);
+      });
+
+      it('keeps the previous code when its replacement cannot be stored, and sends nothing', async () => {
+        authRepository.replaceUserToken.mockRejectedValue(new Error('db down'));
+
+        await expect(
+          service.requestPasswordReset({ email: 'test@example.com' }),
+        ).rejects.toThrow('db down');
+
+        expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
+        expect(authRepository.deleteToken).not.toHaveBeenCalled();
+        expect(eventEmitter.emit).not.toHaveBeenCalledWith(
+          'password.reset_requested',
+          expect.anything(),
+        );
       });
 
       it('does not retry Prisma errors other than a unique violation', async () => {
-        authRepository.createToken.mockRejectedValue(
+        authRepository.replaceUserToken.mockRejectedValue(
           new Prisma.PrismaClientKnownRequestError('Foreign key failed', {
             code: 'P2003',
             clientVersion: 'test',
@@ -293,7 +306,7 @@ describe('PasswordService', () => {
           service.requestPasswordReset({ email: 'test@example.com' }),
         ).rejects.toThrow('Foreign key failed');
 
-        expect(authRepository.createToken).toHaveBeenCalledTimes(1);
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(1);
       });
     });
 
@@ -304,13 +317,13 @@ describe('PasswordService', () => {
       beforeEach(() => {
         authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
         authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
-        authRepository.createToken.mockResolvedValue(makeToken());
+        authRepository.replaceUserToken.mockResolvedValue(makeToken());
       });
 
       it('issues at most 5 codes per email per hour', async () => {
         for (let i = 0; i < 8; i++) await request();
 
-        expect(authRepository.createToken).toHaveBeenCalledTimes(5);
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(5);
         expect(eventEmitter.emit).toHaveBeenCalledTimes(5);
       });
 
@@ -379,7 +392,7 @@ describe('PasswordService', () => {
           expect(
             authRepository.findUserByEmailIgnoringCase,
           ).not.toHaveBeenCalled();
-          expect(authRepository.createToken).not.toHaveBeenCalled();
+          expect(authRepository.replaceUserToken).not.toHaveBeenCalled();
           expect(eventEmitter.emit).not.toHaveBeenCalled();
           jest.useRealTimers();
           jest.restoreAllMocks();
@@ -396,7 +409,7 @@ describe('PasswordService', () => {
         await new Promise((resolve) => setImmediate(resolve));
 
         expect(fakeRedis.applied).toEqual([]);
-        expect(authRepository.createToken).not.toHaveBeenCalled();
+        expect(authRepository.replaceUserToken).not.toHaveBeenCalled();
       });
 
       it('leaves the existing code untouched when over the cap', async () => {
@@ -419,7 +432,7 @@ describe('PasswordService', () => {
         service.requestPasswordReset({ email: 'nonexistent@example.com' }),
       ).resolves.toEqual({ message: 'Password reset token sent' });
 
-      expect(authRepository.createToken).not.toHaveBeenCalled();
+      expect(authRepository.replaceUserToken).not.toHaveBeenCalled();
       expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
       expect(eventEmitter.emit).not.toHaveBeenCalled();
       expect(JSON.stringify(spies.map((spy) => spy.mock.calls))).not.toContain(
@@ -432,7 +445,7 @@ describe('PasswordService', () => {
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
       authRepository.findKnownUserIP.mockResolvedValue(null);
       authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
-      authRepository.createToken.mockResolvedValue(makeToken());
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
 
       // Act
       await service.requestPasswordReset(
@@ -467,7 +480,7 @@ describe('PasswordService', () => {
       );
       authRepository.touchUserIP.mockResolvedValue(undefined);
       authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
-      authRepository.createToken.mockResolvedValue(makeToken());
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
 
       // Act
       await service.requestPasswordReset(
@@ -490,7 +503,7 @@ describe('PasswordService', () => {
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
       authRepository.findKnownUserIP.mockRejectedValue(new Error('db down'));
       authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
-      authRepository.createToken.mockResolvedValue(makeToken());
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
 
       // Act
       const result = await service.requestPasswordReset(
@@ -501,7 +514,7 @@ describe('PasswordService', () => {
 
       // Assert — reset proceeds despite the alert path failing
       expect(result).toEqual({ message: 'Password reset token sent' });
-      expect(authRepository.createToken).toHaveBeenCalled();
+      expect(authRepository.replaceUserToken).toHaveBeenCalled();
       expect(eventEmitter.emit).toHaveBeenCalledWith(
         'password.reset_requested',
         expect.objectContaining({ userId: 'user-1' }),
@@ -512,7 +525,7 @@ describe('PasswordService', () => {
       // Arrange
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
       authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
-      authRepository.createToken.mockResolvedValue(makeToken());
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
 
       // Act
       await service.requestPasswordReset({ email: 'test@example.com' });
@@ -523,24 +536,22 @@ describe('PasswordService', () => {
       expect(authRepository.touchUserIP).not.toHaveBeenCalled();
     });
 
-    it('should delete existing reset tokens before creating new one', async () => {
-      // Arrange
+    it('replaces the previous codes in one repository call, and sends the new code only after it is stored', async () => {
       const callOrder: string[] = [];
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
-      authRepository.deleteUserTokensByType.mockImplementation(() => {
-        callOrder.push('deleteTokens');
-        return Promise.resolve();
-      });
-      authRepository.createToken.mockImplementation(() => {
-        callOrder.push('createToken');
+      authRepository.replaceUserToken.mockImplementation(() => {
+        callOrder.push('replace');
         return Promise.resolve(makeToken());
       });
+      eventEmitter.emit.mockImplementation((event: string) => {
+        callOrder.push(event);
+        return true;
+      });
 
-      // Act
       await service.requestPasswordReset({ email: 'test@example.com' });
 
-      // Assert
-      expect(callOrder).toEqual(['deleteTokens', 'createToken']);
+      expect(callOrder).toEqual(['replace', 'password.reset_requested']);
+      expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
     });
   });
 
@@ -725,7 +736,7 @@ describe('PasswordService', () => {
         stored = null;
         return Promise.resolve();
       });
-      authRepository.createToken.mockImplementation((data) => {
+      authRepository.replaceUserToken.mockImplementation((data) => {
         stored = { id: 'token-2', hash: data.token };
         return Promise.resolve(makeToken({ id: 'token-2' }));
       });

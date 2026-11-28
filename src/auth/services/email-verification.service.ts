@@ -32,11 +32,7 @@ export class EmailVerificationService {
     const { token, expiresAt } = generateToken(24);
     const hashedToken = this.tokenService.hashToken(token);
 
-    await this.authRepository.deleteUserTokensByType(
-      user.id,
-      TokenType.VERIFICATION,
-    );
-    await this.authRepository.createToken({
+    await this.authRepository.replaceUserToken({
       userId: user.id,
       token: hashedToken,
       expiresAt,

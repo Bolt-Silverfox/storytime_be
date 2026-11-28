@@ -158,6 +158,12 @@ export interface IAuthRepository {
   findTokensByUserEmail(email: string, type: TokenType): Promise<Token[]>;
   deleteToken(id: string): Promise<void>;
   deleteUserTokensByType(userId: string, type: TokenType): Promise<void>;
+  replaceUserToken(data: {
+    userId: string;
+    token: string;
+    expiresAt: Date;
+    type: TokenType;
+  }): Promise<Token>;
 
   // Profile operations
   updateProfile(
