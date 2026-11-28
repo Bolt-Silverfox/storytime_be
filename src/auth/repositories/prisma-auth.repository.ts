@@ -475,6 +475,9 @@ export class PrismaAuthRepository implements IAuthRepository {
     return this.prisma.$transaction(async (prisma) => {
       const tx: IAuthRepositoryTransaction = {
         consumeToken: async (id) => {
+          await prisma.$queryRaw`
+            SELECT users.id FROM users JOIN tokens ON tokens."userId" = users.id
+            WHERE tokens.id = ${id} FOR UPDATE OF users`;
           const [locked] = await prisma.$queryRaw<{ expiresAt: Date }[]>`
             SELECT "expiresAt" FROM "tokens" WHERE "id" = ${id} FOR UPDATE`;
           if (!locked || isTokenExpired(locked)) return false;
