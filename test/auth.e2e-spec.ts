@@ -761,6 +761,11 @@ describe('Authentication (e2e)', () => {
       const email = 'first_last%x@example.com';
       await registerUser(email);
       seedToken(email, '34567890', TokenType.PASSWORD_RESET);
+      const seeded = createHash('sha256').update('34567890').digest('hex');
+      const before = await request(server)
+        .post('/api/v1/auth/validate-reset-token')
+        .send({ token: '34567890', email });
+      expectSuccessResponse(before, 201);
 
       for (let i = 0; i < 5; i++) {
         const miss = await request(server)
@@ -773,6 +778,7 @@ describe('Authentication (e2e)', () => {
         .send({ token: '34567890', email });
 
       expect(valid.status).toBe(404);
+      expect(mockState.tokens.has(seeded)).toBe(false);
     });
 
     it('should reject reset with weak password', async () => {
