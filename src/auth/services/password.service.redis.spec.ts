@@ -1,7 +1,8 @@
 import { HttpException, OnModuleDestroy } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { createServer, connect, Server, Socket } from 'net';
-import { Redis } from 'ioredis';
+import { randomBytes, randomUUID } from 'crypto';
+import { Redis, RedisOptions } from 'ioredis';
 import { PasswordService, RESET_REDIS_MAX_IN_FLIGHT } from './password.service';
 import { TokenService } from './token.service';
 import { RedisService } from '@/redis/redis.service';
@@ -92,7 +93,7 @@ d('PasswordService reset attempts against a real Redis', () => {
     }
   };
 
-  const runId = `${process.pid}-${Date.now()}`;
+  const runId = randomUUID();
   const unrelatedKey = `unrelated:${runId}`;
   const clientName = `rt-reset-under-test-${runId}`;
   const noSelectUser = `rt-reset-noselect-${runId}`;
@@ -100,6 +101,16 @@ d('PasswordService reset attempts against a real Redis', () => {
   let testNumber = 0;
   let endpoint: ScratchRedisEndpoint;
   let sentinelWritten = false;
+  let aclUserRequested = false;
+  const pendingAdminKey = () => `${counterKey()}-admin-pending`;
+  const verifiedOnly: RedisOptions = {
+    lazyConnect: true,
+    commandTimeout: 2000,
+    enableOfflineQueue: false,
+    autoResendUnfulfilledCommands: false,
+    maxRetriesPerRequest: 0,
+    retryStrategy: () => null,
+  };
 
   const withinDeadline = async <T>(work: Promise<T>, what: string) => {
     let timer: NodeJS.Timeout | undefined;
@@ -127,15 +138,7 @@ d('PasswordService reset attempts against a real Redis', () => {
   };
 
   const openAdmin = async () => {
-    const opened = new Redis({
-      ...endpoint,
-      lazyConnect: true,
-      commandTimeout: 2000,
-      enableOfflineQueue: false,
-      autoResendUnfulfilledCommands: false,
-      maxRetriesPerRequest: 0,
-      retryStrategy: () => null,
-    });
+    const opened = new Redis({ ...endpoint, ...verifiedOnly });
     try {
       await withinDeadline(opened.connect(), 'Admin connection');
       await assertOnScratchDb(opened, 'Admin connection');
@@ -167,8 +170,13 @@ d('PasswordService reset attempts against a real Redis', () => {
     if (!admin) return;
     try {
       const cleanup = await scratchAdmin();
-      await cleanup.call('ACL', 'DELUSER', noSelectUser);
-      if (sentinelWritten) await cleanup.del(unrelatedKey);
+      try {
+        if (aclUserRequested) {
+          await cleanup.call('ACL', 'DELUSER', noSelectUser);
+        }
+      } finally {
+        if (sentinelWritten) await cleanup.del(unrelatedKey);
+      }
     } finally {
       admin.disconnect();
     }
@@ -246,25 +254,33 @@ d('PasswordService reset attempts against a real Redis', () => {
     client?.disconnect();
     client = undefined;
     if (!sentinelWritten) return;
-    await (await scratchAdmin()).del(counterKey(), spareCounterKey());
+    await (
+      await scratchAdmin()
+    ).del(counterKey(), spareCounterKey(), pendingAdminKey());
   });
 
-  const replyProxy = async () => {
+  const replyProxy = async (
+    options: RedisOptions = {
+      enableOfflineQueue: true,
+      maxRetriesPerRequest: null,
+      retryStrategy: () => 300,
+    },
+  ) => {
     const sockets: Socket[] = [];
     const held: Array<() => void> = [];
     const state = {
       mode: 'passed' as 'passed' | 'held' | 'dropped',
     };
     const stalled = new Set<Socket>();
-    let evalsSent = 0;
+    const sent = new Map<string, number>();
     const proxy: Server = createServer((downstream) => {
       const server = connect(endpoint.port, endpoint.host);
       sockets.push(downstream, server);
       const commands = new RespCommandReader();
       downstream.on('data', (chunk: Buffer) => {
-        evalsSent += commands
-          .push(chunk)
-          .filter((name) => name === 'eval').length;
+        for (const name of commands.push(chunk)) {
+          sent.set(name, (sent.get(name) ?? 0) + 1);
+        }
         server.write(chunk);
       });
       server.on('data', (chunk) => {
@@ -292,9 +308,7 @@ d('PasswordService reset attempts against a real Redis', () => {
       username: endpoint.username,
       password: endpoint.password,
       db: endpoint.db,
-      enableOfflineQueue: true,
-      maxRetriesPerRequest: null,
-      retryStrategy: () => 300,
+      ...options,
       connectionName: proxyName,
     });
     const close = async () => {
@@ -303,6 +317,9 @@ d('PasswordService reset attempts against a real Redis', () => {
       await new Promise((resolve) => proxy.close(resolve));
     };
     try {
+      if (options.lazyConnect) {
+        await withinDeadline(proxied.connect(), 'Reply proxy');
+      }
       await assertOnScratchDb(proxied, 'Reply proxy');
     } catch (error) {
       await close();
@@ -320,8 +337,9 @@ d('PasswordService reset attempts against a real Redis', () => {
       reset: () => sockets.forEach((socket) => socket.destroy()),
       stallOpenSockets: () => sockets.forEach((socket) => stalled.add(socket)),
       get evalsSent() {
-        return evalsSent;
+        return sent.get('eval') ?? 0;
       },
+      sent: (name: string) => sent.get(name) ?? 0,
       close,
     };
   };
@@ -350,20 +368,37 @@ d('PasswordService reset attempts against a real Redis', () => {
     }
   });
 
-  it('answers 503 and keeps no count on any database when the reset connection cannot select the scratch database', async () => {
-    const secret = `rt-${runId}-${Math.random().toString(36).slice(2)}`;
-    let restricted: Redis | undefined;
-    const databaseZero = new Redis({
-      ...endpoint,
-      db: 0,
-      lazyConnect: true,
-      commandTimeout: 2000,
-      enableOfflineQueue: false,
-      autoResendUnfulfilledCommands: false,
-      maxRetriesPerRequest: 0,
-      retryStrategy: () => null,
-    });
+  it('fails an admin write that is pending when its socket drops and never sends it again', async () => {
+    const link = await replyProxy(verifiedOnly);
     try {
+      link.replies = 'held';
+      const pending = link.client.set(pendingAdminKey(), 'pending');
+      const outcome = pending.then(
+        () => 'resolved',
+        (error: Error) => error.message,
+      );
+      await waitFor(() => link.sent('set') === 1);
+      expect(link.sent('set')).toBe(1);
+
+      link.reset();
+
+      expect(await withinDeadline(outcome, 'Pending admin write')).not.toBe(
+        'resolved',
+      );
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(link.sent('set')).toBe(1);
+      expect(link.client.status).toBe('end');
+    } finally {
+      await link.close();
+    }
+  });
+
+  it('answers 503 and keeps no count on any database when the reset connection cannot select the scratch database', async () => {
+    const secret = randomBytes(32).toString('hex');
+    let restricted: Redis | undefined;
+    const databaseZero = new Redis({ ...endpoint, ...verifiedOnly, db: 0 });
+    try {
+      aclUserRequested = true;
       await admin.call(
         'ACL',
         'SETUSER',

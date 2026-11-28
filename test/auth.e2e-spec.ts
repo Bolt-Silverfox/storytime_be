@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { Test, TestingModule } from '@nestjs/testing';
 import {
   Global,
@@ -1008,7 +1009,7 @@ function createMockPrismaService() {
           error.code = 'P2002';
           return Promise.reject(error);
         }
-        const id = `user-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const id = `user-${randomUUID()}`;
         const user = {
           id,
           email,
@@ -1054,7 +1055,7 @@ function createMockPrismaService() {
     session: {
       create: jest.fn(({ data }: { data: Record<string, unknown> }) => {
         const session = {
-          id: `session-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          id: `session-${randomUUID()}`,
           ...data,
           createdAt: new Date(),
           isActive: true,
@@ -1104,7 +1105,7 @@ function createMockPrismaService() {
     token: {
       create: jest.fn(({ data }: { data: Record<string, unknown> }) => {
         const token = {
-          id: `token-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          id: `token-${randomUUID()}`,
           ...data,
           createdAt: new Date(),
           isUsed: false,
@@ -1193,7 +1194,7 @@ function createMockPrismaService() {
     }),
     profile: {
       create: jest.fn(({ data }: { data: Record<string, unknown> }) =>
-        Promise.resolve({ id: `profile-${Date.now()}`, ...data }),
+        Promise.resolve({ id: `profile-${randomUUID()}`, ...data }),
       ),
       update: jest.fn(({ data }: { data: Record<string, unknown> }) =>
         Promise.resolve(data),
