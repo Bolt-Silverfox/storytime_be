@@ -132,6 +132,61 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
     ]);
   });
 
+  it('leaves exactly one live reset code when two replacements for one user race', async () => {
+    const observer = new PrismaClient({ datasources: { db: { url } } });
+    let releaseBlocker!: () => void;
+    const blockerReleased = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
+    let blockerLocked!: () => void;
+    const lockedByBlocker = new Promise<void>((resolve) => {
+      blockerLocked = resolve;
+    });
+    const blocker = prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM tokens WHERE token = ${own('rt-1')} FOR UPDATE`;
+        blockerLocked();
+        await blockerReleased;
+      },
+      { timeout: 20_000 },
+    );
+    const replace = (token: string) =>
+      repo.replaceUserToken({
+        userId: own('rt-owner'),
+        token: own(token),
+        expiresAt,
+        type: TokenType.PASSWORD_RESET,
+      });
+    let replacements: Promise<unknown> | undefined;
+    try {
+      await lockedByBlocker;
+      replacements = Promise.all([replace('rt-race-a'), replace('rt-race-b')]);
+
+      let waitingOnLock = 0;
+      for (let i = 0; i < 200 && waitingOnLock < 2; i++) {
+        const [row] = await observer.$queryRaw<{ waiting: number }[]>`
+          SELECT count(*)::int AS waiting FROM pg_stat_activity
+          WHERE wait_event_type = 'Lock' AND datname = current_database()
+          AND application_name = ${applicationName}`;
+        waitingOnLock = row.waiting;
+        if (waitingOnLock < 2) await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(waitingOnLock).toBe(2);
+    } finally {
+      releaseBlocker();
+      await blocker;
+      await replacements;
+      await observer.$disconnect();
+    }
+
+    const live = await prisma.token.findMany({
+      where: { userId: own('rt-owner'), type: TokenType.PASSWORD_RESET },
+      select: { token: true },
+    });
+    expect(live).toHaveLength(1);
+    expect([own('rt-race-a'), own('rt-race-b')]).toContain(live[0].token);
+  });
+
   const claimAndWrite = (id: string, userId: string) =>
     repo.transaction(async (tx) => {
       const claimed = await tx.consumeToken(id);

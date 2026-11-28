@@ -333,6 +333,7 @@ export class PrismaAuthRepository implements IAuthRepository {
     type: TokenType;
   }): Promise<Token> {
     return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM users WHERE id = ${data.userId} FOR UPDATE`;
       await tx.token.deleteMany({
         where: { userId: data.userId, type: data.type },
       });
