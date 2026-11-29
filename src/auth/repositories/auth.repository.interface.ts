@@ -112,10 +112,12 @@ export interface IAuthRepository {
   linkGoogleAccountIfUnset(
     userId: string,
     googleId: string,
+    options?: { verifyEmail?: boolean },
   ): Promise<{ count: number }>;
   linkAppleAccountIfUnset(
     userId: string,
     appleId: string,
+    options?: { verifyEmail?: boolean },
   ): Promise<{ count: number }>;
 
   // Session operations

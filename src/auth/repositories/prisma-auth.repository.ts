@@ -54,8 +54,10 @@ export class PrismaAuthRepository implements IAuthRepository {
   async findUserByEmailWithRelations(
     email: string,
   ): Promise<UserWithProfileAvatarAndKidCount | null> {
+    const account = await this.findUserByEmailIgnoringCase(email);
+    if (!account) return null;
     return this.prisma.user.findUnique({
-      where: { email },
+      where: { id: account.id },
       include: {
         profile: true,
         avatar: true,
@@ -207,20 +209,22 @@ export class PrismaAuthRepository implements IAuthRepository {
   async linkGoogleAccountIfUnset(
     userId: string,
     googleId: string,
+    options: { verifyEmail?: boolean } = {},
   ): Promise<{ count: number }> {
     return this.prisma.user.updateMany({
       where: { id: userId, googleId: null, isDeleted: false },
-      data: { googleId },
+      data: { googleId, ...(options.verifyEmail && { isEmailVerified: true }) },
     });
   }
 
   async linkAppleAccountIfUnset(
     userId: string,
     appleId: string,
+    options: { verifyEmail?: boolean } = {},
   ): Promise<{ count: number }> {
     return this.prisma.user.updateMany({
       where: { id: userId, appleId: null, isDeleted: false },
-      data: { appleId },
+      data: { appleId, ...(options.verifyEmail && { isEmailVerified: true }) },
     });
   }
 

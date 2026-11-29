@@ -14,12 +14,16 @@ import { UserDto } from '../dto/auth.dto';
 import appleSigninAuth from 'apple-signin-auth';
 import * as crypto from 'crypto';
 import { ConfigService } from '@nestjs/config';
-import { Role, User } from '@prisma/client';
+import { Prisma, Role, User } from '@prisma/client';
 import {
   AUTH_REPOSITORY,
   IAuthRepository,
   UserWithProfileAndAvatar,
 } from '../repositories';
+
+const isUniqueViolation = (error: unknown) =>
+  error instanceof Prisma.PrismaClientKnownRequestError &&
+  error.code === 'P2002';
 
 interface OAuthPayload {
   googleId?: string;
@@ -152,26 +156,56 @@ export class OAuthService {
     }
   }
 
-  private async linkProviderIfUnset(
+  private findUserByProviderSubject(
+    googleId: string | undefined,
+    appleId: string | undefined,
+  ): Promise<UserWithProfileAndAvatar | null> {
+    if (googleId) return this.authRepository.findUserByGoogleId(googleId);
+    if (appleId) return this.authRepository.findUserByAppleId(appleId);
+    return Promise.resolve(null);
+  }
+
+  private async linkVerifiedProvider(
     existing: Pick<User, 'id' | 'googleId' | 'appleId'>,
     googleId: string | undefined,
     appleId: string | undefined,
+  ): Promise<UserWithProfileAndAvatar | null> {
+    const linked =
+      googleId && existing.googleId === null
+        ? await this.linkUnlessTaken(() =>
+            this.authRepository.linkGoogleAccountIfUnset(
+              existing.id,
+              googleId,
+              {
+                verifyEmail: true,
+              },
+            ),
+          )
+        : !googleId && appleId && existing.appleId === null
+          ? await this.linkUnlessTaken(() =>
+              this.authRepository.linkAppleAccountIfUnset(
+                existing.id,
+                appleId,
+                {
+                  verifyEmail: true,
+                },
+              ),
+            )
+          : false;
+    if (linked) return this.authRepository.findUserByIdWithProfile(existing.id);
+    const holder = await this.findUserByProviderSubject(googleId, appleId);
+    return holder?.id === existing.id ? holder : null;
+  }
+
+  private async linkUnlessTaken(
+    link: () => Promise<{ count: number }>,
   ): Promise<boolean> {
-    if (googleId && existing.googleId === null) {
-      const linked = await this.authRepository.linkGoogleAccountIfUnset(
-        existing.id,
-        googleId,
-      );
-      return linked.count === 1;
+    try {
+      return (await link()).count === 1;
+    } catch (error) {
+      if (isUniqueViolation(error)) return false;
+      throw error;
     }
-    if (!googleId && appleId && existing.appleId === null) {
-      const linked = await this.authRepository.linkAppleAccountIfUnset(
-        existing.id,
-        appleId,
-      );
-      return linked.count === 1;
-    }
-    return false;
   }
 
   // ==================== INTERNAL: Unified OAuth upsert logic ====================
@@ -184,11 +218,7 @@ export class OAuthService {
     let user: UserWithProfileAndAvatar | null = null;
 
     // 1. Try find by googleId or appleId
-    if (googleId) {
-      user = await this.authRepository.findUserByGoogleId(googleId);
-    } else if (appleId) {
-      user = await this.authRepository.findUserByAppleId(appleId);
-    }
+    user = await this.findUserByProviderSubject(googleId, appleId);
 
     // 2. Try find by email
     if (!user) {
@@ -196,17 +226,15 @@ export class OAuthService {
         await this.authRepository.findUserByEmailIgnoringCase(sentEmail);
 
       if (existing) {
-        if (
-          emailVerified !== true ||
-          !(await this.linkProviderIfUnset(existing, googleId, appleId))
-        ) {
+        user =
+          emailVerified === true
+            ? await this.linkVerifiedProvider(existing, googleId, appleId)
+            : null;
+        if (!user) {
           throw new UnauthorizedException(
             'Sign in with your password to link this provider',
           );
         }
-        user = await this.authRepository.updateUserWithRelations(existing.id, {
-          isEmailVerified: true,
-        });
       }
     }
 
@@ -216,20 +244,26 @@ export class OAuthService {
       const hashedPassword =
         await this.passwordService.hashPassword(randomPassword);
 
-      user = await this.authRepository.createUser({
-        name: name || email || 'User',
-        email,
-        passwordHash: hashedPassword,
-        isEmailVerified: emailVerified === true,
-        googleId: googleId || null,
-        appleId: appleId || null,
-        role: Role.parent,
-        profile: {
-          create: {
-            country: 'NG',
+      try {
+        user = await this.authRepository.createUser({
+          name: name || email || 'User',
+          email,
+          passwordHash: hashedPassword,
+          isEmailVerified: emailVerified === true,
+          googleId: googleId || null,
+          appleId: appleId || null,
+          role: Role.parent,
+          profile: {
+            create: {
+              country: 'NG',
+            },
           },
-        },
-      });
+        });
+      } catch (error) {
+        if (!isUniqueViolation(error)) throw error;
+        user = await this.findUserByProviderSubject(googleId, appleId);
+        if (!user) throw error;
+      }
 
       // side-effects are handled by event listeners
     }
@@ -239,11 +273,17 @@ export class OAuthService {
       let avatar = await this.authRepository.findAvatarByUrl(picture);
 
       if (!avatar) {
-        avatar = await this.authRepository.createAvatar({
-          url: picture,
-          name: `oauth_${googleId || appleId || user.id}`,
-          isSystemAvatar: false,
-        });
+        try {
+          avatar = await this.authRepository.createAvatar({
+            url: picture,
+            name: `oauth_${googleId || appleId || user.id}`,
+            isSystemAvatar: false,
+          });
+        } catch (error) {
+          if (!isUniqueViolation(error)) throw error;
+          avatar = await this.authRepository.findAvatarByUrl(picture);
+          if (!avatar) throw error;
+        }
       }
 
       if (user.avatarId !== avatar.id) {

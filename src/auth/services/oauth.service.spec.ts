@@ -13,7 +13,7 @@ import { makeUser } from '@/shared/testing/prisma-fixtures';
 import { NotificationPreferenceService } from '@/notification/services/notification-preference.service';
 import { OAuth2Client } from 'google-auth-library';
 import { ConfigService } from '@nestjs/config';
-import { Role } from '@prisma/client';
+import { Prisma, Role } from '@prisma/client';
 
 // Mock google-auth-library
 jest.mock('google-auth-library', () => ({
@@ -58,6 +58,7 @@ describe('OAuthService', () => {
       findUserByEmailIgnoringCase: jest.fn(),
       linkGoogleAccountIfUnset: jest.fn().mockResolvedValue({ count: 1 }),
       linkAppleAccountIfUnset: jest.fn().mockResolvedValue({ count: 1 }),
+      findUserByIdWithProfile: jest.fn().mockResolvedValue(mockUser),
       updateUser: jest.fn(),
       updateUserWithRelations: jest.fn(),
       createUser: jest.fn(),
@@ -189,7 +190,9 @@ describe('OAuthService', () => {
           }),
         });
         authRepository.findUserByGoogleId.mockResolvedValue(null);
-        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(
+          unlinkedUser,
+        );
 
         await expect(
           service.loginWithGoogleIdToken('valid-token'),
@@ -203,6 +206,54 @@ describe('OAuthService', () => {
         expect(tokenService.createTokenPair).not.toHaveBeenCalled();
       },
     );
+
+    it('uses the avatar a concurrent first sign-in created when this avatar create hits the unique index', async () => {
+      googleClient.verifyIdToken.mockResolvedValue({
+        getPayload: () => ({
+          sub: 'google-123',
+          email: 'test@example.com',
+          email_verified: true,
+          picture: 'https://example.com/p.png',
+        }),
+      });
+      authRepository.findUserByGoogleId.mockResolvedValue({
+        ...mockUser,
+        avatarId: null,
+      });
+      authRepository.findAvatarByUrl
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          id: 'avatar-winner',
+          name: 'oauth_google-123',
+          displayName: null,
+          url: 'https://example.com/p.png',
+          isSystemAvatar: false,
+          publicId: null,
+          createdAt: new Date(),
+          isDeleted: false,
+          deletedAt: null,
+        });
+      authRepository.createAvatar.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+          code: 'P2002',
+          clientVersion: 'test',
+        }),
+      );
+      authRepository.updateUserWithRelations.mockResolvedValue(mockUser);
+      authRepository.countKidsByParentId.mockResolvedValue(0);
+      tokenService.createTokenPair.mockResolvedValue({
+        jwt: 'jwt-token',
+        refreshToken: 'refresh-token',
+      });
+
+      await service.loginWithGoogleIdToken('valid-token');
+
+      expect(authRepository.updateUserWithRelations).toHaveBeenCalledWith(
+        mockUser.id,
+        { avatarId: 'avatar-winner' },
+      );
+      expect(tokenService.createTokenPair).toHaveBeenCalled();
+    });
 
     it('links an existing account when Google reports the email as verified', async () => {
       googleClient.verifyIdToken.mockResolvedValue({
@@ -228,6 +279,7 @@ describe('OAuthService', () => {
       expect(authRepository.linkGoogleAccountIfUnset).toHaveBeenCalledWith(
         mockUser.id,
         'google-owner',
+        { verifyEmail: true },
       );
       expect(tokenService.createTokenPair).toHaveBeenCalled();
     });
@@ -301,11 +353,126 @@ describe('OAuthService', () => {
           provider === 'google'
             ? authRepository.linkGoogleAccountIfUnset
             : authRepository.linkAppleAccountIfUnset,
-        ).toHaveBeenCalledWith(unlinkedUser.id, `${provider}-new`);
+        ).toHaveBeenCalledWith(unlinkedUser.id, `${provider}-new`, {
+          verifyEmail: true,
+        });
         expect(authRepository.updateUserWithRelations).not.toHaveBeenCalled();
         expect(tokenService.createTokenPair).not.toHaveBeenCalled();
       },
     );
+
+    it.each(['google', 'apple'] as const)(
+      'links %s and verifies the email in one write, with no follow-up account write',
+      async (provider) => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
+          ...unlinkedUser,
+          isEmailVerified: false,
+        });
+
+        await verifiedProviderLogin(provider);
+
+        expect(
+          provider === 'google'
+            ? authRepository.linkGoogleAccountIfUnset
+            : authRepository.linkAppleAccountIfUnset,
+        ).toHaveBeenCalledWith(unlinkedUser.id, `${provider}-new`, {
+          verifyEmail: true,
+        });
+        expect(authRepository.updateUserWithRelations).not.toHaveBeenCalled();
+        expect(authRepository.findUserByIdWithProfile).toHaveBeenCalledWith(
+          unlinkedUser.id,
+        );
+        expect(tokenService.createTokenPair).toHaveBeenCalled();
+      },
+    );
+
+    it.each(['google', 'apple'] as const)(
+      'issues no session and makes no other write when the %s link write fails',
+      async (provider) => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(
+          unlinkedUser,
+        );
+        authRepository.linkGoogleAccountIfUnset.mockRejectedValue(
+          new Error('db down'),
+        );
+        authRepository.linkAppleAccountIfUnset.mockRejectedValue(
+          new Error('db down'),
+        );
+
+        await expect(verifiedProviderLogin(provider)).rejects.toThrow(
+          'db down',
+        );
+
+        expect(authRepository.updateUserWithRelations).not.toHaveBeenCalled();
+        expect(authRepository.createUser).not.toHaveBeenCalled();
+        expect(tokenService.createTokenPair).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['google', 'apple'] as const)(
+      'signs in a %s subject that a concurrent sign-in linked to the same account first',
+      async (provider) => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(
+          unlinkedUser,
+        );
+        authRepository.linkGoogleAccountIfUnset.mockResolvedValue({ count: 0 });
+        authRepository.linkAppleAccountIfUnset.mockResolvedValue({ count: 0 });
+        const winner = { ...mockUser, id: unlinkedUser.id };
+        (provider === 'google'
+          ? authRepository.findUserByGoogleId
+          : authRepository.findUserByAppleId
+        )
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce(winner);
+
+        await verifiedProviderLogin(provider);
+
+        expect(tokenService.createTokenPair).toHaveBeenCalledWith(
+          expect.objectContaining({ id: unlinkedUser.id }),
+        );
+        expect(authRepository.updateUserWithRelations).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['google', 'apple'] as const)(
+      'signs in the account a concurrent first %s sign-in created when this create hits the unique index',
+      async (provider) => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
+        authRepository.createUser.mockRejectedValue(
+          new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+            code: 'P2002',
+            clientVersion: 'test',
+          }),
+        );
+        (provider === 'google'
+          ? authRepository.findUserByGoogleId
+          : authRepository.findUserByAppleId
+        )
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce(mockUser);
+
+        await verifiedProviderLogin(provider);
+
+        expect(tokenService.createTokenPair).toHaveBeenCalledWith(
+          expect.objectContaining({ id: mockUser.id }),
+        );
+      },
+    );
+
+    it('keeps the unique-index error when no account holds the subject after a failed create', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
+      authRepository.createUser.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+          code: 'P2002',
+          clientVersion: 'test',
+        }),
+      );
+
+      await expect(verifiedProviderLogin('google')).rejects.toThrow(
+        'Unique constraint failed',
+      );
+      expect(tokenService.createTokenPair).not.toHaveBeenCalled();
+    });
 
     it('links Apple to an account that has only a Google link', async () => {
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
@@ -318,6 +485,7 @@ describe('OAuthService', () => {
       expect(authRepository.linkAppleAccountIfUnset).toHaveBeenCalledWith(
         mockUser.id,
         'apple-new',
+        { verifyEmail: true },
       );
       expect(authRepository.linkGoogleAccountIfUnset).not.toHaveBeenCalled();
       expect(tokenService.createTokenPair).toHaveBeenCalled();
@@ -360,6 +528,7 @@ describe('OAuthService', () => {
       expect(authRepository.linkGoogleAccountIfUnset).toHaveBeenCalledWith(
         stored.id,
         'google-owner',
+        { verifyEmail: true },
       );
       expect(authRepository.createUser).not.toHaveBeenCalled();
     });

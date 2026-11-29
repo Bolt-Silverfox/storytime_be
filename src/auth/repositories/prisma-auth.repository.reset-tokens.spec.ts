@@ -460,7 +460,21 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
   });
 
   it('does not claim a token that expired while waiting for a claim that rolled back', async () => {
-    const expiresAt = new Date(Date.now() + 1500);
+    jest.useFakeTimers({
+      doNotFake: [
+        'hrtime',
+        'nextTick',
+        'performance',
+        'queueMicrotask',
+        'setImmediate',
+        'clearImmediate',
+        'setInterval',
+        'clearInterval',
+        'setTimeout',
+        'clearTimeout',
+      ],
+    });
+    const expiresAt = new Date(Date.now() + 60_000);
     const { id } = await prisma.token.update({
       where: { token: own('rt-1') },
       data: { expiresAt },
@@ -514,9 +528,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       expect(waitingOnLock).toBe(1);
       expect(Date.now()).toBeLessThan(expiresAt.getTime());
 
-      await new Promise((r) =>
-        setTimeout(r, expiresAt.getTime() - Date.now() + 50),
-      );
+      jest.setSystemTime(expiresAt.getTime() + 1000);
       releaseFirst();
 
       expect(await first).toBe('rolled back');
@@ -531,6 +543,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       releaseFirst();
       await Promise.allSettled([first, second]);
       await observer.$disconnect();
+      jest.useRealTimers();
     }
   }, 15_000);
 
@@ -564,6 +577,75 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
 
     await expect(repo.deleteToken(id)).resolves.toBeUndefined();
     expect(await remaining()).toEqual([own('rt-2'), own('rt-3'), own('rt-4')]);
+  });
+
+  describe('linking a provider by verified email', () => {
+    const account = () =>
+      prisma.user.findUniqueOrThrow({
+        where: { id: own('rt-owner') },
+        select: { googleId: true, appleId: true, isEmailVerified: true },
+      });
+
+    it.each([
+      [
+        'google',
+        (id: string, sub: string) =>
+          repo.linkGoogleAccountIfUnset(id, sub, { verifyEmail: true }),
+      ],
+      [
+        'apple',
+        (id: string, sub: string) =>
+          repo.linkAppleAccountIfUnset(id, sub, { verifyEmail: true }),
+      ],
+    ] as const)(
+      'sets the %s subject and email verification in one write',
+      async (provider, link) => {
+        await expect(
+          link(own('rt-owner'), own(`${provider}-sub`)),
+        ).resolves.toEqual({
+          count: 1,
+        });
+
+        expect(await account()).toEqual({
+          googleId: provider === 'google' ? own('google-sub') : null,
+          appleId: provider === 'apple' ? own('apple-sub') : null,
+          isEmailVerified: true,
+        });
+      },
+    );
+
+    it.each([
+      [
+        'google',
+        'googleId',
+        (id: string, sub: string) =>
+          repo.linkGoogleAccountIfUnset(id, sub, { verifyEmail: true }),
+      ],
+      [
+        'apple',
+        'appleId',
+        (id: string, sub: string) =>
+          repo.linkAppleAccountIfUnset(id, sub, { verifyEmail: true }),
+      ],
+    ] as const)(
+      'applies neither the %s subject nor verification when the subject belongs to another account',
+      async (provider, field, link) => {
+        await prisma.user.update({
+          where: { id: own('rt-other') },
+          data: { [field]: own(`${provider}-taken`) },
+        });
+
+        await expect(
+          link(own('rt-owner'), own(`${provider}-taken`)),
+        ).rejects.toMatchObject({ code: 'P2002' });
+
+        expect(await account()).toEqual({
+          googleId: null,
+          appleId: null,
+          isEmailVerified: false,
+        });
+      },
+    );
   });
 
   describe('findUserByEmailIgnoringCase', () => {
@@ -665,6 +747,24 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         });
 
         expect(await found(email)).toEqual([own(`code-${selected}`)]);
+      },
+    );
+
+    it.each([
+      [`mixed.only@${domain}`, 'ci-mixed'],
+      [`CI-Case@${domain}`, 'ci-older'],
+      [`ci-case@${domain}`, 'ci-newer'],
+      [`dup-a@${domain}`, 'ci-dup-older'],
+    ])(
+      'signs in %s to the same account password reset selects',
+      async (email, selected) => {
+        const found = await repo.findUserByEmailWithRelations(email);
+
+        expect(found?.id).toBe(own(selected));
+        expect(found?.id).toBe(
+          (await repo.findUserByEmailIgnoringCase(email))?.id,
+        );
+        expect(found?._count).toEqual({ kids: 0 });
       },
     );
 
