@@ -1,5 +1,6 @@
 import { PrismaAuthRepository } from './prisma-auth.repository';
 import { PrismaService } from '../../prisma/prisma.service';
+import { TokenType } from '../dto/auth.dto';
 
 describe('PrismaAuthRepository.findUserByEmailIgnoringCase', () => {
   const repoFor = (matchingIds: string[], loaded: unknown[]) =>
@@ -59,6 +60,38 @@ describe('PrismaAuthRepository.findUserByEmailIgnoringCase', () => {
       const found = await repo.findUserByEmailWithRelations('old@example.com');
 
       expect(found?.id).toBe('user-1');
+    });
+  });
+
+  describe('findTokensByUserEmail', () => {
+    const withTokens = (holdersAfterRead: string[]) =>
+      new PrismaAuthRepository({
+        $queryRaw: jest
+          .fn()
+          .mockResolvedValueOnce([{ id: 'user-1' }])
+          .mockResolvedValueOnce(holdersAfterRead.map((id) => ({ id }))),
+        user: {
+          findMany: jest
+            .fn()
+            .mockResolvedValue([{ id: 'user-1', email: 'Old@Example.com' }]),
+        },
+        token: { findMany: jest.fn().mockResolvedValue([{ id: 'code-1' }]) },
+      } as unknown as PrismaService);
+
+    it('returns no codes when the owner moved to another email after the account was selected', async () => {
+      const repo = withTokens([]);
+
+      await expect(
+        repo.findTokensByUserEmail('old@example.com', TokenType.PASSWORD_RESET),
+      ).resolves.toEqual([]);
+    });
+
+    it('returns the codes of an owner who still holds the email after they are read', async () => {
+      const repo = withTokens(['user-1']);
+
+      await expect(
+        repo.findTokensByUserEmail('old@example.com', TokenType.PASSWORD_RESET),
+      ).resolves.toEqual([{ id: 'code-1' }]);
     });
   });
 

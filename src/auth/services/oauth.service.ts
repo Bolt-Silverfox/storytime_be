@@ -249,7 +249,7 @@ export class OAuthService {
     if (!user) {
       if (emailVerified !== true) {
         throw new BadRequestException(
-          'Email not verified. Please check your inbox.',
+          'Your email is not verified with the sign-in provider. Verify it there or choose another sign-in method.',
         );
       }
       const randomPassword = crypto.randomBytes(16).toString('hex');

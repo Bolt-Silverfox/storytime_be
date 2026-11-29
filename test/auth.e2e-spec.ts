@@ -103,6 +103,7 @@ describe('Authentication (e2e)', () => {
           GOOGLE_CLIENT_ID: 'test-google-client-id',
           GOOGLE_CLIENT_SECRET: 'test-google-client-secret',
           BACKEND_BASE_URL: 'http://localhost:3000',
+          WEB_APP_BASE_URL: 'http://localhost:3001',
           APPLE_CLIENT_ID: 'test-apple-client-id',
           APPLE_TEAM_ID: 'test-team-id',
           APPLE_KEY_ID: 'test-key-id',
@@ -967,7 +968,9 @@ describe('Authentication (e2e)', () => {
       });
 
       expect(res.status).toBe(302);
-      expect(res.headers.location).toMatch(/\/oauth-success\?jwt=.+&refresh=/);
+      expect(res.headers.location).toMatch(
+        /^http:\/\/localhost:3001\/oauth-success\?jwt=.+&refresh=/,
+      );
       expect(mockState.users.get(email)).toEqual(
         expect.objectContaining({
           googleId: 'google-verified-browser',
@@ -1254,7 +1257,16 @@ function createMockPrismaService() {
             .map((user) => ({ id: user.id })),
         );
       }
+      const statement = sql.join('?');
+      if (statement.includes('FROM users WHERE id =')) {
+        const user = userById(value);
+        return Promise.resolve(user ? [{ email: user.email }] : []);
+      }
       const found = tokenById(value);
+      if (statement.includes('FOR UPDATE OF users')) {
+        const owner = found && userById(found[1].userId);
+        return Promise.resolve(owner ? [{ email: owner.email }] : []);
+      }
       return Promise.resolve(found ? [{ expiresAt: found[1].expiresAt }] : []);
     }),
     $executeRaw: jest.fn(() => Promise.resolve(1)),

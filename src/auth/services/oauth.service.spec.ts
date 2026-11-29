@@ -574,7 +574,7 @@ describe('OAuthService', () => {
 
         await expect(login).rejects.toEqual(
           new BadRequestException(
-            'Email not verified. Please check your inbox.',
+            'Your email is not verified with the sign-in provider. Verify it there or choose another sign-in method.',
           ),
         );
         expect(authRepository.createUser).not.toHaveBeenCalled();

@@ -725,7 +725,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
   describe('creating accounts whose emails differ only in casing', () => {
     const racers = [`Race.Case@${domain}`, `race.case@${domain}`];
     const cleanup = () =>
-      prisma.user.deleteMany({
+      prisma?.user.deleteMany({
         where: { email: { in: racers } },
       });
     beforeEach(cleanup);

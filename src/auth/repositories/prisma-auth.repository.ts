@@ -361,7 +361,12 @@ export class PrismaAuthRepository implements IAuthRepository {
   ): Promise<Token[]> {
     const user = await this.findUserByEmailIgnoringCase(email);
     if (!user) return [];
-    return this.prisma.token.findMany({ where: { type, userId: user.id } });
+    const tokens = await this.prisma.token.findMany({
+      where: { type, userId: user.id },
+    });
+    if (tokens.length === 0) return tokens;
+    const holders = await accountIdsWithEmail(this.prisma, email);
+    return holders.includes(user.id) ? tokens : [];
   }
 
   async deleteToken(id: string): Promise<void> {
