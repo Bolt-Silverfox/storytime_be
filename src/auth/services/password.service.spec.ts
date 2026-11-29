@@ -328,6 +328,95 @@ describe('PasswordService', () => {
         expect(eventEmitter.emit).toHaveBeenCalledTimes(5);
       });
 
+      const writeConflict = () =>
+        new Prisma.PrismaClientKnownRequestError('Write conflict', {
+          code: 'P2034',
+          clientVersion: 'test',
+        });
+      const resetCodeEmails = () =>
+        eventEmitter.emit.mock.calls.filter(
+          ([event]) => event === 'password.reset_requested',
+        );
+
+      it('keeps the issuance budget when storing the code fails before commit, so the owner still gets a code', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        for (let i = 0; i < 5; i++) {
+          authRepository.replaceUserToken.mockRejectedValueOnce(
+            writeConflict(),
+          );
+        }
+        for (let i = 0; i < 5; i++) {
+          await expect(request()).rejects.toThrow('Write conflict');
+        }
+        expect(resetCodeEmails()).toHaveLength(0);
+
+        await expect(request()).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
+
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(6);
+        expect(resetCodeEmails()).toHaveLength(1);
+        expect(fakeRedis.counts()).toEqual([1]);
+      });
+
+      it('keeps the issuance budget when the account lookup fails', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        for (let i = 0; i < 5; i++) {
+          authRepository.findUserByEmailIgnoringCase.mockRejectedValueOnce(
+            new Error('db down'),
+          );
+        }
+        for (let i = 0; i < 5; i++) {
+          await expect(request()).rejects.toThrow('db down');
+        }
+
+        await request();
+
+        expect(resetCodeEmails()).toHaveLength(1);
+        expect(fakeRedis.counts()).toEqual([1]);
+      });
+
+      it('spends the issuance budget when the outcome of storing the code is unknown', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        for (let i = 0; i < 5; i++) {
+          authRepository.replaceUserToken.mockRejectedValueOnce(
+            new Error('Connection terminated unexpectedly'),
+          );
+        }
+        for (let i = 0; i < 5; i++) {
+          await expect(request()).rejects.toThrow('Connection terminated');
+        }
+
+        await expect(request()).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
+
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(5);
+        expect(resetCodeEmails()).toHaveLength(0);
+        expect(fakeRedis.counts()).toEqual([6]);
+      });
+
+      it('still fails with the storage error when the budget cannot be released', async () => {
+        const errorSpy = jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        authRepository.replaceUserToken.mockRejectedValueOnce(writeConflict());
+        fakeRedis.writeReply = 'down';
+
+        await expect(request()).rejects.toThrow('Write conflict');
+
+        expect(fakeRedis.counts()).toEqual([1]);
+        expect(errorSpy).toHaveBeenCalledWith(
+          'Failed to release reset issuance (Error)',
+        );
+      });
+
       it('answers over the cap exactly like a successful request', async () => {
         for (let i = 0; i < 5; i++) await request();
 

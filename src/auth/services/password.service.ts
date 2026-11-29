@@ -220,6 +220,14 @@ export class PasswordService implements OnModuleDestroy {
     throw new NotFoundException('Invalid reset token');
   }
 
+  private async releaseIssuance(email: string): Promise<void> {
+    try {
+      await this.issuances.release(this.issuanceKey(email));
+    } catch (error) {
+      this.logFailure('Failed to release reset issuance', error);
+    }
+  }
+
   private async issueResetCode(userId: string): Promise<string> {
     for (let attempt = 1; ; attempt++) {
       const { token, expiresAt } = generateResetCode(RESET_CODE_LIFETIME_HOURS);
@@ -262,7 +270,15 @@ export class PasswordService implements OnModuleDestroy {
       return { message: 'Password reset token sent' };
     }
 
-    const user = await this.authRepository.findUserByEmailIgnoringCase(email);
+    let user: Awaited<
+      ReturnType<IAuthRepository['findUserByEmailIgnoringCase']>
+    >;
+    try {
+      user = await this.authRepository.findUserByEmailIgnoringCase(email);
+    } catch (error) {
+      await this.releaseIssuance(email);
+      throw error;
+    }
     if (!user) {
       return { message: 'Password reset token sent' };
     }
@@ -295,7 +311,15 @@ export class PasswordService implements OnModuleDestroy {
       }
     }
 
-    const token = await this.issueResetCode(user.id);
+    let token: string;
+    try {
+      token = await this.issueResetCode(user.id);
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError) {
+        await this.releaseIssuance(email);
+      }
+      throw error;
+    }
 
     // Emit event for password reset notification (handled by PasswordEventListener)
     this.eventEmitter.emit('password.reset_requested', {

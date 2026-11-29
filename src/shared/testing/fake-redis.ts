@@ -1,4 +1,8 @@
-import { COUNT_MISS, READ_MISSES } from '@/auth/services/reset-attempt-counter';
+import {
+  COUNT_MISS,
+  READ_MISSES,
+  RELEASE_MISS,
+} from '@/auth/services/reset-attempt-counter';
 
 export type FakeReply = 'ok' | 'down' | 'garbage' | 'slow' | 'late';
 
@@ -145,6 +149,15 @@ export class FakeRedisClient {
         },
         () => null,
       );
+    }
+    if (script === RELEASE_MISS) {
+      return this.send('release', this.writeReply, () => {
+        this.evictIfExpired(key);
+        const misses = Number(this.values.get(key) ?? 0);
+        if (misses <= 0) return 0;
+        this.values.set(key, String(misses - 1));
+        return misses - 1;
+      });
     }
     return Promise.reject(new Error('NOSCRIPT unexpected script'));
   }

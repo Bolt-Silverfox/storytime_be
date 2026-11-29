@@ -16,6 +16,14 @@ end
 return misses
 `;
 
+export const RELEASE_MISS = `
+local misses = tonumber(redis.call('GET', KEYS[1]) or '0')
+if misses > 0 then
+  return redis.call('DECR', KEYS[1])
+end
+return 0
+`;
+
 export class ResetAttemptCounter {
   constructor(
     private readonly redis: ResetRedisConnection,
@@ -34,6 +42,12 @@ export class ResetAttemptCounter {
       client.eval(COUNT_MISS, 1, key, String(this.windowMs)),
     );
     return this.toCount(misses);
+  }
+
+  async release(key: string): Promise<void> {
+    await this.redis.run((client) =>
+      client.eval(RELEASE_MISS, 1, key, String(this.windowMs)),
+    );
   }
 
   async clear(key: string): Promise<void> {
