@@ -45,6 +45,23 @@ jest.mock('@/shared/utils/generate-token', () => ({
 
 import { generateResetCode } from '@/shared/utils/generate-token';
 
+const expectHttpRejection = async (
+  promise: Promise<unknown>,
+  type: new (...args: never[]) => HttpException,
+  status: number,
+  message: string,
+) => {
+  const error = await promise.then(
+    () => {
+      throw new Error('expected a rejection');
+    },
+    (e: unknown) => e,
+  );
+  expect(error).toBeInstanceOf(type);
+  expect((error as HttpException).getStatus()).toBe(status);
+  expect((error as HttpException).message).toBe(message);
+};
+
 describe('PasswordService', () => {
   afterEach(() => {
     jest.useRealTimers();
@@ -927,12 +944,15 @@ describe('PasswordService', () => {
           return Promise.resolve(row);
         });
 
-      await expect(
+      await expectHttpRejection(
         service.validateResetToken('raw-reset-token', 'test@example.com', {
           token: 'raw-reset-token',
           email: 'test@example.com',
         }),
-      ).rejects.toEqual(new UnauthorizedException('Reset token has expired'));
+        UnauthorizedException,
+        401,
+        'Reset token has expired',
+      );
       expect(authRepository.deleteToken).toHaveBeenCalledWith(row.id);
     });
 
@@ -941,12 +961,15 @@ describe('PasswordService', () => {
         .mockResolvedValueOnce(mockResetToken)
         .mockResolvedValueOnce(null);
 
-      await expect(
+      await expectHttpRejection(
         service.validateResetToken('raw-reset-token', 'test@example.com', {
           token: 'raw-reset-token',
           email: 'test@example.com',
         }),
-      ).rejects.toEqual(new NotFoundException('Invalid reset token'));
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
     });
 
     it('should return success for a valid token', async () => {
@@ -1029,9 +1052,12 @@ describe('PasswordService', () => {
     it('rejects a live token with a wrong email exactly like an unknown token', async () => {
       authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
 
-      await expect(
+      await expectHttpRejection(
         validate('raw-reset-token', 'throwaway@example.com'),
-      ).rejects.toThrow(new NotFoundException('Invalid reset token'));
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
     });
 
     it('invalidates the active token after 5 wrong guesses and answers with the unknown-token 404', async () => {
@@ -1076,9 +1102,12 @@ describe('PasswordService', () => {
       authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
       for (let i = 0; i < 5; i++) {
-        await expect(
+        await expectHttpRejection(
           validate('raw-reset-token', `t${i}@example.com`),
-        ).rejects.toThrow(new NotFoundException('Invalid reset token'));
+          NotFoundException,
+          404,
+          'Invalid reset token',
+        );
       }
       await new Promise((resolve) => setImmediate(resolve));
 
@@ -1175,9 +1204,12 @@ describe('PasswordService', () => {
       authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
       fakeRedis.seed('password-reset:token-failures:token-1', 5);
 
-      await expect(
+      await expectHttpRejection(
         validate('raw-reset-token', 'test@example.com'),
-      ).rejects.toThrow(new NotFoundException('Invalid reset token'));
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
 
       expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
     });
@@ -1359,9 +1391,12 @@ describe('PasswordService', () => {
         expiresAt: new Date('2020-01-01'),
       });
 
-      await expect(
+      await expectHttpRejection(
         validate('raw-reset-token', 'other@example.com'),
-      ).rejects.toThrow(new NotFoundException('Invalid reset token'));
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
       await new Promise((resolve) => setImmediate(resolve));
 
       expect(
@@ -1405,9 +1440,12 @@ describe('PasswordService', () => {
         expiresAt: originalExpiry,
       });
 
-      await expect(
+      await expectHttpRejection(
         validate('raw-reset-token', 'test@example.com'),
-      ).rejects.toThrow(new NotFoundException('Invalid reset token'));
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
     });
 
     it('rejects a code that expires while its failure count is being read, charging the shared unowned counter and deleting the code', async () => {
@@ -1486,9 +1524,12 @@ describe('PasswordService', () => {
       expect(fakeRedis.failures('password-reset:token-failures:token-1')).toBe(
         5,
       );
-      await expect(
+      await expectHttpRejection(
         validate('raw-reset-token', 'test@example.com'),
-      ).rejects.toThrow(new NotFoundException('Invalid reset token'));
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
     });
 
     it('rejects a capped owned code without charging it again, and burns it', async () => {
@@ -1496,9 +1537,12 @@ describe('PasswordService', () => {
       authRepository.findTokensByUserEmail.mockResolvedValue([mockResetToken]);
       fakeRedis.seed('password-reset:token-failures:token-1', 5);
 
-      await expect(
+      await expectHttpRejection(
         validate('raw-reset-token', 'test@example.com'),
-      ).rejects.toThrow(new NotFoundException('Invalid reset token'));
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
 
       expect(fakeRedis.applied).not.toContain('charge');
       expect(fakeRedis.failures('password-reset:token-failures:token-1')).toBe(
@@ -1523,9 +1567,12 @@ describe('PasswordService', () => {
           : evalOnce.apply(this, args);
       });
 
-      await expect(
+      await expectHttpRejection(
         validate('raw-reset-token', 'other@example.com'),
-      ).rejects.toThrow(new NotFoundException('Invalid reset token'));
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
       await new Promise((resolve) => setImmediate(resolve));
 
       expect(fakeRedis.failures('password-reset:unowned-misses')).toBe(1);
@@ -1799,13 +1846,16 @@ describe('PasswordService', () => {
       authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
       resetTx.consumeToken.mockResolvedValue(false);
 
-      await expect(
+      await expectHttpRejection(
         service.resetPassword('raw-reset-token', 'test@example.com', 'x', {
           token: 'raw-reset-token',
           email: 'test@example.com',
           newPassword: 'x',
         }),
-      ).rejects.toThrow(new NotFoundException('Invalid reset token'));
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
       expect(authRepository.updateUser).not.toHaveBeenCalled();
       expect(authRepository.deleteAllUserSessions).not.toHaveBeenCalled();
     });
@@ -1837,13 +1887,16 @@ describe('PasswordService', () => {
           Promise.resolve(expectedEmail === 'moved@example.com'),
         );
 
-        await expect(
+        await expectHttpRejection(
           service.resetPassword('raw-reset-token', 'test@example.com', 'x', {
             token: 'raw-reset-token',
             email: 'test@example.com',
             newPassword: 'x',
           }),
-        ).rejects.toThrow(new NotFoundException('Invalid reset token'));
+          NotFoundException,
+          404,
+          'Invalid reset token',
+        );
 
         expect(authRepository.updateUser).not.toHaveBeenCalled();
         expect(authRepository.deleteAllUserSessions).not.toHaveBeenCalled();
@@ -1955,9 +2008,12 @@ describe('PasswordService', () => {
           return evalOnce.apply(this, args);
         });
 
-        await expect(
+        await expectHttpRejection(
           attempt('raw-reset-token', 'other@example.com'),
-        ).rejects.toThrow(new NotFoundException('Invalid reset token'));
+          NotFoundException,
+          404,
+          'Invalid reset token',
+        );
         await new Promise((resolve) => setImmediate(resolve));
 
         expect(sent).toEqual([
@@ -1984,9 +2040,12 @@ describe('PasswordService', () => {
             : evalOnce.apply(this, args);
         });
 
-        await expect(
+        await expectHttpRejection(
           attempt('raw-reset-token', 'other@example.com'),
-        ).rejects.toThrow(new NotFoundException('Invalid reset token'));
+          NotFoundException,
+          404,
+          'Invalid reset token',
+        );
         expect(errorSpy).not.toHaveBeenCalled();
 
         await jest.advanceTimersByTimeAsync(2000);

@@ -582,7 +582,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
     expect(owner.onboardingStatus).toBe('email_verified');
   });
 
-  it('keeps two concurrent verifications on the invalid-token path on a database that defaults to repeatable read', async () => {
+  it('keeps two overlapping verifications on the invalid-token path on a database that defaults to repeatable read', async () => {
     const rrUrl = new URL(url!);
     rrUrl.searchParams.set('application_name', applicationName);
     rrUrl.searchParams.set(
@@ -595,6 +595,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
     const rrRepo = new PrismaAuthRepository(
       rrClient as unknown as PrismaService,
     );
+    const observer = new PrismaClient({ datasources: { db: { url } } });
     const { id } = await prisma.token.findUniqueOrThrow({
       where: { token: own('rt-2') },
     });
@@ -604,12 +605,52 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         await tx.markEmailVerified(own('rt-owner'));
         return true;
       });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let locked!: () => void;
+    const tokenLocked = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    let blocker: Promise<unknown> | undefined;
     let verifications: Promise<boolean>[] = [];
     try {
+      const [isolation] = await rrClient.$queryRaw<
+        { default_transaction_isolation: string }[]
+      >`SHOW default_transaction_isolation`;
+      expect(isolation.default_transaction_isolation).toBe('repeatable read');
+      blocker = prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT id FROM tokens WHERE id = ${id} FOR UPDATE`;
+          locked();
+          await released;
+        },
+        { timeout: 20_000 },
+      );
+      blocker.catch(() => undefined);
+      await Promise.race([tokenLocked, blocker]);
       verifications = [verify(), verify()];
-      await Promise.allSettled(verifications);
+      verifications.forEach((attempt) => void attempt.catch(() => undefined));
+
+      let waitingOnLock = 0;
+      for (let i = 0; i < 200 && waitingOnLock < 2; i++) {
+        const [row] = await observer.$queryRaw<{ waiting: number }[]>`
+          SELECT count(*)::int AS waiting FROM pg_stat_activity
+          WHERE wait_event_type = 'Lock' AND datname = current_database()
+          AND application_name = ${applicationName}`;
+        waitingOnLock = row.waiting;
+        if (waitingOnLock < 2) await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(waitingOnLock).toBe(2);
     } finally {
-      await rrClient.$disconnect();
+      release();
+      await Promise.allSettled([blocker, ...verifications]);
+      try {
+        await observer.$disconnect();
+      } finally {
+        await rrClient.$disconnect();
+      }
     }
 
     const results = await Promise.all(verifications);
