@@ -143,6 +143,7 @@ describe('EmailVerificationService', () => {
         token: 'hashed-token',
         expiresAt: expect.any(Date),
         type: TokenType.VERIFICATION,
+        expectedEmail: 'test@example.com',
       });
       expect(eventEmitter.emit).toHaveBeenCalledWith(
         'email.verification_requested',
@@ -210,6 +211,31 @@ describe('EmailVerificationService', () => {
       expect(verifyTx.consumeToken.mock.invocationCallOrder[0]).toBeLessThan(
         verifyTx.markEmailVerified.mock.invocationCallOrder[0],
       );
+    });
+
+    it('claims the code for the email its owner held when the code was read', async () => {
+      authRepository.findTokenByHashedToken.mockResolvedValue(mockTokenRecord);
+
+      await service.verifyEmail('raw-verification-token');
+
+      expect(verifyTx.consumeToken).toHaveBeenCalledWith(
+        'token-1',
+        'test@example.com',
+      );
+    });
+
+    it('verifies nothing and emits nothing when the owner moved to another email before the claim', async () => {
+      authRepository.findTokenByHashedToken.mockResolvedValue(mockTokenRecord);
+      verifyTx.consumeToken.mockImplementation((_id, expectedEmail) =>
+        Promise.resolve(expectedEmail === 'moved@example.com'),
+      );
+
+      await expect(
+        service.verifyEmail('raw-verification-token'),
+      ).rejects.toBeInstanceOf(InvalidTokenException);
+
+      expect(verifiedUsers).toEqual([]);
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
     });
 
     it('verifies once and emits once when the same token is presented concurrently', async () => {

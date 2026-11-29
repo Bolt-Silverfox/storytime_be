@@ -2,6 +2,8 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   accountIdsWithEmail,
+  holdsEmail,
+  TokenOwnerEmailChangedError,
   withEmailIdentity,
 } from '../../prisma/email-identity';
 import type {
@@ -47,10 +49,11 @@ export class PrismaAuthRepository implements IAuthRepository {
   ): Promise<User | null> {
     const ids = await accountIdsWithEmail(client, email);
     if (ids.length === 0) return null;
-    const matches = await client.user.findMany({
+    const loaded = await client.user.findMany({
       where: { id: { in: ids } },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
+    const matches = loaded.filter((user) => holdsEmail(user.email, email));
     const lowercase = email.toLowerCase();
     return (
       matches.find((user) => user.email === email) ??
@@ -376,14 +379,20 @@ export class PrismaAuthRepository implements IAuthRepository {
     token: string;
     expiresAt: Date;
     type: TokenType;
+    expectedEmail?: string;
   }): Promise<Token> {
+    const { expectedEmail, ...tokenData } = data;
     return this.prisma.$transaction(
       async (tx) => {
-        await tx.$queryRaw`SELECT id FROM users WHERE id = ${data.userId} FOR UPDATE`;
+        const [owner] = await tx.$queryRaw<{ email: string }[]>`
+          SELECT email FROM users WHERE id = ${data.userId} FOR UPDATE`;
+        if (owner && !holdsEmail(owner.email, expectedEmail)) {
+          throw new TokenOwnerEmailChangedError();
+        }
         await tx.token.deleteMany({
           where: { userId: data.userId, type: data.type },
         });
-        return tx.token.create({ data });
+        return tx.token.create({ data: tokenData });
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
     );
@@ -526,10 +535,11 @@ export class PrismaAuthRepository implements IAuthRepository {
   ): Promise<T> {
     return this.prisma.$transaction(async (prisma) => {
       const tx: IAuthRepositoryTransaction = {
-        consumeToken: async (id) => {
-          await prisma.$queryRaw`
-            SELECT users.id FROM users JOIN tokens ON tokens."userId" = users.id
+        consumeToken: async (id, expectedEmail) => {
+          const [owner] = await prisma.$queryRaw<{ email: string }[]>`
+            SELECT users.email FROM users JOIN tokens ON tokens."userId" = users.id
             WHERE tokens.id = ${id} FOR UPDATE OF users`;
+          if (owner && !holdsEmail(owner.email, expectedEmail)) return false;
           const [locked] = await prisma.$queryRaw<{ expiresAt: Date }[]>`
             SELECT "expiresAt" FROM "tokens" WHERE "id" = ${id} FOR UPDATE`;
           if (!locked || isTokenExpired(locked)) return false;

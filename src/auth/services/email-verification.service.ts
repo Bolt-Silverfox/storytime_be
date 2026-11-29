@@ -37,6 +37,7 @@ export class EmailVerificationService {
       token: hashedToken,
       expiresAt,
       type: TokenType.VERIFICATION,
+      expectedEmail: user.email,
     });
 
     this.eventEmitter.emit('email.verification_requested', {
@@ -73,7 +74,14 @@ export class EmailVerificationService {
     }
 
     const verified = await this.authRepository.transaction(async (tx) => {
-      if (!(await tx.consumeToken(verificationToken.id))) return false;
+      if (
+        !(await tx.consumeToken(
+          verificationToken.id,
+          verificationToken.user.email,
+        ))
+      ) {
+        return false;
+      }
       await tx.markEmailVerified(verificationToken.userId);
       return true;
     });

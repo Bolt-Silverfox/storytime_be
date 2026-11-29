@@ -5,6 +5,7 @@ import {
   withEmailIdentity,
 } from '../../prisma/email-identity';
 import { Prisma, Role, User, UserUsage } from '@prisma/client';
+import { TokenType } from '../../auth/dto/auth.dto';
 import type {
   IAdminUserRepository,
   AdminUserListItem,
@@ -239,9 +240,23 @@ export class PrismaAdminUserRepository implements IAdminUserRepository {
           updatedAt: true,
         },
       });
-    return typeof data.email === 'string'
-      ? withEmailIdentity(this.prisma, data.email, userId, update)
-      : update(this.prisma);
+    const email = typeof data.email === 'string' ? data.email : data.email?.set;
+    if (email === undefined) return update(this.prisma);
+    return withEmailIdentity(this.prisma, email, userId, async (tx) => {
+      const [owner] = await tx.$queryRaw<{ moves: boolean }[]>`
+        SELECT lower(email) <> lower(${email}) AS moves
+        FROM users WHERE id = ${userId} FOR UPDATE`;
+      const updated = await update(tx);
+      if (owner?.moves) {
+        await tx.token.deleteMany({
+          where: {
+            userId,
+            type: { in: [TokenType.VERIFICATION, TokenType.PASSWORD_RESET] },
+          },
+        });
+      }
+      return updated;
+    });
   }
 
   hardDeleteUser(userId: string): Promise<User> {

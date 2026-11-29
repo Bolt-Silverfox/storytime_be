@@ -167,6 +167,7 @@ export interface IAuthRepository {
     token: string;
     expiresAt: Date;
     type: TokenType;
+    expectedEmail?: string;
   }): Promise<Token>;
 
   // Profile operations
@@ -215,7 +216,7 @@ export interface IAuthRepository {
 }
 
 export interface IAuthRepositoryTransaction {
-  consumeToken(id: string): Promise<boolean>;
+  consumeToken(id: string, expectedEmail?: string): Promise<boolean>;
   updateUser(id: string, data: { passwordHash: string }): Promise<User>;
   markEmailVerified(userId: string): Promise<void>;
   deleteAllUserSessions(userId: string): Promise<void>;
@@ -229,6 +230,9 @@ export interface IAuthRepositoryTransaction {
   ): Promise<void>;
 }
 
-export { EmailAlreadyRegisteredError } from '../../prisma/email-identity';
+export {
+  EmailAlreadyRegisteredError,
+  TokenOwnerEmailChangedError,
+} from '../../prisma/email-identity';
 
 export const AUTH_REPOSITORY = Symbol('AUTH_REPOSITORY');

@@ -27,6 +27,7 @@ import { Role, OnboardingStatus, Prisma } from '@prisma/client';
 import { RedisService } from '@/redis/redis.service';
 import { FakeRedisClient, FakeReply } from '@/shared/testing/fake-redis';
 import { READ_MISSES } from './reset-attempt-counter';
+import { TokenOwnerEmailChangedError } from '../repositories';
 
 jest.mock('bcryptjs', () => ({
   compare: jest.fn(),
@@ -185,6 +186,7 @@ describe('PasswordService', () => {
         token: 'hashed-reset-token',
         expiresAt: expect.any(Date),
         type: TokenType.PASSWORD_RESET,
+        expectedEmail: 'test@example.com',
       });
       expect(eventEmitter.emit).toHaveBeenCalledWith(
         'password.reset_requested',
@@ -253,6 +255,42 @@ describe('PasswordService', () => {
           expect(logged.join('\n')).not.toContain('test@example.com');
         },
       );
+
+      it('issues the code for the email it is delivered to, as the account holds it', async () => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
+          ...mockUser,
+          email: 'Test@Example.com',
+        });
+
+        await service.requestPasswordReset({ email: 'test@example.com' });
+
+        expect(authRepository.replaceUserToken).toHaveBeenCalledWith(
+          expect.objectContaining({ expectedEmail: 'Test@Example.com' }),
+        );
+        expect(eventEmitter.emit).toHaveBeenCalledWith(
+          'password.reset_requested',
+          expect.objectContaining({ email: 'Test@Example.com' }),
+        );
+      });
+
+      it('emails nothing when the account moved to another email before the code was stored', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        authRepository.replaceUserToken.mockRejectedValue(
+          new TokenOwnerEmailChangedError(),
+        );
+
+        await expect(
+          service.requestPasswordReset({ email: 'test@example.com' }),
+        ).resolves.toEqual({ message: 'Password reset token sent' });
+
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(1);
+        expect(eventEmitter.emit).not.toHaveBeenCalledWith(
+          'password.reset_requested',
+          expect.anything(),
+        );
+      });
 
       it('emails an 8-digit code', async () => {
         const actual = jest.requireActual<
@@ -1563,7 +1601,10 @@ describe('PasswordService', () => {
       expect(authRepository.updateUser).toHaveBeenCalledWith('user-1', {
         passwordHash: expect.any(String),
       });
-      expect(resetTx.consumeToken).toHaveBeenCalledWith('token-1');
+      expect(resetTx.consumeToken).toHaveBeenCalledWith(
+        'token-1',
+        'test@example.com',
+      );
       expect(authRepository.deleteAllUserSessions).toHaveBeenCalledWith(
         'user-1',
       );
@@ -1765,6 +1806,44 @@ describe('PasswordService', () => {
     });
 
     describe('email binding', () => {
+      it('claims the code for the email the requester supplied, trimmed and lowercased', async () => {
+        authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
+
+        await service.resetPassword(
+          'raw-reset-token',
+          ' Test@Example.com ',
+          'NewPass1#',
+          {
+            token: 'raw-reset-token',
+            email: ' Test@Example.com ',
+            newPassword: 'NewPass1#',
+          },
+        );
+
+        expect(resetTx.consumeToken).toHaveBeenCalledWith(
+          'token-1',
+          'test@example.com',
+        );
+      });
+
+      it('leaves the password and sessions untouched when the owner moved to another email before the claim', async () => {
+        authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
+        resetTx.consumeToken.mockImplementation((_id, expectedEmail) =>
+          Promise.resolve(expectedEmail === 'moved@example.com'),
+        );
+
+        await expect(
+          service.resetPassword('raw-reset-token', 'test@example.com', 'x', {
+            token: 'raw-reset-token',
+            email: 'test@example.com',
+            newPassword: 'x',
+          }),
+        ).rejects.toThrow(new NotFoundException('Invalid reset token'));
+
+        expect(authRepository.updateUser).not.toHaveBeenCalled();
+        expect(authRepository.deleteAllUserSessions).not.toHaveBeenCalled();
+      });
+
       it('rejects a valid token presented with a different email and leaves the account untouched', async () => {
         authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
 

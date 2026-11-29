@@ -245,7 +245,10 @@ export class PasswordService implements OnModuleDestroy {
     }
   }
 
-  private async issueResetCode(userId: string): Promise<string> {
+  private async issueResetCode(
+    userId: string,
+    deliveryEmail: string,
+  ): Promise<string> {
     for (let attempt = 1; ; attempt++) {
       const { token, expiresAt } = generateResetCode(RESET_CODE_LIFETIME_HOURS);
       const id = randomUUID();
@@ -256,6 +259,7 @@ export class PasswordService implements OnModuleDestroy {
           token: this.tokenService.hashToken(token),
           expiresAt,
           type: TokenType.PASSWORD_RESET,
+          expectedEmail: deliveryEmail,
         });
         return token;
       } catch (error) {
@@ -350,7 +354,7 @@ export class PasswordService implements OnModuleDestroy {
 
     let token: string;
     try {
-      token = await this.issueResetCode(user.id);
+      token = await this.issueResetCode(user.id, user.email);
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError) {
         await this.releaseIssuance(email, admission);
@@ -410,7 +414,7 @@ export class PasswordService implements OnModuleDestroy {
     const resetToken = await this.findOwnedLiveCode(token, email);
     const hashedPassword = await bcrypt.hash(newPassword, 10);
     await this.authRepository.transaction(async (tx) => {
-      if (!(await tx.consumeToken(resetToken.id))) {
+      if (!(await tx.consumeToken(resetToken.id, normalizeEmail(email)))) {
         throw new NotFoundException('Invalid reset token');
       }
       await tx.updateUser(resetToken.userId, { passwordHash: hashedPassword });

@@ -7,6 +7,16 @@ export class EmailAlreadyRegisteredError extends Error {
   }
 }
 
+export class TokenOwnerEmailChangedError extends Error {
+  constructor() {
+    super('The account no longer holds the email this code was issued for');
+    this.name = 'TokenOwnerEmailChangedError';
+  }
+}
+
+export const holdsEmail = (held: string, expected: string | undefined) =>
+  expected === undefined || held.toLowerCase() === expected.toLowerCase();
+
 const lockEmailIdentity = (tx: Prisma.TransactionClient, email: string) =>
   tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(lower(${email})))`;
 

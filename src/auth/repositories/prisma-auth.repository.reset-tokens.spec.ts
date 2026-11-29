@@ -2,7 +2,10 @@ import { randomBytes } from 'crypto';
 import { PrismaClient } from '@prisma/client';
 import { PrismaAuthRepository } from './prisma-auth.repository';
 import { PrismaAdminUserRepository } from '../../admin/repositories/prisma-admin-user.repository';
-import { EmailAlreadyRegisteredError } from './auth.repository.interface';
+import {
+  EmailAlreadyRegisteredError,
+  TokenOwnerEmailChangedError,
+} from './auth.repository.interface';
 import { PrismaService } from '../../prisma/prisma.service';
 import { TokenType } from '../dto/auth.dto';
 
@@ -1013,5 +1016,144 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         ).toBeNull();
       },
     );
+  });
+
+  describe('codes are bound to the address they were sent to', () => {
+    const moved = () => `rt-moved@${domain}`;
+    const admins = () =>
+      new PrismaAdminUserRepository(prisma as unknown as PrismaService);
+    const codesOf = async (userId: string) =>
+      (
+        await prisma.token.findMany({
+          where: { userId },
+          select: { token: true },
+          orderBy: { token: 'asc' },
+        })
+      ).map((t) => t.token);
+    const idOf = async (token: string) =>
+      (await prisma.token.findUniqueOrThrow({ where: { token } })).id;
+
+    it('discards the verification and reset codes of an account whose email an admin changes to another address', async () => {
+      await admins().updateUserFields(own('rt-owner'), { email: moved() });
+
+      expect(await codesOf(own('rt-owner'))).toEqual([]);
+      expect(await remaining()).toEqual([own('rt-3'), own('rt-4')]);
+    });
+
+    it('discards the codes when the change arrives as an object-valued email update', async () => {
+      await admins().updateUserFields(own('rt-owner'), {
+        email: { set: moved() },
+      });
+
+      expect(await codesOf(own('rt-owner'))).toEqual([]);
+    });
+
+    it('still refuses an object-valued email update to an address another account holds', async () => {
+      await expect(
+        admins().updateUserFields(own('rt-owner'), {
+          email: { set: `RT-OTHER@${domain}` },
+        }),
+      ).rejects.toBeInstanceOf(EmailAlreadyRegisteredError);
+
+      expect(await codesOf(own('rt-owner'))).toEqual([
+        own('rt-1'),
+        own('rt-2'),
+      ]);
+    });
+
+    it('keeps the codes when only the casing of the email changes', async () => {
+      await admins().updateUserFields(own('rt-owner'), {
+        email: `rt-owner@${domain}`,
+      });
+
+      expect(await codesOf(own('rt-owner'))).toEqual([
+        own('rt-1'),
+        own('rt-2'),
+      ]);
+    });
+
+    it('keeps the codes when an admin edit does not touch the email', async () => {
+      await admins().updateUserFields(own('rt-owner'), { name: 'renamed' });
+
+      expect(await codesOf(own('rt-owner'))).toEqual([
+        own('rt-1'),
+        own('rt-2'),
+      ]);
+    });
+
+    it('does not claim a code once the owner holds a different email, and keeps the code', async () => {
+      const id = await idOf(own('rt-1'));
+      await prisma.user.update({
+        where: { id: own('rt-owner') },
+        data: { email: moved() },
+      });
+
+      const claimed = await repo.transaction((tx) =>
+        tx.consumeToken(id, `rt-owner@${domain}`),
+      );
+
+      expect(claimed).toBe(false);
+      expect(await codesOf(own('rt-owner'))).toContain(own('rt-1'));
+    });
+
+    it('claims a code when the owner email matches in another casing', async () => {
+      const id = await idOf(own('rt-1'));
+
+      const claimed = await repo.transaction((tx) =>
+        tx.consumeToken(id, `RT-OWNER@${domain}`),
+      );
+
+      expect(claimed).toBe(true);
+      expect(await codesOf(own('rt-owner'))).toEqual([own('rt-2')]);
+    });
+
+    it('stores no new code when the owner no longer holds the email it was issued for, and keeps the old ones', async () => {
+      await prisma.user.update({
+        where: { id: own('rt-owner') },
+        data: { email: moved() },
+      });
+
+      await expect(
+        repo.replaceUserToken({
+          userId: own('rt-owner'),
+          token: own('rt-new'),
+          expiresAt,
+          type: TokenType.PASSWORD_RESET,
+          expectedEmail: `rt-owner@${domain}`,
+        }),
+      ).rejects.toBeInstanceOf(TokenOwnerEmailChangedError);
+
+      expect(await codesOf(own('rt-owner'))).toEqual([
+        own('rt-1'),
+        own('rt-2'),
+      ]);
+    });
+
+    it('stores the new code when the owner still holds the email in another casing', async () => {
+      await repo.replaceUserToken({
+        userId: own('rt-owner'),
+        token: own('rt-new'),
+        expiresAt,
+        type: TokenType.PASSWORD_RESET,
+        expectedEmail: `RT-OWNER@${domain}`,
+      });
+
+      expect(await codesOf(own('rt-owner'))).toEqual([
+        own('rt-2'),
+        own('rt-new'),
+      ]);
+    });
+
+    it('completes both without a deadlock when an admin email change races a claim of the same code', async () => {
+      const id = await idOf(own('rt-1'));
+
+      const outcomes = await Promise.all([
+        admins().updateUserFields(own('rt-owner'), { email: moved() }),
+        repo.transaction((tx) => tx.consumeToken(id, `rt-owner@${domain}`)),
+      ]);
+
+      expect(outcomes[0]).toEqual(expect.objectContaining({ email: moved() }));
+      expect(await codesOf(own('rt-owner'))).toEqual([]);
+    });
   });
 });
