@@ -679,7 +679,7 @@ describe('Authentication (e2e)', () => {
       expect(stale.status).toBe(404);
     });
 
-    it('keeps the earlier reset code usable when the fifth request of the hour fails to store its replacement, answering like an unknown email', async () => {
+    it('keeps the earlier reset code usable and refunds the slot when the fifth request of the hour fails to store its replacement, answering like an unknown email', async () => {
       const email = 'e2e-reissue-fails@example.com';
       await registerUser(email);
       seedToken(email, '45678901', TokenType.PASSWORD_RESET);
@@ -705,15 +705,15 @@ describe('Authentication (e2e)', () => {
       expect(res.status).toBe(unknown.status);
       expect(res.body).toEqual(unknown.body);
       expect(tokenCreate.mock.calls.length).toBe(insertsBefore + 1);
-      const capped = await request(server)
-        .post('/api/v1/auth/request-password-reset')
-        .send({ email });
-      expectSuccessResponse(capped, 200);
-      expect(tokenCreate.mock.calls.length).toBe(insertsBefore + 1);
       const kept = await request(server)
         .post('/api/v1/auth/validate-reset-token')
         .send({ token: '45678901', email });
       expectSuccessResponse(kept, 201);
+      const retried = await request(server)
+        .post('/api/v1/auth/request-password-reset')
+        .send({ email });
+      expectSuccessResponse(retried, 200);
+      expect(tokenCreate.mock.calls.length).toBe(insertsBefore + 2);
     });
 
     it('should reject with invalid email format', async () => {
@@ -797,8 +797,11 @@ describe('Authentication (e2e)', () => {
 
     it('burns the code of an email with LIKE wildcards after five wrong guesses', async () => {
       const email = 'first_last%x@example.com';
+      const bystander = 'firstxlastyx@example.com';
       await registerUser(email);
+      await registerUser(bystander);
       seedToken(email, '34567890', TokenType.PASSWORD_RESET);
+      seedToken(bystander, '45678912', TokenType.PASSWORD_RESET);
       const seeded = createHash('sha256').update('34567890').digest('hex');
       const before = await request(server)
         .post('/api/v1/auth/validate-reset-token')
@@ -817,6 +820,10 @@ describe('Authentication (e2e)', () => {
 
       expect(valid.status).toBe(404);
       expect(mockState.tokens.has(seeded)).toBe(false);
+      const untouched = await request(server)
+        .post('/api/v1/auth/validate-reset-token')
+        .send({ token: '45678912', email: bystander });
+      expectSuccessResponse(untouched, 201);
     });
 
     it('should reject reset with weak password', async () => {
@@ -992,12 +999,12 @@ function createMockPrismaService() {
           return Promise.resolve(null);
         },
       ),
-      findMany: jest.fn(
-        ({ where }: { where: { email: { equals: string } } }) => {
-          const email = where.email.equals.replace(/\\([\\%_])/g, '$1');
-          const user = users.get(email.toLowerCase());
-          return Promise.resolve(user ? [user] : []);
-        },
+      findMany: jest.fn(({ where }: { where: { id: { in: string[] } } }) =>
+        Promise.resolve(
+          [...users.values()].filter((user) =>
+            where.id.in.includes(user.id as string),
+          ),
+        ),
       ),
       findFirst: jest.fn(({ where }: { where: { email?: string } }) => {
         if (where.email) {
@@ -1154,25 +1161,13 @@ function createMockPrismaService() {
         ),
       ),
       findMany: jest.fn(
-        ({
-          where,
-        }: {
-          where: { type?: string; user?: { email?: { equals: string } } };
-        }) => {
-          const email = where.user?.email?.equals
-            .replace(/\\([\\%_])/g, '$1')
-            .toLowerCase();
-          return Promise.resolve(
+        ({ where }: { where: { type: string; userId: string } }) =>
+          Promise.resolve(
             [...tokens.values()].filter(
               (token) =>
-                (!where.type || token.type === where.type) &&
-                (!email ||
-                  (
-                    userById(token.userId)?.email as string | undefined
-                  )?.toLowerCase() === email),
+                token.type === where.type && token.userId === where.userId,
             ),
-          );
-        },
+          ),
       ),
       update: jest.fn(
         ({
@@ -1195,10 +1190,19 @@ function createMockPrismaService() {
         Promise.resolve({ count: deleteMatching(tokens, where) }),
       ),
     },
-    $queryRaw: jest.fn((_sql: TemplateStringsArray, id: unknown) => {
-      const found = tokenById(id);
+    $queryRaw: jest.fn((sql: TemplateStringsArray, value: unknown) => {
+      if (sql.join('?').includes('lower(email) = lower(')) {
+        const email = String(value).toLowerCase();
+        return Promise.resolve(
+          [...users.values()]
+            .filter((user) => String(user.email).toLowerCase() === email)
+            .map((user) => ({ id: user.id })),
+        );
+      }
+      const found = tokenById(value);
       return Promise.resolve(found ? [{ expiresAt: found[1].expiresAt }] : []);
     }),
+    $executeRaw: jest.fn(() => Promise.resolve(1)),
     profile: {
       create: jest.fn(({ data }: { data: Record<string, unknown> }) =>
         Promise.resolve({ id: `profile-${randomUUID()}`, ...data }),
