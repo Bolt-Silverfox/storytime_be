@@ -1,7 +1,8 @@
 import {
+  ADMIT_ISSUANCE,
   COUNT_MISS,
   READ_MISSES,
-  RELEASE_MISS,
+  RELEASE_ISSUANCE,
 } from '@/auth/services/reset-attempt-counter';
 
 export type FakeReply = 'ok' | 'down' | 'garbage' | 'slow' | 'late';
@@ -28,6 +29,7 @@ export class FakeRedisClient {
   stream: object = {};
   selectedDb = 0;
   private readonly deadlines = new Map<string, number>();
+  private readonly windows = new Map<string, string>();
   private readonly connections: FakeRedisClient[] = [this];
   private offlineQueue: Queued[] = [];
 
@@ -46,6 +48,7 @@ export class FakeRedisClient {
     this.values.clear();
     this.ttls.clear();
     this.deadlines.clear();
+    this.windows.clear();
     this.applied.length = 0;
   }
 
@@ -115,11 +118,12 @@ export class FakeRedisClient {
     script: string,
     numKeys: number,
     key: string,
-    windowMs: string,
+    ...args: string[]
   ): Promise<unknown> {
     if (numKeys !== 1) {
       return Promise.reject(new Error('ERR wrong number of keys'));
     }
+    const [windowMs] = args;
     const heal = () => {
       if (!this.deadlines.has(key)) this.expire(key, Number(windowMs));
     };
@@ -150,13 +154,33 @@ export class FakeRedisClient {
         () => null,
       );
     }
-    if (script === RELEASE_MISS) {
+    if (script === ADMIT_ISSUANCE) {
+      const [, capacity, proposed] = args;
+      return this.send<unknown>(
+        'admit',
+        this.chargeReply,
+        () => {
+          this.evictIfExpired(key);
+          const window = this.windows.get(key) ?? proposed;
+          this.windows.set(key, window);
+          heal();
+          const issued = Number(this.values.get(key) ?? 0);
+          if (issued >= Number(capacity)) return [0, window];
+          this.values.set(key, String(issued + 1));
+          return [1, window];
+        },
+        () => 'not-a-reply',
+      );
+    }
+    if (script === RELEASE_ISSUANCE) {
+      const [window] = args;
       return this.send('release', this.writeReply, () => {
         this.evictIfExpired(key);
-        const misses = Number(this.values.get(key) ?? 0);
-        if (misses <= 0) return 0;
-        this.values.set(key, String(misses - 1));
-        return misses - 1;
+        if (this.windows.get(key) !== window) return 0;
+        const issued = Number(this.values.get(key) ?? 0);
+        if (issued <= 0) return 0;
+        this.values.set(key, String(issued - 1));
+        return issued - 1;
       });
     }
     return Promise.reject(new Error('NOSCRIPT unexpected script'));
@@ -206,6 +230,7 @@ export class FakeRedisClient {
 
   private forget(key: string) {
     this.values.delete(key);
+    this.windows.delete(key);
     this.ttls.delete(key);
     this.deadlines.delete(key);
   }

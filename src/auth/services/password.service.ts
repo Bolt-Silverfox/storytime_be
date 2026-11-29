@@ -12,7 +12,11 @@ import { createHash } from 'crypto';
 import { Prisma } from '@prisma/client';
 import { RedisService } from '@/redis/redis.service';
 import { TokenService } from './token.service';
-import { ResetAttemptCounter } from './reset-attempt-counter';
+import {
+  IssuanceAdmission,
+  IssuanceBudget,
+  ResetAttemptCounter,
+} from './reset-attempt-counter';
 import {
   ResetRedisConnection,
   resetRedisOptions,
@@ -50,7 +54,7 @@ export class PasswordService implements OnModuleDestroy {
   private readonly logger = new Logger(PasswordService.name);
   private readonly resetRedis: ResetRedisConnection;
   private readonly tokenFailures: ResetAttemptCounter;
-  private readonly issuances: ResetAttemptCounter;
+  private readonly issuances: IssuanceBudget;
 
   constructor(
     @Inject(AUTH_REPOSITORY)
@@ -78,9 +82,10 @@ export class PasswordService implements OnModuleDestroy {
       this.resetRedis,
       RESET_CODE_LIFETIME_MS,
     );
-    this.issuances = new ResetAttemptCounter(
+    this.issuances = new IssuanceBudget(
       this.resetRedis,
       RESET_COUNTER_WINDOW_MS,
+      RESET_MAX_ISSUANCES,
     );
   }
 
@@ -220,9 +225,12 @@ export class PasswordService implements OnModuleDestroy {
     throw new NotFoundException('Invalid reset token');
   }
 
-  private async releaseIssuance(email: string): Promise<void> {
+  private async releaseIssuance(
+    email: string,
+    admission: IssuanceAdmission,
+  ): Promise<void> {
     try {
-      await this.issuances.release(this.issuanceKey(email));
+      await this.issuances.release(this.issuanceKey(email), admission.window);
     } catch (error) {
       this.logFailure('Failed to release reset issuance', error);
     }
@@ -260,13 +268,13 @@ export class PasswordService implements OnModuleDestroy {
     userAgent?: string,
   ): Promise<{ message: string }> {
     const { email } = data;
-    let issued: number;
+    let admission: IssuanceAdmission;
     try {
-      issued = await this.issuances.chargeMiss(this.issuanceKey(email));
+      admission = await this.issuances.admit(this.issuanceKey(email));
     } catch (error) {
       throw this.unavailable('Failed to count reset attempt', error);
     }
-    if (issued > RESET_MAX_ISSUANCES) {
+    if (!admission.admitted) {
       return { message: 'Password reset token sent' };
     }
 
@@ -276,7 +284,7 @@ export class PasswordService implements OnModuleDestroy {
     try {
       user = await this.authRepository.findUserByEmailIgnoringCase(email);
     } catch (error) {
-      await this.releaseIssuance(email);
+      await this.releaseIssuance(email, admission);
       throw error;
     }
     if (!user) {
@@ -316,7 +324,7 @@ export class PasswordService implements OnModuleDestroy {
       token = await this.issueResetCode(user.id);
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError) {
-        await this.releaseIssuance(email);
+        await this.releaseIssuance(email, admission);
       }
       throw error;
     }

@@ -328,6 +328,12 @@ describe('PasswordService', () => {
         expect(eventEmitter.emit).toHaveBeenCalledTimes(5);
       });
 
+      const waitUntil = async (condition: () => boolean) => {
+        for (let i = 0; i < 100 && !condition(); i++) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        expect(condition()).toBe(true);
+      };
       const writeConflict = () =>
         new Prisma.PrismaClientKnownRequestError('Write conflict', {
           code: 'P2034',
@@ -399,7 +405,7 @@ describe('PasswordService', () => {
 
         expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(5);
         expect(resetCodeEmails()).toHaveLength(0);
-        expect(fakeRedis.counts()).toEqual([6]);
+        expect(fakeRedis.counts()).toEqual([5]);
       });
 
       it('still fails with the storage error when the budget cannot be released', async () => {
@@ -504,11 +510,101 @@ describe('PasswordService', () => {
 
       it('leaves the existing code untouched when over the cap', async () => {
         for (let i = 0; i < 5; i++) await request();
+        const [lastCode] = resetCodeEmails()
+          .map(([, payload]) => (payload as { resetToken: string }).resetToken)
+          .slice(-1);
+        const [stored] = authRepository.replaceUserToken.mock.calls
+          .map(([data]) => data)
+          .slice(-1);
         authRepository.deleteUserTokensByType.mockClear();
+        authRepository.replaceUserToken.mockClear();
+        eventEmitter.emit.mockClear();
 
-        await request();
+        await expect(request()).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
 
         expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
+        expect(authRepository.replaceUserToken).not.toHaveBeenCalled();
+        expect(eventEmitter.emit).not.toHaveBeenCalled();
+        const live = {
+          ...makeToken({
+            ...stored,
+            id: 'token-last',
+            expiresAt: new Date(Date.now() + 3_600_000),
+          }),
+          user: mockUser,
+        };
+        authRepository.findTokenByHashedToken.mockResolvedValue(live);
+        authRepository.findTokensByUserEmail.mockResolvedValue([live]);
+        await expect(
+          service.validateResetToken(lastCode, mockUser.email, {
+            token: lastCode,
+            email: mockUser.email,
+          }),
+        ).resolves.toBeDefined();
+        expect(tokenService.hashToken).toHaveBeenLastCalledWith(lastCode);
+      });
+
+      it('does not count a denied request, so a slot refunded by a failed fifth replacement admits exactly one more', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        for (let i = 0; i < 4; i++) await request();
+        let failFifth!: () => void;
+        authRepository.replaceUserToken.mockImplementationOnce(
+          () =>
+            new Promise((_, reject) => {
+              failFifth = () => reject(writeConflict());
+            }),
+        );
+        const fifth = request();
+        await waitUntil(
+          () => authRepository.replaceUserToken.mock.calls.length === 5,
+        );
+
+        await request();
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(5);
+        expect(fakeRedis.counts()).toEqual([5]);
+
+        failFifth();
+        await expect(fifth).rejects.toThrow('Write conflict');
+        expect(fakeRedis.counts()).toEqual([4]);
+
+        await request();
+        await request();
+
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(6);
+        expect(resetCodeEmails()).toHaveLength(5);
+        expect(fakeRedis.counts()).toEqual([5]);
+      });
+
+      it('ignores a refund from a window that has rolled over', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        let failHeld!: () => void;
+        authRepository.replaceUserToken.mockImplementationOnce(
+          () =>
+            new Promise((_, reject) => {
+              failHeld = () => reject(writeConflict());
+            }),
+        );
+        const held = request();
+        await waitUntil(
+          () => authRepository.replaceUserToken.mock.calls.length === 1,
+        );
+
+        jest.setSystemTime(Date.now() + 3_600_000);
+        await request();
+        expect(fakeRedis.counts()).toEqual([1]);
+
+        failHeld();
+        await expect(held).rejects.toThrow('Write conflict');
+
+        expect(fakeRedis.counts()).toEqual([1]);
+        jest.useRealTimers();
       });
     });
 
