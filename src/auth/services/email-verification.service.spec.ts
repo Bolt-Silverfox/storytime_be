@@ -6,6 +6,7 @@ import {
   AUTH_REPOSITORY,
   IAuthRepository,
   IAuthRepositoryTransaction,
+  TokenOwnerEmailChangedError,
   TokenWithUser,
 } from '../repositories';
 import { makeToken, makeUser } from '@/shared/testing/prisma-fixtures';
@@ -163,6 +164,19 @@ describe('EmailVerificationService', () => {
       await expect(
         service.sendEmailVerification('nonexistent@example.com'),
       ).rejects.toThrow(ResourceNotFoundException);
+    });
+
+    it('answers like an unknown email, and sends nothing, when the account moved to another email before the code was stored', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
+      authRepository.replaceUserToken.mockRejectedValue(
+        new TokenOwnerEmailChangedError(),
+      );
+
+      await expect(
+        service.sendEmailVerification('test@example.com'),
+      ).rejects.toBeInstanceOf(ResourceNotFoundException);
+
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
     });
 
     it('keeps the previous verification token when its replacement cannot be stored, and sends nothing', async () => {

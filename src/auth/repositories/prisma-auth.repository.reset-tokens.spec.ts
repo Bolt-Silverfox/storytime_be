@@ -16,6 +16,19 @@ const own = (name: string) => `${name}.${run}`;
 const domain = `rt${run}.test`;
 const applicationName = `rt-reset-tokens-${run}`;
 
+const repeatableReadUrl = () => {
+  const rrUrl = new URL(url!);
+  rrUrl.searchParams.set('application_name', applicationName);
+  const existing = rrUrl.searchParams.get('options');
+  rrUrl.searchParams.set(
+    'options',
+    [existing, '-c default_transaction_isolation=repeatable\\ read']
+      .filter(Boolean)
+      .join(' '),
+  );
+  return rrUrl;
+};
+
 d('PrismaAuthRepository reset tokens (scratch DB)', () => {
   let prisma: PrismaClient;
   let repo: PrismaAuthRepository;
@@ -209,12 +222,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
   it('leaves exactly one code when two first-time replacements race on a database that defaults to repeatable read', async () => {
     const userId = own('rt-other');
     await prisma.token.deleteMany({ where: { userId } });
-    const rrUrl = new URL(url!);
-    rrUrl.searchParams.set('application_name', applicationName);
-    rrUrl.searchParams.set(
-      'options',
-      '-c default_transaction_isolation=repeatable\\ read',
-    );
+    const rrUrl = repeatableReadUrl();
     const rrClient = new PrismaClient({
       datasources: { db: { url: String(rrUrl) } },
     });
@@ -583,12 +591,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
   });
 
   it('keeps two overlapping verifications on the invalid-token path on a database that defaults to repeatable read', async () => {
-    const rrUrl = new URL(url!);
-    rrUrl.searchParams.set('application_name', applicationName);
-    rrUrl.searchParams.set(
-      'options',
-      '-c default_transaction_isolation=repeatable\\ read',
-    );
+    const rrUrl = repeatableReadUrl();
     const rrClient = new PrismaClient({
       datasources: { db: { url: String(rrUrl) } },
     });
@@ -854,12 +857,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
     });
 
     it('creates exactly one account when registrations race on a database that defaults to repeatable read', async () => {
-      const rrUrl = new URL(url!);
-      rrUrl.searchParams.set('application_name', applicationName);
-      rrUrl.searchParams.set(
-        'options',
-        '-c default_transaction_isolation=repeatable\\ read',
-      );
+      const rrUrl = repeatableReadUrl();
       const rrClient = new PrismaClient({
         datasources: { db: { url: String(rrUrl) } },
       });

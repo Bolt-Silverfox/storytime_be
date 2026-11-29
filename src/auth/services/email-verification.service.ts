@@ -4,7 +4,11 @@ import {
   InvalidTokenException,
   TokenExpiredException,
 } from '@/shared/exceptions';
-import { AUTH_REPOSITORY, IAuthRepository } from '../repositories';
+import {
+  AUTH_REPOSITORY,
+  IAuthRepository,
+  TokenOwnerEmailChangedError,
+} from '../repositories';
 import { TokenService } from './token.service';
 import { generateToken } from '@/shared/utils/generate-token';
 import { TokenType } from '../dto/auth.dto';
@@ -32,13 +36,20 @@ export class EmailVerificationService {
     const { token, expiresAt } = generateToken(24);
     const hashedToken = this.tokenService.hashToken(token);
 
-    await this.authRepository.replaceUserToken({
-      userId: user.id,
-      token: hashedToken,
-      expiresAt,
-      type: TokenType.VERIFICATION,
-      expectedEmail: user.email,
-    });
+    try {
+      await this.authRepository.replaceUserToken({
+        userId: user.id,
+        token: hashedToken,
+        expiresAt,
+        type: TokenType.VERIFICATION,
+        expectedEmail: user.email,
+      });
+    } catch (error) {
+      if (error instanceof TokenOwnerEmailChangedError) {
+        throw new ResourceNotFoundException('User');
+      }
+      throw error;
+    }
 
     this.eventEmitter.emit('email.verification_requested', {
       userId: user.id,
