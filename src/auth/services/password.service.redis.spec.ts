@@ -406,13 +406,19 @@ d('PasswordService reset attempts against a real Redis', () => {
         'PX',
         60_000,
       );
-      const outcome = pending.then(
-        () => 'resolved',
-        (error: Error) => error.message,
-      );
+      let settled = false;
+      const outcome = pending
+        .then(
+          () => 'resolved',
+          (error: Error) => error.message,
+        )
+        .finally(() => {
+          settled = true;
+        });
       await waitFor(async () => (await admin.exists(pendingAdminKey())) === 1);
       expect(await admin.get(pendingAdminKey())).toBe('pending');
       expect(link.sent('set')).toBe(1);
+      expect(settled).toBe(false);
 
       link.reset();
 

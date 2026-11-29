@@ -1075,10 +1075,11 @@ describe('PasswordService', () => {
       expect(authRepository.deleteToken).not.toHaveBeenCalled();
     });
 
-    it('charges the token once when the owner email differs only in casing', async () => {
-      stubActiveToken();
+    it('charges the live code once when an expired code is presented with the owner email in other casing', async () => {
+      stubActiveToken('token-live');
       authRepository.findTokenByHashedToken.mockResolvedValue({
         ...mockResetToken,
+        id: 'token-expired',
         expiresAt: new Date('2020-01-01'),
         user: { ...mockUser, email: 'Test@Example.com' },
       });
@@ -1086,7 +1087,12 @@ describe('PasswordService', () => {
       await expect(
         validate('raw-reset-token', 'test@example.com'),
       ).rejects.toThrow(UnauthorizedException);
-      expect(fakeRedis.counts()).toEqual([1]);
+      expect(counterKeys()).toEqual([
+        'password-reset:token-failures:token-live',
+      ]);
+      expect(
+        fakeRedis.failures('password-reset:token-failures:token-live'),
+      ).toBe(1);
     });
 
     it('sets a TTL on the counter in the same atomic operation as the first failure', async () => {
