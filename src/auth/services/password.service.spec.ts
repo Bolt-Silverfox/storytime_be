@@ -207,6 +207,51 @@ describe('PasswordService', () => {
           clientVersion: 'test',
         });
 
+      it.each([
+        ['repeated hash collisions', uniqueViolation],
+        [
+          'a foreign-key failure',
+          () =>
+            new Prisma.PrismaClientKnownRequestError('Foreign key failed', {
+              code: 'P2003',
+              clientVersion: 'test',
+            }),
+        ],
+        [
+          'an unknown commit outcome',
+          () => new Error('Connection terminated unexpectedly'),
+        ],
+      ])(
+        'answers a known email whose code cannot be stored after %s exactly like an unknown email, logging only the error class',
+        async (_cause, failure) => {
+          const errorSpy = jest
+            .spyOn(Logger.prototype, 'error')
+            .mockImplementation(() => undefined);
+          authRepository.findUserByEmailIgnoringCase.mockResolvedValueOnce(
+            null,
+          );
+          const unknown = await service.requestPasswordReset({
+            email: 'ghost@example.com',
+          });
+          authRepository.replaceUserToken.mockRejectedValue(failure());
+
+          const known = await service
+            .requestPasswordReset({ email: 'test@example.com' })
+            .catch((error: unknown) => error);
+
+          expect(known).toEqual(unknown);
+          expect(eventEmitter.emit).not.toHaveBeenCalledWith(
+            'password.reset_requested',
+            expect.anything(),
+          );
+          const logged = errorSpy.mock.calls.map(([line]) => String(line));
+          expect(logged).toContainEqual(
+            expect.stringMatching(/^Failed to store reset code \(\w+\)$/),
+          );
+          expect(logged.join('\n')).not.toContain('test@example.com');
+        },
+      );
+
       it('emails an 8-digit code', async () => {
         const actual = jest.requireActual<
           typeof import('@/shared/utils/generate-token')
@@ -262,12 +307,12 @@ describe('PasswordService', () => {
         );
       });
 
-      it('gives up with the original error after repeated collisions', async () => {
+      it('gives up after repeated collisions without emailing a code', async () => {
         authRepository.replaceUserToken.mockRejectedValue(uniqueViolation());
 
         await expect(
           service.requestPasswordReset({ email: 'test@example.com' }),
-        ).rejects.toThrow('Unique constraint failed');
+        ).resolves.toEqual({ message: 'Password reset token sent' });
 
         expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(5);
         expect(eventEmitter.emit).not.toHaveBeenCalledWith(
@@ -281,7 +326,7 @@ describe('PasswordService', () => {
 
         await expect(
           service.requestPasswordReset({ email: 'test@example.com' }),
-        ).rejects.toThrow('db down');
+        ).resolves.toEqual({ message: 'Password reset token sent' });
 
         expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(1);
       });
@@ -291,7 +336,7 @@ describe('PasswordService', () => {
 
         await expect(
           service.requestPasswordReset({ email: 'test@example.com' }),
-        ).rejects.toThrow('db down');
+        ).resolves.toEqual({ message: 'Password reset token sent' });
 
         expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
         expect(authRepository.deleteToken).not.toHaveBeenCalled();
@@ -311,7 +356,7 @@ describe('PasswordService', () => {
 
         await expect(
           service.requestPasswordReset({ email: 'test@example.com' }),
-        ).rejects.toThrow('Foreign key failed');
+        ).resolves.toEqual({ message: 'Password reset token sent' });
 
         expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(1);
       });
@@ -360,7 +405,9 @@ describe('PasswordService', () => {
           );
         }
         for (let i = 0; i < 5; i++) {
-          await expect(request()).rejects.toThrow('Write conflict');
+          await expect(request()).resolves.toEqual({
+            message: 'Password reset token sent',
+          });
         }
         expect(resetCodeEmails()).toHaveLength(0);
 
@@ -402,7 +449,9 @@ describe('PasswordService', () => {
           );
         }
         for (let i = 0; i < 5; i++) {
-          await expect(request()).rejects.toThrow('Connection terminated');
+          await expect(request()).resolves.toEqual({
+            message: 'Password reset token sent',
+          });
         }
 
         await expect(request()).resolves.toEqual({
@@ -414,18 +463,23 @@ describe('PasswordService', () => {
         expect(fakeRedis.counts()).toEqual([5]);
       });
 
-      it('still fails with the storage error when the budget cannot be released', async () => {
+      it('still answers generically when the budget cannot be released after a storage failure', async () => {
         const errorSpy = jest
           .spyOn(Logger.prototype, 'error')
           .mockImplementation(() => undefined);
         authRepository.replaceUserToken.mockRejectedValueOnce(writeConflict());
         fakeRedis.writeReply = 'down';
 
-        await expect(request()).rejects.toThrow('Write conflict');
+        await expect(request()).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
 
         expect(fakeRedis.counts()).toEqual([1]);
         expect(errorSpy).toHaveBeenCalledWith(
           'Failed to release reset issuance (Error)',
+        );
+        expect(errorSpy).toHaveBeenCalledWith(
+          'Failed to store reset code (P2034)',
         );
       });
 
@@ -574,7 +628,9 @@ describe('PasswordService', () => {
         expect(fakeRedis.counts()).toEqual([5]);
 
         failFifth();
-        await expect(fifth).rejects.toThrow('Write conflict');
+        await expect(fifth).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
         expect(fakeRedis.counts()).toEqual([4]);
 
         await request();
@@ -607,7 +663,9 @@ describe('PasswordService', () => {
         expect(fakeRedis.counts()).toEqual([1]);
 
         failHeld();
-        await expect(held).rejects.toThrow('Write conflict');
+        await expect(held).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
 
         expect(fakeRedis.counts()).toEqual([1]);
         jest.useRealTimers();

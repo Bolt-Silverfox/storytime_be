@@ -328,7 +328,8 @@ export class PasswordService implements OnModuleDestroy {
       if (error instanceof Prisma.PrismaClientKnownRequestError) {
         await this.releaseIssuance(email, admission);
       }
-      throw error;
+      this.logFailure('Failed to store reset code', error);
+      return { message: 'Password reset token sent' };
     }
 
     // Emit event for password reset notification (handled by PasswordEventListener)

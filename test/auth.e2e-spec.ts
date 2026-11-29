@@ -679,7 +679,7 @@ describe('Authentication (e2e)', () => {
       expect(stale.status).toBe(404);
     });
 
-    it('keeps the earlier reset code usable when the fifth request of the hour fails to store its replacement', async () => {
+    it('keeps the earlier reset code usable when the fifth request of the hour fails to store its replacement, answering like an unknown email', async () => {
       const email = 'e2e-reissue-fails@example.com';
       await registerUser(email);
       seedToken(email, '45678901', TokenType.PASSWORD_RESET);
@@ -694,11 +694,16 @@ describe('Authentication (e2e)', () => {
         Promise.reject(new Error('db unavailable')),
       );
 
+      const unknown = await request(server)
+        .post('/api/v1/auth/request-password-reset')
+        .send({ email: 'e2e-nobody-here@example.com' });
       const res = await request(server)
         .post('/api/v1/auth/request-password-reset')
         .send({ email });
 
-      expect(res.status).toBe(500);
+      expect(res.status).toBe(unknown.status);
+      expect(res.body).toEqual(unknown.body);
+      expect(tokenCreate).toHaveBeenCalled();
       const capped = await request(server)
         .post('/api/v1/auth/request-password-reset')
         .send({ email });
