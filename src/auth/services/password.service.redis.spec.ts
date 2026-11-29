@@ -14,6 +14,11 @@ import {
 import { makeToken, makeUser } from '@/shared/testing/prisma-fixtures';
 import { TokenType } from '../dto/auth.dto';
 import { RespCommandReader } from '@/shared/testing/resp-command-reader';
+import { ResetAttemptCounter } from './reset-attempt-counter';
+import {
+  ResetRedisConnection,
+  resetRedisOptions,
+} from './reset-redis-connection';
 import {
   ScratchRedisEndpoint,
   scratchRedisEndpoint,
@@ -103,6 +108,7 @@ d('PasswordService reset attempts against a real Redis', () => {
   let sentinelWritten = false;
   let aclUserRequested = false;
   const pendingAdminKey = () => `${counterKey()}-admin-pending`;
+  const probeAdminKey = () => `${counterKey()}-admin-probe`;
   const verifiedOnly: RedisOptions = {
     lazyConnect: true,
     commandTimeout: 2000,
@@ -256,7 +262,7 @@ d('PasswordService reset attempts against a real Redis', () => {
     if (!sentinelWritten) return;
     await (
       await scratchAdmin()
-    ).del(counterKey(), spareCounterKey(), pendingAdminKey());
+    ).del(counterKey(), spareCounterKey(), pendingAdminKey(), probeAdminKey());
   });
 
   const replyProxy = async (
@@ -344,13 +350,28 @@ d('PasswordService reset attempts against a real Redis', () => {
     };
   };
 
+  const deniedSelects = async (username: string) =>
+    ((await admin.call('ACL', 'LOG')) as unknown[][])
+      .map((entry) => {
+        const fields = new Map<string, unknown>();
+        for (let i = 0; i < entry.length; i += 2) {
+          fields.set(String(entry[i]), entry[i + 1]);
+        }
+        return fields;
+      })
+      .filter(
+        (fields) =>
+          fields.get('username') === username &&
+          fields.get('object') === 'select',
+      )
+      .reduce((total, fields) => total + Number(fields.get('count')), 0);
+
   const fourWrongGuesses = async () => {
     for (let i = 0; i < 4; i++) expect(await guessWrong()).toBe(404);
   };
 
   it('refuses admin writes after the admin socket drops instead of replaying them on a new socket', async () => {
     const dropped = await openAdmin();
-    const probeKey = `${counterKey()}-admin-probe`;
     try {
       const ended = new Promise((resolve) => dropped.once('end', resolve));
       await admin.call(
@@ -361,8 +382,10 @@ d('PasswordService reset attempts against a real Redis', () => {
       );
       await withinDeadline(ended, 'Dropped admin connection');
 
-      await expect(dropped.set(probeKey, 'replayed')).rejects.toThrow();
-      expect(await admin.exists(probeKey)).toBe(0);
+      await expect(
+        dropped.set(probeAdminKey(), 'replayed', 'PX', 5000),
+      ).rejects.toThrow();
+      expect(await admin.exists(probeAdminKey())).toBe(0);
     } finally {
       dropped.disconnect();
     }
@@ -377,7 +400,8 @@ d('PasswordService reset attempts against a real Redis', () => {
         () => 'resolved',
         (error: Error) => error.message,
       );
-      await waitFor(() => link.sent('set') === 1);
+      await waitFor(async () => (await admin.exists(pendingAdminKey())) === 1);
+      expect(await admin.get(pendingAdminKey())).toBe('pending');
       expect(link.sent('set')).toBe(1);
 
       link.reset();
@@ -433,12 +457,61 @@ d('PasswordService reset attempts against a real Redis', () => {
       const info = String(await databaseZero.call('CLIENT', 'INFO'));
       expect(/(?:^| )db=(\d+)/.exec(info)?.[1]).toBe('0');
       expect(await databaseZero.exists(counterKey())).toBe(0);
+      expect(await deniedSelects(noSelectUser)).toBeGreaterThan(0);
+
+      await admin.call('ACL', 'SETUSER', noSelectUser, '+select');
+      await Promise.all(started.map(shutDown));
+      started = [];
+      restricted.disconnect();
+      restricted = new Redis({
+        ...endpoint,
+        username: noSelectUser,
+        password: secret,
+        connectionName: clientName,
+      });
+      restricted.on('error', () => undefined);
+      service = serviceOn(restricted);
+
+      expect(await guessWrong()).toBe(404);
+      expect(await admin.get(counterKey())).toBe('1');
+      expect(await databaseZero.exists(counterKey())).toBe(0);
     } finally {
       await Promise.all(started.map(shutDown));
       started = [];
       restricted?.disconnect();
       databaseZero.disconnect();
       await (await scratchAdmin()).call('ACL', 'DELUSER', noSelectUser);
+    }
+  });
+
+  it('releases one issuance on the real counter without dropping below zero or losing the window', async () => {
+    const connection = new ResetRedisConnection(
+      () => new Redis({ ...endpoint, ...resetRedisOptions(2000, clientName) }),
+      {
+        timeoutMs: 2000,
+        maxInFlight: 4,
+        tripAfterTimeouts: 3,
+        cooldownMs: 1000,
+      },
+    );
+    const counter = new ResetAttemptCounter(connection, 3_600_000);
+    const key = counterKey();
+    try {
+      await counter.release(key);
+      expect(await admin.exists(key)).toBe(0);
+
+      expect(await counter.chargeMiss(key)).toBe(1);
+      expect(await counter.chargeMiss(key)).toBe(2);
+      await counter.release(key);
+
+      expect(await admin.get(key)).toBe('1');
+      expect(await admin.pttl(key)).toBeGreaterThan(3_500_000);
+      expect(await admin.pttl(key)).toBeLessThanOrEqual(3_600_000);
+      await counter.release(key);
+      await counter.release(key);
+      expect(await admin.get(key)).toBe('0');
+    } finally {
+      await connection.close();
     }
   });
 
