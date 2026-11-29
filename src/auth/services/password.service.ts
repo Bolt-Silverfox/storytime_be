@@ -134,18 +134,12 @@ export class PasswordService implements OnModuleDestroy {
   }
 
   private async chargeForeignToken(tokenId: string) {
-    const [redisCharge, rowCharge] = await Promise.allSettled([
-      this.tokenFailures.chargeMiss(this.tokenFailuresKey(tokenId)),
-      this.authRepository.recordTokenFailures([tokenId]),
-    ]);
-    const capped =
-      (redisCharge.status === 'fulfilled' &&
-        redisCharge.value >= RESET_MAX_FAILED_ATTEMPTS) ||
-      (rowCharge.status === 'fulfilled' &&
-        (rowCharge.value.get(tokenId) ?? 0) >= RESET_MAX_FAILED_ATTEMPTS);
-    if (capped) await this.authRepository.deleteToken(tokenId);
-    if (redisCharge.status === 'rejected') throw redisCharge.reason;
-    if (rowCharge.status === 'rejected') throw rowCharge.reason;
+    const failures = await this.tokenFailures.chargeMiss(
+      this.tokenFailuresKey(tokenId),
+    );
+    if (failures >= RESET_MAX_FAILED_ATTEMPTS) {
+      await this.authRepository.deleteToken(tokenId);
+    }
   }
 
   private async chargeOwnedTokens(email: string) {
@@ -157,31 +151,17 @@ export class PasswordService implements OnModuleDestroy {
       ownedTokens.length > 0
         ? ownedTokens.map((owned) => this.tokenFailuresKey(owned.id))
         : [RESET_UNOWNED_MISS_KEY];
-    const [rowCharge, charges] = await Promise.all([
-      this.authRepository
-        .recordTokenFailures(ownedTokens.map((owned) => owned.id))
-        .then(
-          (value) => ({ status: 'fulfilled' as const, value }),
-          (reason: unknown) => ({ status: 'rejected' as const, reason }),
-        ),
-      Promise.allSettled(
-        chargedKeys.map((key) => this.tokenFailures.chargeMiss(key)),
-      ),
-    ]);
-    const rowFailures =
-      rowCharge.status === 'fulfilled' ? rowCharge.value : new Map();
+    const charges = await Promise.allSettled(
+      chargedKeys.map((key) => this.tokenFailures.chargeMiss(key)),
+    );
     for (const [i, owned] of ownedTokens.entries()) {
       const charge = charges[i];
-      const capped =
-        (charge.status === 'fulfilled' &&
-          charge.value >= RESET_MAX_FAILED_ATTEMPTS) ||
-        (rowFailures.get(owned.id) ?? 0) >= RESET_MAX_FAILED_ATTEMPTS;
-      if (capped) {
+      if (
+        charge.status === 'fulfilled' &&
+        charge.value >= RESET_MAX_FAILED_ATTEMPTS
+      ) {
         await this.deleteQuietly(owned.id, 'Failed to burn reset code');
       }
-    }
-    if (rowCharge.status === 'rejected') {
-      throw this.unavailable('Failed to count reset attempt', rowCharge.reason);
     }
     const failed = charges.find((charge) => charge.status === 'rejected');
     if (failed) {
@@ -217,10 +197,7 @@ export class PasswordService implements OnModuleDestroy {
     if (ownsResetToken) {
       const failures = isTokenExpired(resetToken)
         ? 0
-        : Math.max(
-            await this.failuresOf(resetToken.id),
-            resetToken.failedAttempts,
-          );
+        : await this.failuresOf(resetToken.id);
       if (isTokenExpired(resetToken)) {
         await this.chargeOwnedTokens(email);
         await this.deleteQuietly(
@@ -393,7 +370,7 @@ export class PasswordService implements OnModuleDestroy {
     const resetToken = await this.findOwnedLiveCode(token, email);
     const hashedPassword = await bcrypt.hash(newPassword, 10);
     await this.authRepository.transaction(async (tx) => {
-      if (!(await tx.consumeToken(resetToken.id, RESET_MAX_FAILED_ATTEMPTS))) {
+      if (!(await tx.consumeToken(resetToken.id))) {
         throw new NotFoundException('Invalid reset token');
       }
       await tx.updateUser(resetToken.userId, { passwordHash: hashedPassword });

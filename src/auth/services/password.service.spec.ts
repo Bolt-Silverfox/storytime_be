@@ -87,9 +87,6 @@ describe('PasswordService', () => {
       deleteUserTokensByType: jest.fn(),
       createToken: jest.fn(),
       replaceUserToken: jest.fn(),
-      recordTokenFailures: jest.fn((ids: string[]) =>
-        Promise.resolve(new Map(ids.map((id) => [id, 1]))),
-      ),
       findTokenByHashedToken: jest.fn(),
       findTokensByUserEmail: jest.fn().mockResolvedValue([]),
       deleteToken: jest.fn(),
@@ -1349,7 +1346,7 @@ describe('PasswordService', () => {
       expect(authRepository.updateUser).toHaveBeenCalledWith('user-1', {
         passwordHash: expect.any(String),
       });
-      expect(resetTx.consumeToken).toHaveBeenCalledWith('token-1', 5);
+      expect(resetTx.consumeToken).toHaveBeenCalledWith('token-1');
       expect(authRepository.deleteAllUserSessions).toHaveBeenCalledWith(
         'user-1',
       );
@@ -1610,139 +1607,6 @@ describe('PasswordService', () => {
           makeToken({ type: TokenType.PASSWORD_RESET }),
         ]);
       };
-
-      it('rejects the valid code when its fifth miss reached the database while the Redis reply was lost, even though the reset read four misses', async () => {
-        jest
-          .spyOn(Logger.prototype, 'error')
-          .mockImplementation(() => undefined);
-        stubActiveToken();
-        fakeRedis.seed('password-reset:token-failures:token-1', 4);
-        tokenService.hashToken.mockImplementation((code) => `h:${code}`);
-        authRepository.findTokenByHashedToken.mockImplementation((hash) =>
-          Promise.resolve(hash === 'h:raw-reset-token' ? mockResetToken : null),
-        );
-        let rowFailures = 4;
-        authRepository.recordTokenFailures.mockImplementation((ids) => {
-          rowFailures += 1;
-          return Promise.resolve(new Map(ids.map((id) => [id, rowFailures])));
-        });
-        authRepository.deleteToken.mockRejectedValue(new Error('db busy'));
-        resetTx.consumeToken.mockImplementation((_id, cap) =>
-          Promise.resolve(cap === undefined || rowFailures < cap),
-        );
-        let hashed!: () => void;
-        (bcrypt.hash as jest.Mock).mockImplementationOnce(
-          () =>
-            new Promise((resolve) => {
-              hashed = () => resolve('hashed-password');
-            }),
-        );
-        const countMiss = FakeRedisClient.prototype.eval;
-        jest.spyOn(fakeRedis, 'eval').mockImplementation(async function (
-          this: FakeRedisClient,
-          ...args
-        ) {
-          const reply = await countMiss.apply(this, args);
-          if (args[0] === READ_MISSES) return reply;
-          throw new Error('Command timed out');
-        });
-
-        const valid = attempt('raw-reset-token').catch(
-          (error: unknown) => error,
-        );
-        for (let i = 0; i < 100 && !hashed; i++) {
-          await new Promise((resolve) => setImmediate(resolve));
-        }
-        if (!hashed) throw new Error('Expected the reset to reach hashing');
-        await expect(attempt('guess-5')).rejects.toThrow(
-          ServiceUnavailableException,
-        );
-        expect(
-          fakeRedis.failures('password-reset:token-failures:token-1'),
-        ).toBe(5);
-        hashed();
-
-        expect(await valid).toEqual(
-          new NotFoundException('Invalid reset token'),
-        );
-        expect(authRepository.updateUser).not.toHaveBeenCalled();
-        expect(resetTx.consumeToken).toHaveBeenCalledWith('token-1', 5);
-      });
-
-      it('burns a code whose row reached the cap even when Redis counts fewer misses, answering the same 404', async () => {
-        stubActiveToken();
-        authRepository.findTokenByHashedToken.mockResolvedValue({
-          ...mockResetToken,
-          failedAttempts: 5,
-        });
-
-        await expect(attempt('raw-reset-token')).rejects.toThrow(
-          new NotFoundException('Invalid reset token'),
-        );
-
-        expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
-        expect(authRepository.updateUser).not.toHaveBeenCalled();
-      });
-
-      it('records every wrong guess on the code rows of the email as well as in Redis', async () => {
-        authRepository.findTokensByUserEmail.mockResolvedValue([
-          makeToken({ id: 'token-1', type: TokenType.PASSWORD_RESET }),
-          makeToken({ id: 'token-2', type: TokenType.PASSWORD_RESET }),
-        ]);
-        authRepository.findTokenByHashedToken.mockResolvedValue(null);
-
-        await expect(attempt('guess-0')).rejects.toThrow(NotFoundException);
-
-        expect(authRepository.recordTokenFailures).toHaveBeenCalledWith([
-          'token-1',
-          'token-2',
-        ]);
-      });
-
-      it('burns a code whose row count reached the cap on a wrong guess even when Redis counts fewer', async () => {
-        stubActiveToken();
-        authRepository.findTokenByHashedToken.mockResolvedValue(null);
-        authRepository.recordTokenFailures.mockResolvedValue(
-          new Map([['token-1', 5]]),
-        );
-
-        await expect(attempt('guess-0')).rejects.toThrow(NotFoundException);
-
-        expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
-      });
-
-      it('answers 503 and keeps the code when the row count cannot be recorded', async () => {
-        jest
-          .spyOn(Logger.prototype, 'error')
-          .mockImplementation(() => undefined);
-        stubActiveToken();
-        authRepository.findTokenByHashedToken.mockResolvedValue(null);
-        authRepository.recordTokenFailures.mockRejectedValue(
-          new Error('db down'),
-        );
-
-        await expect(attempt('guess-0')).rejects.toThrow(
-          ServiceUnavailableException,
-        );
-        expect(
-          fakeRedis.failures('password-reset:token-failures:token-1'),
-        ).toBe(1);
-        expect(authRepository.deleteToken).not.toHaveBeenCalled();
-      });
-
-      it('charges the row of a live code presented with another email as well as its Redis count', async () => {
-        authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
-        authRepository.findTokensByUserEmail.mockResolvedValue([]);
-
-        await expect(
-          attempt('raw-reset-token', 'other@example.com'),
-        ).rejects.toThrow(NotFoundException);
-        await new Promise((resolve) => setImmediate(resolve));
-
-        expect(authRepository.recordTokenFailures).toHaveBeenCalledWith([
-          'token-1',
-        ]);
-      });
 
       it('invalidates the token after 5 wrong guesses and never resets with the correct code afterwards', async () => {
         stubActiveToken();

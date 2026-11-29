@@ -227,7 +227,6 @@ describe('Authentication (e2e)', () => {
       token,
       type,
       expiresAt: new Date(Date.now() + 3600_000),
-      failedAttempts: 0,
       createdAt: new Date(),
     });
     return user;
@@ -1107,7 +1106,6 @@ function createMockPrismaService() {
       create: jest.fn(({ data }: { data: Record<string, unknown> }) => {
         const token = {
           id: `token-${randomUUID()}`,
-          failedAttempts: 0,
           ...data,
           createdAt: new Date(),
           isUsed: false,
@@ -1190,29 +1188,9 @@ function createMockPrismaService() {
         Promise.resolve({ count: deleteMatching(tokens, where) }),
       ),
     },
-    $queryRaw: jest.fn((sql: TemplateStringsArray, param: unknown) => {
-      if (sql.join('?').includes('"failedAttempts" + 1')) {
-        return Promise.resolve(
-          (param as string[]).flatMap((id) => {
-            const found = tokenById(id);
-            if (!found) return [];
-            const failedAttempts = Number(found[1].failedAttempts ?? 0) + 1;
-            found[1].failedAttempts = failedAttempts;
-            return [{ id, failedAttempts }];
-          }),
-        );
-      }
-      const found = tokenById(param);
-      return Promise.resolve(
-        found
-          ? [
-              {
-                expiresAt: found[1].expiresAt,
-                failedAttempts: Number(found[1].failedAttempts ?? 0),
-              },
-            ]
-          : [],
-      );
+    $queryRaw: jest.fn((_sql: TemplateStringsArray, id: unknown) => {
+      const found = tokenById(id);
+      return Promise.resolve(found ? [{ expiresAt: found[1].expiresAt }] : []);
     }),
     profile: {
       create: jest.fn(({ data }: { data: Record<string, unknown> }) =>

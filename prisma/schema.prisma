@@ -255,7 +255,6 @@ model Token {
   token     String    @unique
   type      String
   expiresAt DateTime
-  failedAttempts Int @default(0)
   createdAt DateTime  @default(now())
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   // SOFT DELETE FIELDS

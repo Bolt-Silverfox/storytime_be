@@ -230,26 +230,12 @@ d('PasswordService reset attempts against a real Redis', () => {
         for (const [hash, t] of tokens) if (t.id === id) tokens.delete(hash);
         return Promise.resolve();
       },
-      recordTokenFailures: (ids: string[]) => {
-        const counted = new Map<string, number>();
-        for (const [hash, t] of tokens) {
-          if (!ids.includes(t.id)) continue;
-          const failedAttempts = t.failedAttempts + 1;
-          tokens.set(hash, { ...t, failedAttempts });
-          counted.set(t.id, failedAttempts);
-        }
-        return Promise.resolve(counted);
-      },
       transaction: async (fn: (tx: IAuthRepositoryTransaction) => unknown) => {
         const snapshot = new Map(tokens);
         try {
           return await fn({
-            consumeToken: (id: string, failureCap?: number) => {
-              const found = [...tokens].find(
-                ([, t]) =>
-                  t.id === id &&
-                  (failureCap === undefined || t.failedAttempts < failureCap),
-              );
+            consumeToken: (id: string) => {
+              const found = [...tokens].find(([, t]) => t.id === id);
               if (found) tokens.delete(found[0]);
               return Promise.resolve(Boolean(found));
             },
