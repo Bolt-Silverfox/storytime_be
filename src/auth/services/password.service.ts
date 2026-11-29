@@ -134,9 +134,15 @@ export class PasswordService implements OnModuleDestroy {
   }
 
   private async chargeForeignToken(tokenId: string) {
-    const failures = await this.tokenFailures.chargeMiss(
-      this.tokenFailuresKey(tokenId),
-    );
+    let failures: number;
+    try {
+      failures = await this.tokenFailures.chargeMiss(
+        this.tokenFailuresKey(tokenId),
+      );
+    } catch (error) {
+      await this.deleteQuietly(tokenId, 'Failed to burn reset code');
+      throw error;
+    }
     if (failures >= RESET_MAX_FAILED_ATTEMPTS) {
       await this.authRepository.deleteToken(tokenId);
     }

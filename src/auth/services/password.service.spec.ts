@@ -1356,6 +1356,36 @@ describe('PasswordService', () => {
       expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
     });
 
+    it('burns a live code presented with another email when its owner charge fails, answering the same 404', async () => {
+      const errorSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
+      const ownerKey = `password-reset:token-failures:${mockResetToken.id}`;
+      const evalOnce = FakeRedisClient.prototype.eval;
+      jest.spyOn(fakeRedis, 'eval').mockImplementation(function (
+        this: FakeRedisClient,
+        ...args
+      ) {
+        return args.includes(ownerKey)
+          ? Promise.reject(new Error('Connection is closed.'))
+          : evalOnce.apply(this, args);
+      });
+
+      await expect(
+        validate('raw-reset-token', 'other@example.com'),
+      ).rejects.toThrow(new NotFoundException('Invalid reset token'));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(fakeRedis.failures('password-reset:unowned-misses')).toBe(1);
+      expect(authRepository.deleteToken).toHaveBeenCalledWith(
+        mockResetToken.id,
+      );
+      expect(errorSpy).toHaveBeenCalledWith(
+        'Failed to charge reset token owner (Error)',
+      );
+    });
+
     it('queues no foreign-token charge while the client is reconnecting', async () => {
       const errorSpy = jest
         .spyOn(Logger.prototype, 'error')
@@ -2283,8 +2313,16 @@ describe('PasswordService', () => {
       const presentedCode =
         presented === 'unknown' ? undefined : isForeign ? foreign : own;
       const raced = w.db === 'raced';
+      const foreignBurned =
+        presented === 'foreign-live' &&
+        w.db !== 'lookup-fails' &&
+        chargeOutcome(w) !== 'ok';
       const left = (codes: string[]) =>
-        raced ? codes.filter((c) => c !== presentedCode) : codes;
+        codes.filter(
+          (c) =>
+            !(raced && c === presentedCode) &&
+            !(foreignBurned && c === foreign),
+        );
       const foreignFailures =
         presented === 'foreign-live' &&
         w.db !== 'lookup-fails' &&
