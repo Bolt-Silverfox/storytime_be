@@ -93,9 +93,11 @@ d('PasswordService reset attempts against a real Redis', () => {
   const spareCounterKey = () =>
     `password-reset:token-failures:${tokenId}-spare`;
   const waitFor = async (condition: () => boolean | Promise<boolean>) => {
-    for (let i = 0; i < 600 && !(await condition()); i++) {
+    for (let i = 0; i < 600; i++) {
+      if (await condition()) return;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
+    throw new Error('Expected Redis state was not reached within 6s');
   };
 
   const runId = randomUUID();
@@ -228,12 +230,26 @@ d('PasswordService reset attempts against a real Redis', () => {
         for (const [hash, t] of tokens) if (t.id === id) tokens.delete(hash);
         return Promise.resolve();
       },
+      recordTokenFailures: (ids: string[]) => {
+        const counted = new Map<string, number>();
+        for (const [hash, t] of tokens) {
+          if (!ids.includes(t.id)) continue;
+          const failedAttempts = t.failedAttempts + 1;
+          tokens.set(hash, { ...t, failedAttempts });
+          counted.set(t.id, failedAttempts);
+        }
+        return Promise.resolve(counted);
+      },
       transaction: async (fn: (tx: IAuthRepositoryTransaction) => unknown) => {
         const snapshot = new Map(tokens);
         try {
           return await fn({
-            consumeToken: (id: string) => {
-              const found = [...tokens].find(([, t]) => t.id === id);
+            consumeToken: (id: string, failureCap?: number) => {
+              const found = [...tokens].find(
+                ([, t]) =>
+                  t.id === id &&
+                  (failureCap === undefined || t.failedAttempts < failureCap),
+              );
               if (found) tokens.delete(found[0]);
               return Promise.resolve(Boolean(found));
             },
@@ -350,7 +366,7 @@ d('PasswordService reset attempts against a real Redis', () => {
     };
   };
 
-  const deniedSelects = async (username: string) =>
+  const deniedSelects = async (username: string, connectionName: string) =>
     ((await admin.call('ACL', 'LOG')) as unknown[][])
       .map((entry) => {
         const fields = new Map<string, unknown>();
@@ -362,7 +378,10 @@ d('PasswordService reset attempts against a real Redis', () => {
       .filter(
         (fields) =>
           fields.get('username') === username &&
-          fields.get('object') === 'select',
+          fields.get('object') === 'select' &&
+          String(fields.get('client-info')).includes(
+            ` name=${connectionName} `,
+          ),
       )
       .reduce((total, fields) => total + Number(fields.get('count')), 0);
 
@@ -462,7 +481,9 @@ d('PasswordService reset attempts against a real Redis', () => {
       const info = String(await databaseZero.call('CLIENT', 'INFO'));
       expect(/(?:^| )db=(\d+)/.exec(info)?.[1]).toBe('0');
       expect(await databaseZero.exists(counterKey())).toBe(0);
-      expect(await deniedSelects(noSelectUser)).toBeGreaterThan(0);
+      expect(
+        await deniedSelects(noSelectUser, `${clientName}:password-reset`),
+      ).toBeGreaterThan(0);
 
       await admin.call('ACL', 'SETUSER', noSelectUser, '+select');
       await Promise.all(started.map(shutDown));

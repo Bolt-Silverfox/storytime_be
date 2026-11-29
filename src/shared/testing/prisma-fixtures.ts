@@ -97,6 +97,7 @@ export const makeToken = (overrides: Partial<Token> = {}): Token => ({
   token: 'token-value',
   type: 'password_reset',
   expiresAt: new Date(FIXTURE_NOW.getTime() + 60 * 60 * 1000),
+  failedAttempts: 0,
   createdAt: FIXTURE_NOW,
   isDeleted: false,
   deletedAt: null,

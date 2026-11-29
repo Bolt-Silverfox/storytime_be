@@ -341,6 +341,20 @@ export class PrismaAuthRepository implements IAuthRepository {
     });
   }
 
+  async recordTokenFailures(ids: string[]): Promise<Map<string, number>> {
+    if (ids.length === 0) return new Map();
+    const rows = await this.prisma.$queryRaw<
+      { id: string; failedAttempts: number }[]
+    >`
+      UPDATE tokens SET "failedAttempts" = "failedAttempts" + 1
+      WHERE id IN (
+        SELECT id FROM tokens WHERE id = ANY(${ids}::text[])
+        ORDER BY id FOR UPDATE
+      )
+      RETURNING id, "failedAttempts"`;
+    return new Map(rows.map((row) => [row.id, row.failedAttempts]));
+  }
+
   // ==================== Security / IP Tracking Operations ====================
 
   async findKnownUserIP(
@@ -474,13 +488,19 @@ export class PrismaAuthRepository implements IAuthRepository {
   ): Promise<T> {
     return this.prisma.$transaction(async (prisma) => {
       const tx: IAuthRepositoryTransaction = {
-        consumeToken: async (id) => {
+        consumeToken: async (id, failureCap) => {
           await prisma.$queryRaw`
             SELECT users.id FROM users JOIN tokens ON tokens."userId" = users.id
             WHERE tokens.id = ${id} FOR UPDATE OF users`;
-          const [locked] = await prisma.$queryRaw<{ expiresAt: Date }[]>`
-            SELECT "expiresAt" FROM "tokens" WHERE "id" = ${id} FOR UPDATE`;
+          const [locked] = await prisma.$queryRaw<
+            { expiresAt: Date; failedAttempts: number }[]
+          >`
+            SELECT "expiresAt", "failedAttempts" FROM "tokens"
+            WHERE "id" = ${id} FOR UPDATE`;
           if (!locked || isTokenExpired(locked)) return false;
+          if (failureCap !== undefined && locked.failedAttempts >= failureCap) {
+            return false;
+          }
           const { count } = await prisma.token.deleteMany({ where: { id } });
           return count > 0;
         },

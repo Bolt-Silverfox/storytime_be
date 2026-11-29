@@ -305,6 +305,117 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
     });
   });
 
+  describe('wrong-guess counts on the code row', () => {
+    const idOf = async (token: string) =>
+      (
+        await prisma.token.findUniqueOrThrow({
+          where: { token: own(token) },
+          select: { id: true },
+        })
+      ).id;
+    const claimWithCap = (id: string) =>
+      repo.transaction((tx) => tx.consumeToken(id, 5));
+
+    it('adds one wrong guess to each listed code and returns the new counts', async () => {
+      const first = await idOf('rt-1');
+      const other = await idOf('rt-4');
+
+      expect(await repo.recordTokenFailures([first, other])).toEqual(
+        new Map([
+          [first, 1],
+          [other, 1],
+        ]),
+      );
+      expect(await repo.recordTokenFailures([first])).toEqual(
+        new Map([[first, 2]]),
+      );
+      expect(
+        (
+          await prisma.token.findUniqueOrThrow({
+            where: { token: own('rt-3') },
+            select: { failedAttempts: true },
+          })
+        ).failedAttempts,
+      ).toBe(0);
+    });
+
+    it('returns no count for a code that is gone and records nothing for an empty list', async () => {
+      const gone = await idOf('rt-1');
+      await prisma.token.delete({ where: { id: gone } });
+
+      expect(await repo.recordTokenFailures([gone])).toEqual(new Map());
+      expect(await repo.recordTokenFailures([])).toEqual(new Map());
+    });
+
+    it('refuses to claim a code whose row reached the cap and keeps it, but claims one below the cap', async () => {
+      const capped = await idOf('rt-1');
+      const below = await idOf('rt-4');
+      await prisma.token.update({
+        where: { id: capped },
+        data: { failedAttempts: 5 },
+      });
+      await prisma.token.update({
+        where: { id: below },
+        data: { failedAttempts: 4 },
+      });
+
+      await expect(claimWithCap(capped)).resolves.toBe(false);
+      await expect(claimWithCap(below)).resolves.toBe(true);
+      expect(await remaining()).toEqual([
+        own('rt-1'),
+        own('rt-2'),
+        own('rt-3'),
+      ]);
+    });
+
+    it('lets a fifth wrong guess that commits first stop a claim that was waiting on the code row', async () => {
+      const id = await idOf('rt-1');
+      await prisma.token.update({
+        where: { id },
+        data: { failedAttempts: 4 },
+      });
+      const observer = new PrismaClient({ datasources: { db: { url } } });
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let locked!: () => void;
+      const lockedByGuess = new Promise<void>((resolve) => {
+        locked = resolve;
+      });
+      const guess = prisma.$transaction(
+        async (tx) => {
+          await tx.$executeRaw`UPDATE tokens SET "failedAttempts" = "failedAttempts" + 1 WHERE id = ${id}`;
+          locked();
+          await released;
+        },
+        { timeout: 20_000 },
+      );
+      let claim: Promise<boolean> | undefined;
+      try {
+        await lockedByGuess;
+        claim = claimWithCap(id);
+        let waiting = 0;
+        for (let i = 0; i < 200 && waiting < 1; i++) {
+          const [row] = await observer.$queryRaw<{ waiting: number }[]>`
+            SELECT count(*)::int AS waiting FROM pg_stat_activity
+            WHERE wait_event_type = 'Lock' AND datname = current_database()
+            AND application_name = ${applicationName}`;
+          waiting = row.waiting;
+          if (waiting < 1) await new Promise((r) => setTimeout(r, 10));
+        }
+        expect(waiting).toBe(1);
+      } finally {
+        release();
+        await guess;
+        await observer.$disconnect();
+      }
+
+      await expect(claim).resolves.toBe(false);
+      expect(await remaining()).toContain(own('rt-1'));
+    });
+  });
+
   const claimAndWrite = (id: string, userId: string) =>
     repo.transaction(async (tx) => {
       const claimed = await tx.consumeToken(id);

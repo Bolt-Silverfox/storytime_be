@@ -164,6 +164,7 @@ export interface IAuthRepository {
     expiresAt: Date;
     type: TokenType;
   }): Promise<Token>;
+  recordTokenFailures(ids: string[]): Promise<Map<string, number>>;
 
   // Profile operations
   updateProfile(
@@ -210,7 +211,7 @@ export interface IAuthRepository {
 }
 
 export interface IAuthRepositoryTransaction {
-  consumeToken(id: string): Promise<boolean>;
+  consumeToken(id: string, failureCap?: number): Promise<boolean>;
   updateUser(id: string, data: { passwordHash: string }): Promise<User>;
   markEmailVerified(userId: string): Promise<void>;
   deleteAllUserSessions(userId: string): Promise<void>;
