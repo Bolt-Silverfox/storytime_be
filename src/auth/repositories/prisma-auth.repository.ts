@@ -68,7 +68,7 @@ export class PrismaAuthRepository implements IAuthRepository {
   ): Promise<UserWithProfileAvatarAndKidCount | null> {
     const account = await this.findUserByEmailIgnoringCase(email);
     if (!account) return null;
-    return this.prisma.user.findUnique({
+    const loaded = await this.prisma.user.findUnique({
       where: { id: account.id },
       include: {
         profile: true,
@@ -76,6 +76,7 @@ export class PrismaAuthRepository implements IAuthRepository {
         _count: { select: { kids: true } },
       },
     });
+    return loaded && holdsEmail(loaded.email, email) ? loaded : null;
   }
 
   async findUserById(id: string): Promise<User | null> {

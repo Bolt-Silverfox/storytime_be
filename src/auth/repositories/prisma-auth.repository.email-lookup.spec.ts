@@ -33,6 +33,35 @@ describe('PrismaAuthRepository.findUserByEmailIgnoringCase', () => {
     expect(found?.id).toBe('user-2');
   });
 
+  describe('findUserByEmailWithRelations', () => {
+    const withReload = (reloaded: unknown) =>
+      new PrismaAuthRepository({
+        $queryRaw: jest.fn().mockResolvedValue([{ id: 'user-1' }]),
+        user: {
+          findMany: jest
+            .fn()
+            .mockResolvedValue([{ id: 'user-1', email: 'Old@Example.com' }]),
+          findUnique: jest.fn().mockResolvedValue(reloaded),
+        },
+      } as unknown as PrismaService);
+
+    it('returns no account when it was renamed between selection and the reload with relations', async () => {
+      const repo = withReload({ id: 'user-1', email: 'renamed@example.com' });
+
+      await expect(
+        repo.findUserByEmailWithRelations('old@example.com'),
+      ).resolves.toBeNull();
+    });
+
+    it('returns the reloaded account when it still holds the email in another casing', async () => {
+      const repo = withReload({ id: 'user-1', email: 'Old@Example.com' });
+
+      const found = await repo.findUserByEmailWithRelations('old@example.com');
+
+      expect(found?.id).toBe('user-1');
+    });
+  });
+
   it('returns the account when it still holds the email in another casing', async () => {
     const repo = repoFor(
       ['user-1'],

@@ -820,7 +820,12 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       }
       const outcomes = await Promise.allSettled(racing);
 
-      expect(outcomes.filter((o) => o.status === 'fulfilled').length).toBe(1);
+      expect(outcomes.filter((o) => o.status === 'fulfilled')).toHaveLength(1);
+      expect(
+        outcomes
+          .filter((o): o is PromiseRejectedResult => o.status === 'rejected')
+          .map((o) => o.reason as unknown),
+      ).toEqual([expect.any(EmailAlreadyRegisteredError)]);
       expect(
         await prisma.user.count({ where: { email: { in: racers } } }),
       ).toBe(1);
