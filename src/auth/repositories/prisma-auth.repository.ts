@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   accountIdsWithEmail,
-  lockEmailIdentity,
+  withEmailIdentity,
 } from '../../prisma/email-identity';
 import type {
   User,
@@ -17,7 +17,6 @@ import { OnboardingStatus, Prisma } from '@prisma/client';
 import { isTokenExpired } from '../services/token-expiry';
 import { TokenType } from '../dto/auth.dto';
 import {
-  EmailAlreadyRegisteredError,
   IAuthRepository,
   IAuthRepositoryTransaction,
   UserWithProfileAndAvatar,
@@ -135,16 +134,12 @@ export class PrismaAuthRepository implements IAuthRepository {
     isEmailVerified?: boolean;
     profile?: { create: { country: string } };
   }): Promise<UserWithProfileAndAvatar> {
-    return this.prisma.$transaction(async (tx) => {
-      await lockEmailIdentity(tx, data.email);
-      if (await this.selectAccountByEmail(tx, data.email)) {
-        throw new EmailAlreadyRegisteredError();
-      }
-      return tx.user.create({
+    return withEmailIdentity(this.prisma, data.email, null, (tx) =>
+      tx.user.create({
         data: data as Parameters<typeof tx.user.create>[0]['data'],
         include: { profile: true, avatar: true },
-      });
-    });
+      }),
+    );
   }
 
   async updateUser(
@@ -225,33 +220,53 @@ export class PrismaAuthRepository implements IAuthRepository {
   async linkGoogleAccountIfUnset(
     userId: string,
     googleId: string,
-    options: { verifyEmail?: boolean; email?: string } = {},
+    options: { verifiedEmail?: string } = {},
   ): Promise<{ count: number }> {
-    return this.prisma.user.updateMany({
-      where: {
-        id: userId,
-        googleId: null,
-        isDeleted: false,
-        ...(options.email !== undefined && { email: options.email }),
-      },
-      data: { googleId, ...(options.verifyEmail && { isEmailVerified: true }) },
-    });
+    return this.linkProviderIfUnset(
+      userId,
+      { googleId: null },
+      { googleId },
+      options.verifiedEmail,
+    );
   }
 
   async linkAppleAccountIfUnset(
     userId: string,
     appleId: string,
-    options: { verifyEmail?: boolean; email?: string } = {},
+    options: { verifiedEmail?: string } = {},
   ): Promise<{ count: number }> {
-    return this.prisma.user.updateMany({
-      where: {
-        id: userId,
-        appleId: null,
-        isDeleted: false,
-        ...(options.email !== undefined && { email: options.email }),
+    return this.linkProviderIfUnset(
+      userId,
+      { appleId: null },
+      { appleId },
+      options.verifiedEmail,
+    );
+  }
+
+  private linkProviderIfUnset(
+    userId: string,
+    unset: { googleId: null } | { appleId: null },
+    subject: { googleId: string } | { appleId: string },
+    verifiedEmail: string | undefined,
+  ): Promise<{ count: number }> {
+    const where = { id: userId, isDeleted: false, ...unset };
+    if (verifiedEmail === undefined) {
+      return this.prisma.user.updateMany({ where, data: subject });
+    }
+    return this.prisma.$transaction(
+      async (tx) => {
+        const owner = await tx.$queryRaw<{ id: string }[]>`
+          SELECT id FROM users
+          WHERE id = ${userId} AND lower(email) = lower(${verifiedEmail})
+          FOR UPDATE`;
+        if (owner.length === 0) return { count: 0 };
+        return tx.user.updateMany({
+          where,
+          data: { ...subject, isEmailVerified: true },
+        });
       },
-      data: { appleId, ...(options.verifyEmail && { isEmailVerified: true }) },
-    });
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 
   // ==================== Session Operations ====================
@@ -332,6 +347,10 @@ export class PrismaAuthRepository implements IAuthRepository {
     });
   }
 
+  findTokenById(id: string): Promise<Token | null> {
+    return this.prisma.token.findUnique({ where: { id } });
+  }
+
   async findTokensByUserEmail(
     email: string,
     type: TokenType,
@@ -352,6 +371,7 @@ export class PrismaAuthRepository implements IAuthRepository {
   }
 
   async replaceUserToken(data: {
+    id?: string;
     userId: string;
     token: string;
     expiresAt: Date;
@@ -448,6 +468,10 @@ export class PrismaAuthRepository implements IAuthRepository {
 
   async findAvatarByUrl(url: string): Promise<Avatar | null> {
     return this.prisma.avatar.findFirst({ where: { url } });
+  }
+
+  findAvatarByName(name: string): Promise<Avatar | null> {
+    return this.prisma.avatar.findUnique({ where: { name } });
   }
 
   async createAvatar(data: {

@@ -167,7 +167,8 @@ export class OAuthService {
   }
 
   private async linkVerifiedProvider(
-    existing: Pick<User, 'id' | 'email' | 'googleId' | 'appleId'>,
+    existing: Pick<User, 'id' | 'googleId' | 'appleId'>,
+    verifiedEmail: string,
     googleId: string | undefined,
     appleId: string | undefined,
   ): Promise<UserWithProfileAndAvatar | null> {
@@ -177,10 +178,7 @@ export class OAuthService {
             this.authRepository.linkGoogleAccountIfUnset(
               existing.id,
               googleId,
-              {
-                verifyEmail: true,
-                email: existing.email,
-              },
+              { verifiedEmail },
             ),
           )
         : !googleId && appleId && existing.appleId === null
@@ -188,10 +186,7 @@ export class OAuthService {
               this.authRepository.linkAppleAccountIfUnset(
                 existing.id,
                 appleId,
-                {
-                  verifyEmail: true,
-                  email: existing.email,
-                },
+                { verifiedEmail },
               ),
             )
           : false;
@@ -235,7 +230,12 @@ export class OAuthService {
       if (existing) {
         user =
           emailVerified === true
-            ? await this.linkVerifiedProvider(existing, googleId, appleId)
+            ? await this.linkVerifiedProvider(
+                existing,
+                sentEmail,
+                googleId,
+                appleId,
+              )
             : null;
         if (!user) {
           throw new UnauthorizedException(
@@ -247,6 +247,11 @@ export class OAuthService {
 
     // 3. Create new user
     if (!user) {
+      if (emailVerified !== true) {
+        throw new BadRequestException(
+          'Email not verified. Please check your inbox.',
+        );
+      }
       const randomPassword = crypto.randomBytes(16).toString('hex');
       const hashedPassword =
         await this.passwordService.hashPassword(randomPassword);
@@ -256,7 +261,7 @@ export class OAuthService {
           name: name || email || 'User',
           email,
           passwordHash: hashedPassword,
-          isEmailVerified: emailVerified === true,
+          isEmailVerified: true,
           googleId: googleId || null,
           appleId: appleId || null,
           role: Role.parent,
@@ -289,15 +294,16 @@ export class OAuthService {
       let avatar = await this.authRepository.findAvatarByUrl(picture);
 
       if (!avatar) {
+        const avatarName = `oauth_${googleId || appleId || user.id}`;
         try {
           avatar = await this.authRepository.createAvatar({
             url: picture,
-            name: `oauth_${googleId || appleId || user.id}`,
+            name: avatarName,
             isSystemAvatar: false,
           });
         } catch (error) {
           if (!isUniqueViolation(error)) throw error;
-          avatar = await this.authRepository.findAvatarByUrl(picture);
+          avatar = await this.authRepository.findAvatarByName(avatarName);
           if (!avatar) throw error;
         }
       }

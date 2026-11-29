@@ -21,7 +21,7 @@ import { PasswordService } from './password.service';
 import { TokenService } from './token.service';
 import { EmailVerificationService } from './email-verification.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { Role, OnboardingStatus } from '@prisma/client';
+import { OnboardingStatus, Prisma, Role } from '@prisma/client';
 import { ConfigService } from '@nestjs/config';
 import {
   ResourceAlreadyExistsException,
@@ -171,11 +171,21 @@ export class OnboardingService {
       );
 
       if (!avatar) {
-        avatar = await this.authRepository.createAvatar({
-          url: data.profileImageUrl,
-          name: `user_${userId}`,
-          isSystemAvatar: false,
-        });
+        const avatarName = `user_${userId}`;
+        try {
+          avatar = await this.authRepository.createAvatar({
+            url: data.profileImageUrl,
+            name: avatarName,
+            isSystemAvatar: false,
+          });
+        } catch (error) {
+          const nameTaken =
+            error instanceof Prisma.PrismaClientKnownRequestError &&
+            error.code === 'P2002';
+          if (!nameTaken) throw error;
+          avatar = await this.authRepository.findAvatarByName(avatarName);
+          if (!avatar) throw error;
+        }
       }
 
       await this.authRepository.updateUser(userId, { avatarId: avatar.id });

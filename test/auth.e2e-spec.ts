@@ -36,6 +36,7 @@ import { FakeRedisClient } from '../src/shared/testing/fake-redis';
 import { createHash } from 'crypto';
 import * as bcrypt from 'bcryptjs';
 import { TokenType } from '../src/auth/dto/auth.dto';
+import { OAuth2Client } from 'google-auth-library';
 
 // SharedModule's InfraMetricsService injects REDIS_CLIENT, which the app gets
 // from the @Global RedisModule. Tests don't have a Redis server, so provide an
@@ -679,7 +680,7 @@ describe('Authentication (e2e)', () => {
       expect(stale.status).toBe(404);
     });
 
-    it('keeps the earlier reset code usable and refunds the slot when the fifth request of the hour fails to store its replacement, answering like an unknown email', async () => {
+    it('keeps the earlier reset code usable and the slot spent when the fifth request of the hour fails to store its replacement, answering like an unknown email', async () => {
       const email = 'e2e-reissue-fails@example.com';
       await registerUser(email);
       seedToken(email, '45678901', TokenType.PASSWORD_RESET);
@@ -709,11 +710,11 @@ describe('Authentication (e2e)', () => {
         .post('/api/v1/auth/validate-reset-token')
         .send({ token: '45678901', email });
       expectSuccessResponse(kept, 201);
-      const retried = await request(server)
+      const capped = await request(server)
         .post('/api/v1/auth/request-password-reset')
         .send({ email });
-      expectSuccessResponse(retried, 200);
-      expect(tokenCreate.mock.calls.length).toBe(insertsBefore + 2);
+      expectSuccessResponse(capped, 200);
+      expect(tokenCreate.mock.calls.length).toBe(insertsBefore + 1);
     });
 
     it('should reject with invalid email format', async () => {
@@ -924,6 +925,58 @@ describe('Authentication (e2e)', () => {
     });
   });
 
+  describe('GET /auth/google/oauth/callback', () => {
+    const callbackWith = (claims: Record<string, unknown>) => {
+      jest
+        .spyOn(OAuth2Client.prototype, 'verifyIdToken')
+        .mockResolvedValue({ getPayload: () => claims } as never);
+      return request(server)
+        .get('/api/v1/auth/google/oauth/callback')
+        .send({ idToken: 'browser-id-token' });
+    };
+    afterEach(() => jest.restoreAllMocks());
+
+    it.each([
+      ['false', false],
+      ['missing', undefined],
+      ['not a boolean', 'true'],
+    ])(
+      'creates no account and no provider link when the email_verified claim is %s',
+      async (_label, claim) => {
+        const email = `e2e-unverified-${String(claim)}@example.com`;
+
+        const res = await callbackWith({
+          sub: `google-unverified-${String(claim)}`,
+          email,
+          email_verified: claim,
+        });
+
+        expect(res.status).toBe(400);
+        expect(res.headers.location).toBeUndefined();
+        expect(mockState.users.has(email)).toBe(false);
+      },
+    );
+
+    it('signs a verified first-time Google user in and redirects with a session', async () => {
+      const email = 'e2e-verified-browser@example.com';
+
+      const res = await callbackWith({
+        sub: 'google-verified-browser',
+        email,
+        email_verified: true,
+      });
+
+      expect(res.status).toBe(302);
+      expect(res.headers.location).toMatch(/\/oauth-success\?jwt=.+&refresh=/);
+      expect(mockState.users.get(email)).toEqual(
+        expect.objectContaining({
+          googleId: 'google-verified-browser',
+          isEmailVerified: true,
+        }),
+      );
+    });
+  });
+
   describe('POST /auth/apple', () => {
     it('should reject without id_token', async () => {
       const res = await request(server).post('/api/v1/auth/apple').send({});
@@ -1030,7 +1083,9 @@ function createMockPrismaService() {
           name: data.name,
           passwordHash: data.passwordHash,
           role: data.role || 'parent',
-          isEmailVerified: false,
+          isEmailVerified: data.isEmailVerified === true,
+          googleId: data.googleId ?? null,
+          appleId: data.appleId ?? null,
           onboardingStatus: 'account_created',
           createdAt: new Date(),
           updatedAt: new Date(),
@@ -1203,6 +1258,7 @@ function createMockPrismaService() {
       return Promise.resolve(found ? [{ expiresAt: found[1].expiresAt }] : []);
     }),
     $executeRaw: jest.fn(() => Promise.resolve(1)),
+    kid: { count: jest.fn(() => Promise.resolve(0)) },
     profile: {
       create: jest.fn(({ data }: { data: Record<string, unknown> }) =>
         Promise.resolve({ id: `profile-${randomUUID()}`, ...data }),

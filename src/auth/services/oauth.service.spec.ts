@@ -65,6 +65,7 @@ describe('OAuthService', () => {
       createUser: jest.fn(),
       findAvatarByUrl: jest.fn(),
       createAvatar: jest.fn(),
+      findAvatarByName: jest.fn(),
       countKidsByParentId: jest.fn(),
     };
 
@@ -208,7 +209,7 @@ describe('OAuthService', () => {
       },
     );
 
-    it('uses the avatar a concurrent first sign-in created when this avatar create hits the unique index', async () => {
+    it('recovers the avatar by its unique name when the create hits the unique index under a new picture url', async () => {
       googleClient.verifyIdToken.mockResolvedValue({
         getPayload: () => ({
           sub: 'google-123',
@@ -221,19 +222,18 @@ describe('OAuthService', () => {
         ...mockUser,
         avatarId: null,
       });
-      authRepository.findAvatarByUrl
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce({
-          id: 'avatar-winner',
-          name: 'oauth_google-123',
-          displayName: null,
-          url: 'https://example.com/p.png',
-          isSystemAvatar: false,
-          publicId: null,
-          createdAt: new Date(),
-          isDeleted: false,
-          deletedAt: null,
-        });
+      authRepository.findAvatarByUrl.mockResolvedValue(null);
+      authRepository.findAvatarByName.mockResolvedValue({
+        id: 'avatar-winner',
+        name: 'oauth_google-123',
+        displayName: null,
+        url: 'https://example.com/earlier-picture.png',
+        isSystemAvatar: false,
+        publicId: null,
+        createdAt: new Date(),
+        isDeleted: false,
+        deletedAt: null,
+      });
       authRepository.createAvatar.mockRejectedValue(
         new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
           code: 'P2002',
@@ -280,7 +280,7 @@ describe('OAuthService', () => {
       expect(authRepository.linkGoogleAccountIfUnset).toHaveBeenCalledWith(
         mockUser.id,
         'google-owner',
-        { verifyEmail: true, email: mockUser.email },
+        { verifiedEmail: 'test@example.com' },
       );
       expect(tokenService.createTokenPair).toHaveBeenCalled();
     });
@@ -355,8 +355,7 @@ describe('OAuthService', () => {
             ? authRepository.linkGoogleAccountIfUnset
             : authRepository.linkAppleAccountIfUnset,
         ).toHaveBeenCalledWith(unlinkedUser.id, `${provider}-new`, {
-          verifyEmail: true,
-          email: mockUser.email,
+          verifiedEmail: 'test@example.com',
         });
         expect(authRepository.updateUserWithRelations).not.toHaveBeenCalled();
         expect(tokenService.createTokenPair).not.toHaveBeenCalled();
@@ -378,8 +377,7 @@ describe('OAuthService', () => {
             ? authRepository.linkGoogleAccountIfUnset
             : authRepository.linkAppleAccountIfUnset,
         ).toHaveBeenCalledWith(unlinkedUser.id, `${provider}-new`, {
-          verifyEmail: true,
-          email: mockUser.email,
+          verifiedEmail: 'test@example.com',
         });
         expect(authRepository.updateUserWithRelations).not.toHaveBeenCalled();
         expect(authRepository.findUserByIdWithProfile).toHaveBeenCalledWith(
@@ -496,7 +494,7 @@ describe('OAuthService', () => {
       expect(authRepository.linkAppleAccountIfUnset).toHaveBeenCalledWith(
         mockUser.id,
         'apple-new',
-        { verifyEmail: true, email: mockUser.email },
+        { verifiedEmail: 'test@example.com' },
       );
       expect(authRepository.linkGoogleAccountIfUnset).not.toHaveBeenCalled();
       expect(tokenService.createTokenPair).toHaveBeenCalled();
@@ -539,10 +537,50 @@ describe('OAuthService', () => {
       expect(authRepository.linkGoogleAccountIfUnset).toHaveBeenCalledWith(
         stored.id,
         'google-owner',
-        { verifyEmail: true, email: stored.email },
+        { verifiedEmail: 'mixed.case@example.com' },
       );
       expect(authRepository.createUser).not.toHaveBeenCalled();
     });
+  });
+
+  describe('first-time sign-in without a verified provider email', () => {
+    it.each([
+      ['google', false],
+      ['google', undefined],
+      ['apple', 'false'],
+      ['apple', undefined],
+    ] as const)(
+      'refuses a new %s account whose email_verified claim is %s without storing the subject',
+      async (provider, claim) => {
+        authRepository.findUserByGoogleId.mockResolvedValue(null);
+        authRepository.findUserByAppleId.mockResolvedValue(null);
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
+        const login =
+          provider === 'google'
+            ? (googleClient.verifyIdToken.mockResolvedValue({
+                getPayload: () => ({
+                  sub: 'google-new',
+                  email: 'new@example.com',
+                  email_verified: claim,
+                }),
+              }),
+              service.loginWithGoogleIdToken('valid-token'))
+            : ((appleSigninAuth.verifyIdToken as jest.Mock).mockResolvedValue({
+                sub: 'apple-new',
+                email: 'new@example.com',
+                email_verified: claim,
+              }),
+              service.loginWithAppleIdToken('valid-token'));
+
+        await expect(login).rejects.toEqual(
+          new BadRequestException(
+            'Email not verified. Please check your inbox.',
+          ),
+        );
+        expect(authRepository.createUser).not.toHaveBeenCalled();
+        expect(tokenService.createTokenPair).not.toHaveBeenCalled();
+      },
+    );
   });
 
   describe('loginWithAppleIdToken', () => {

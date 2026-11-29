@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   accountIdsWithEmail,
-  lockEmailIdentity,
+  withEmailIdentity,
 } from '../../prisma/email-identity';
 import { Prisma, Role, User, UserUsage } from '@prisma/client';
 import type {
@@ -191,14 +191,9 @@ export class PrismaAdminUserRepository implements IAdminUserRepository {
     email: string;
     passwordHash: string;
     name: string;
-  }): Promise<Pick<
-    User,
-    'id' | 'email' | 'name' | 'role' | 'createdAt'
-  > | null> {
-    return this.prisma.$transaction(async (tx) => {
-      await lockEmailIdentity(tx, data.email);
-      if ((await accountIdsWithEmail(tx, data.email)).length > 0) return null;
-      return tx.user.create({
+  }): Promise<Pick<User, 'id' | 'email' | 'name' | 'role' | 'createdAt'>> {
+    return withEmailIdentity(this.prisma, data.email, null, (tx) =>
+      tx.user.create({
         data: {
           email: data.email,
           passwordHash: data.passwordHash,
@@ -218,8 +213,8 @@ export class PrismaAdminUserRepository implements IAdminUserRepository {
           role: true,
           createdAt: true,
         },
-      });
-    });
+      }),
+    );
   }
 
   updateUserFields(
@@ -231,18 +226,22 @@ export class PrismaAdminUserRepository implements IAdminUserRepository {
       'id' | 'email' | 'name' | 'role' | 'isEmailVerified' | 'updatedAt'
     >
   > {
-    return this.prisma.user.update({
-      where: { id: userId },
-      data,
-      select: {
-        id: true,
-        email: true,
-        name: true,
-        role: true,
-        isEmailVerified: true,
-        updatedAt: true,
-      },
-    });
+    const update = (client: Prisma.TransactionClient) =>
+      client.user.update({
+        where: { id: userId },
+        data,
+        select: {
+          id: true,
+          email: true,
+          name: true,
+          role: true,
+          isEmailVerified: true,
+          updatedAt: true,
+        },
+      });
+    return typeof data.email === 'string'
+      ? withEmailIdentity(this.prisma, data.email, userId, update)
+      : update(this.prisma);
   }
 
   hardDeleteUser(userId: string): Promise<User> {

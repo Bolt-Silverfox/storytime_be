@@ -112,12 +112,12 @@ export interface IAuthRepository {
   linkGoogleAccountIfUnset(
     userId: string,
     googleId: string,
-    options?: { verifyEmail?: boolean; email?: string },
+    options?: { verifiedEmail?: string },
   ): Promise<{ count: number }>;
   linkAppleAccountIfUnset(
     userId: string,
     appleId: string,
-    options?: { verifyEmail?: boolean; email?: string },
+    options?: { verifiedEmail?: string },
   ): Promise<{ count: number }>;
 
   // Session operations
@@ -158,9 +158,11 @@ export interface IAuthRepository {
     type: TokenType,
   ): Promise<TokenWithUser | null>;
   findTokensByUserEmail(email: string, type: TokenType): Promise<Token[]>;
+  findTokenById(id: string): Promise<Token | null>;
   deleteToken(id: string): Promise<void>;
   deleteUserTokensByType(userId: string, type: TokenType): Promise<void>;
   replaceUserToken(data: {
+    id?: string;
     userId: string;
     token: string;
     expiresAt: Date;
@@ -191,6 +193,7 @@ export interface IAuthRepository {
 
   // Avatar operations
   findAvatarByUrl(url: string): Promise<Avatar | null>;
+  findAvatarByName(name: string): Promise<Avatar | null>;
   createAvatar(data: {
     url: string;
     name: string;
@@ -226,11 +229,6 @@ export interface IAuthRepositoryTransaction {
   ): Promise<void>;
 }
 
-export class EmailAlreadyRegisteredError extends Error {
-  constructor() {
-    super('An account already uses this email in another casing');
-    this.name = 'EmailAlreadyRegisteredError';
-  }
-}
+export { EmailAlreadyRegisteredError } from '../../prisma/email-identity';
 
 export const AUTH_REPOSITORY = Symbol('AUTH_REPOSITORY');

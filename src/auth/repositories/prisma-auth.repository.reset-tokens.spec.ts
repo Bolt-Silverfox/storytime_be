@@ -172,12 +172,10 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         type: TokenType.PASSWORD_RESET,
       });
     let racing: Promise<unknown>[] = [];
-    let replacements: Promise<unknown> | undefined;
     try {
       await Promise.race([lockedByBlocker, blocker]);
       racing = [replace('rt-race-a'), replace('rt-race-b')];
       racing.forEach((writer) => void writer.catch(() => undefined));
-      replacements = Promise.all(racing);
 
       let waitingOnLock = 0;
       for (let i = 0; i < 200 && waitingOnLock < 2; i++) {
@@ -195,7 +193,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       await observer.$disconnect();
     }
     await blocker;
-    await replacements;
+    await Promise.all(racing);
 
     const live = await prisma.token.findMany({
       where: { userId: own('rt-owner'), type: TokenType.PASSWORD_RESET },
@@ -269,8 +267,11 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
     } finally {
       release();
       await Promise.allSettled([blocker, ...racing]);
-      await observer.$disconnect();
-      await rrClient.$disconnect();
+      try {
+        await observer.$disconnect();
+      } finally {
+        await rrClient.$disconnect();
+      }
     }
     await Promise.all(racing);
 
@@ -599,12 +600,16 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       [
         'google',
         (id: string, sub: string) =>
-          repo.linkGoogleAccountIfUnset(id, sub, { verifyEmail: true }),
+          repo.linkGoogleAccountIfUnset(id, sub, {
+            verifiedEmail: `rt-owner@${domain}`,
+          }),
       ],
       [
         'apple',
         (id: string, sub: string) =>
-          repo.linkAppleAccountIfUnset(id, sub, { verifyEmail: true }),
+          repo.linkAppleAccountIfUnset(id, sub, {
+            verifiedEmail: `rt-owner@${domain}`,
+          }),
       ],
     ] as const)(
       'sets the %s subject and email verification in one write',
@@ -628,13 +633,17 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         'google',
         'googleId',
         (id: string, sub: string) =>
-          repo.linkGoogleAccountIfUnset(id, sub, { verifyEmail: true }),
+          repo.linkGoogleAccountIfUnset(id, sub, {
+            verifiedEmail: `rt-owner@${domain}`,
+          }),
       ],
       [
         'apple',
         'appleId',
         (id: string, sub: string) =>
-          repo.linkAppleAccountIfUnset(id, sub, { verifyEmail: true }),
+          repo.linkAppleAccountIfUnset(id, sub, {
+            verifiedEmail: `rt-owner@${domain}`,
+          }),
       ],
     ] as const)(
       'applies neither the %s subject nor verification when the subject belongs to another account',
@@ -662,37 +671,51 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       'google',
       (id: string, email: string) =>
         repo.linkGoogleAccountIfUnset(id, own('google-late'), {
-          verifyEmail: true,
-          email,
+          verifiedEmail: email,
         }),
     ],
     [
       'apple',
       (id: string, email: string) =>
         repo.linkAppleAccountIfUnset(id, own('apple-late'), {
-          verifyEmail: true,
-          email,
+          verifiedEmail: email,
         }),
     ],
   ] as const)(
-    'does not link %s when the matched email changed before the write',
-    async (_provider, link) => {
-      const matched = `RT-Owner@${domain}`;
+    'links %s only while the account email still matches the verified provider email in any casing',
+    async (provider, link) => {
       await prisma.user.update({
         where: { id: own('rt-owner') },
         data: { email: `changed@${domain}` },
       });
 
-      await expect(link(own('rt-owner'), matched)).resolves.toEqual({
-        count: 0,
-      });
-
+      await expect(
+        link(own('rt-owner'), `rt-owner@${domain}`),
+      ).resolves.toEqual({ count: 0 });
       expect(
         await prisma.user.findUniqueOrThrow({
           where: { id: own('rt-owner') },
           select: { googleId: true, appleId: true, isEmailVerified: true },
         }),
       ).toEqual({ googleId: null, appleId: null, isEmailVerified: false });
+
+      await prisma.user.update({
+        where: { id: own('rt-owner') },
+        data: { email: `RT-Owner@${domain}` },
+      });
+      await expect(
+        link(own('rt-owner'), `rt-owner@${domain}`),
+      ).resolves.toEqual({ count: 1 });
+      expect(
+        await prisma.user.findUniqueOrThrow({
+          where: { id: own('rt-owner') },
+          select: { googleId: true, appleId: true, isEmailVerified: true },
+        }),
+      ).toEqual({
+        googleId: provider === 'google' ? own('google-late') : null,
+        appleId: provider === 'apple' ? own('apple-late') : null,
+        isEmailVerified: true,
+      });
     },
   );
 
@@ -728,6 +751,101 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       ).toBe(1);
     });
 
+    it('creates exactly one account when registrations race on a database that defaults to repeatable read', async () => {
+      const rrUrl = new URL(url!);
+      rrUrl.searchParams.set('application_name', applicationName);
+      rrUrl.searchParams.set(
+        'options',
+        '-c default_transaction_isolation=repeatable\\ read',
+      );
+      const rrClient = new PrismaClient({
+        datasources: { db: { url: String(rrUrl) } },
+      });
+      const rrRepo = new PrismaAuthRepository(
+        rrClient as unknown as PrismaService,
+      );
+      const observer = new PrismaClient({ datasources: { db: { url } } });
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let locked!: () => void;
+      const identityLocked = new Promise<void>((resolve) => {
+        locked = resolve;
+      });
+      let blocker: Promise<unknown> | undefined;
+      let racing: Promise<unknown>[] = [];
+      try {
+        blocker = prisma.$transaction(
+          async (tx) => {
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(lower(${racers[0]})))`;
+            locked();
+            await released;
+          },
+          { timeout: 20_000 },
+        );
+        blocker.catch(() => undefined);
+        await Promise.race([identityLocked, blocker]);
+        racing = racers.map((email) =>
+          rrRepo.createUser({
+            name: 'racer',
+            email,
+            passwordHash: 'x',
+            role: 'parent',
+          }),
+        );
+        racing.forEach((writer) => void writer.catch(() => undefined));
+
+        let waitingOnLock = 0;
+        for (let i = 0; i < 200 && waitingOnLock < 2; i++) {
+          const [row] = await observer.$queryRaw<{ waiting: number }[]>`
+            SELECT count(*)::int AS waiting FROM pg_stat_activity
+            WHERE wait_event_type = 'Lock' AND datname = current_database()
+            AND application_name = ${applicationName}`;
+          waitingOnLock = row.waiting;
+          if (waitingOnLock < 2) await new Promise((r) => setTimeout(r, 10));
+        }
+        expect(waitingOnLock).toBe(2);
+      } finally {
+        release();
+        await Promise.allSettled([blocker, ...racing]);
+        try {
+          await observer.$disconnect();
+        } finally {
+          await rrClient.$disconnect();
+        }
+      }
+      const outcomes = await Promise.allSettled(racing);
+
+      expect(outcomes.filter((o) => o.status === 'fulfilled').length).toBe(1);
+      expect(
+        await prisma.user.count({ where: { email: { in: racers } } }),
+      ).toBe(1);
+    });
+
+    it('refuses an admin email change to an address another account holds in another casing, and allows a casing-only change', async () => {
+      const admins = new PrismaAdminUserRepository(
+        prisma as unknown as PrismaService,
+      );
+      const older = await repo.createUser({
+        name: 'older',
+        email: racers[0],
+        passwordHash: 'x',
+        role: 'parent',
+      });
+      const legacy = await prisma.user.create({
+        data: { name: 'legacy', email: racers[1], passwordHash: 'x' },
+      });
+
+      await expect(
+        admins.updateUserFields(older.id, { email: racers[1] }),
+      ).rejects.toBeInstanceOf(EmailAlreadyRegisteredError);
+      await prisma.user.delete({ where: { id: legacy.id } });
+      await expect(
+        admins.updateUserFields(older.id, { email: racers[1] }),
+      ).resolves.toEqual(expect.objectContaining({ email: racers[1] }));
+    });
+
     it('lets admin creation find and refuse an email that exists in another casing', async () => {
       const admins = new PrismaAdminUserRepository(
         prisma as unknown as PrismaService,
@@ -742,7 +860,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       expect((await admins.findByEmail(racers[1]))?.email).toBe(racers[0]);
       await expect(
         admins.createAdmin({ email: racers[1], passwordHash: 'x', name: 'a' }),
-      ).resolves.toBeNull();
+      ).rejects.toBeInstanceOf(EmailAlreadyRegisteredError);
       expect(
         await prisma.user.count({ where: { email: { in: racers } } }),
       ).toBe(1);
