@@ -14,7 +14,7 @@ import { UserDto } from '../dto/auth.dto';
 import appleSigninAuth from 'apple-signin-auth';
 import * as crypto from 'crypto';
 import { ConfigService } from '@nestjs/config';
-import { Role } from '@prisma/client';
+import { Role, User } from '@prisma/client';
 import {
   AUTH_REPOSITORY,
   IAuthRepository,
@@ -152,6 +152,28 @@ export class OAuthService {
     }
   }
 
+  private async linkProviderIfUnset(
+    existing: Pick<User, 'id' | 'googleId' | 'appleId'>,
+    googleId: string | undefined,
+    appleId: string | undefined,
+  ): Promise<boolean> {
+    if (googleId && existing.googleId === null) {
+      const linked = await this.authRepository.linkGoogleAccountIfUnset(
+        existing.id,
+        googleId,
+      );
+      return linked.count === 1;
+    }
+    if (!googleId && appleId && existing.appleId === null) {
+      const linked = await this.authRepository.linkAppleAccountIfUnset(
+        existing.id,
+        appleId,
+      );
+      return linked.count === 1;
+    }
+    return false;
+  }
+
   // ==================== INTERNAL: Unified OAuth upsert logic ====================
 
   private async upsertOrReturnUserFromOAuthPayload(payload: OAuthPayload) {
@@ -174,15 +196,16 @@ export class OAuthService {
         await this.authRepository.findUserByEmailIgnoringCase(sentEmail);
 
       if (existing) {
-        if (emailVerified !== true) {
+        if (
+          emailVerified !== true ||
+          !(await this.linkProviderIfUnset(existing, googleId, appleId))
+        ) {
           throw new UnauthorizedException(
             'Sign in with your password to link this provider',
           );
         }
         user = await this.authRepository.updateUserWithRelations(existing.id, {
           isEmailVerified: true,
-          googleId: googleId || existing.googleId,
-          appleId: appleId || existing.appleId,
         });
       }
     }

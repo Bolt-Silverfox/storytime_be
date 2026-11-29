@@ -56,6 +56,8 @@ describe('OAuthService', () => {
       findUserByAppleId: jest.fn(),
       findUserByEmail: jest.fn(),
       findUserByEmailIgnoringCase: jest.fn(),
+      linkGoogleAccountIfUnset: jest.fn().mockResolvedValue({ count: 1 }),
+      linkAppleAccountIfUnset: jest.fn().mockResolvedValue({ count: 1 }),
       updateUser: jest.fn(),
       updateUserWithRelations: jest.fn(),
       createUser: jest.fn(),
@@ -108,6 +110,11 @@ describe('OAuthService', () => {
     authRepository = module.get(AUTH_REPOSITORY);
     tokenService = module.get(TokenService);
   });
+
+  const unlinkedUser = { ...mockUser, googleId: null, appleId: null };
+  const linkRefused = new UnauthorizedException(
+    'Sign in with your password to link this provider',
+  );
 
   describe('loginWithGoogleIdToken', () => {
     it('should throw BadRequestException when id_token is missing', async () => {
@@ -186,7 +193,11 @@ describe('OAuthService', () => {
 
         await expect(
           service.loginWithGoogleIdToken('valid-token'),
-        ).rejects.toBeInstanceOf(UnauthorizedException);
+        ).rejects.toEqual(linkRefused);
+        expect(authRepository.findUserByEmailIgnoringCase).toHaveBeenCalledWith(
+          'Test@Example.com',
+        );
+        expect(authRepository.linkGoogleAccountIfUnset).not.toHaveBeenCalled();
         expect(authRepository.updateUserWithRelations).not.toHaveBeenCalled();
         expect(authRepository.createUser).not.toHaveBeenCalled();
         expect(tokenService.createTokenPair).not.toHaveBeenCalled();
@@ -202,7 +213,9 @@ describe('OAuthService', () => {
         }),
       });
       authRepository.findUserByGoogleId.mockResolvedValue(null);
-      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(
+        unlinkedUser,
+      );
       authRepository.updateUserWithRelations.mockResolvedValue(mockUser);
       authRepository.countKidsByParentId.mockResolvedValue(0);
       tokenService.createTokenPair.mockResolvedValue({
@@ -212,16 +225,112 @@ describe('OAuthService', () => {
 
       await service.loginWithGoogleIdToken('valid-token');
 
-      expect(authRepository.updateUserWithRelations).toHaveBeenCalledWith(
+      expect(authRepository.linkGoogleAccountIfUnset).toHaveBeenCalledWith(
         mockUser.id,
-        expect.objectContaining({ googleId: 'google-owner' }),
+        'google-owner',
       );
+      expect(tokenService.createTokenPair).toHaveBeenCalled();
+    });
+  });
+
+  describe('linking by verified email to an account already linked to the provider', () => {
+    const verifiedProviderLogin = (provider: 'google' | 'apple') =>
+      provider === 'google'
+        ? (googleClient.verifyIdToken.mockResolvedValue({
+            getPayload: () => ({
+              sub: 'google-new',
+              email: 'test@example.com',
+              email_verified: true,
+            }),
+          }),
+          service.loginWithGoogleIdToken('valid-token'))
+        : ((appleSigninAuth.verifyIdToken as jest.Mock).mockResolvedValue({
+            sub: 'apple-new',
+            email: 'test@example.com',
+            email_verified: 'true',
+          }),
+          service.loginWithAppleIdToken('valid-token'));
+
+    beforeEach(() => {
+      authRepository.findUserByGoogleId.mockResolvedValue(null);
+      authRepository.findUserByAppleId.mockResolvedValue(null);
+      authRepository.updateUserWithRelations.mockResolvedValue(mockUser);
+      authRepository.countKidsByParentId.mockResolvedValue(0);
+      tokenService.createTokenPair.mockResolvedValue({
+        jwt: 'jwt-token',
+        refreshToken: 'refresh-token',
+      });
+    });
+
+    it.each([
+      ['google', { googleId: 'google-old' }],
+      ['apple', { appleId: 'apple-old' }],
+    ] as const)(
+      'refuses a new %s subject without changing the existing link',
+      async (provider, link) => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
+          ...mockUser,
+          ...link,
+        });
+
+        await expect(verifiedProviderLogin(provider)).rejects.toEqual(
+          linkRefused,
+        );
+
+        expect(authRepository.linkGoogleAccountIfUnset).not.toHaveBeenCalled();
+        expect(authRepository.linkAppleAccountIfUnset).not.toHaveBeenCalled();
+        expect(authRepository.updateUserWithRelations).not.toHaveBeenCalled();
+        expect(tokenService.createTokenPair).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['google', 'apple'] as const)(
+      'refuses a %s link that another sign-in set first',
+      async (provider) => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(
+          unlinkedUser,
+        );
+        authRepository.linkGoogleAccountIfUnset.mockResolvedValue({ count: 0 });
+        authRepository.linkAppleAccountIfUnset.mockResolvedValue({ count: 0 });
+
+        await expect(verifiedProviderLogin(provider)).rejects.toEqual(
+          linkRefused,
+        );
+
+        expect(
+          provider === 'google'
+            ? authRepository.linkGoogleAccountIfUnset
+            : authRepository.linkAppleAccountIfUnset,
+        ).toHaveBeenCalledWith(unlinkedUser.id, `${provider}-new`);
+        expect(authRepository.updateUserWithRelations).not.toHaveBeenCalled();
+        expect(tokenService.createTokenPair).not.toHaveBeenCalled();
+      },
+    );
+
+    it('links Apple to an account that has only a Google link', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
+        ...mockUser,
+        googleId: 'google-old',
+      });
+
+      await verifiedProviderLogin('apple');
+
+      expect(authRepository.linkAppleAccountIfUnset).toHaveBeenCalledWith(
+        mockUser.id,
+        'apple-new',
+      );
+      expect(authRepository.linkGoogleAccountIfUnset).not.toHaveBeenCalled();
+      expect(tokenService.createTokenPair).toHaveBeenCalled();
     });
   });
 
   describe('accounts stored with mixed-case emails', () => {
     it('links the existing mixed-case account instead of creating a lowercase duplicate', async () => {
-      const stored = { ...mockUser, email: 'Mixed.Case@Example.com' };
+      const stored = {
+        ...mockUser,
+        googleId: null,
+        email: 'Mixed.Case@Example.com',
+      };
       googleClient.verifyIdToken.mockResolvedValue({
         getPayload: () => ({
           sub: 'google-owner',
@@ -248,9 +357,9 @@ describe('OAuthService', () => {
 
       await service.loginWithGoogleIdToken('valid-token');
 
-      expect(authRepository.updateUserWithRelations).toHaveBeenCalledWith(
+      expect(authRepository.linkGoogleAccountIfUnset).toHaveBeenCalledWith(
         stored.id,
-        expect.objectContaining({ googleId: 'google-owner' }),
+        'google-owner',
       );
       expect(authRepository.createUser).not.toHaveBeenCalled();
     });
@@ -273,7 +382,11 @@ describe('OAuthService', () => {
 
         await expect(
           service.loginWithAppleIdToken('valid-token'),
-        ).rejects.toBeInstanceOf(UnauthorizedException);
+        ).rejects.toEqual(linkRefused);
+        expect(authRepository.findUserByEmailIgnoringCase).toHaveBeenCalledWith(
+          'test@example.com',
+        );
+        expect(authRepository.linkAppleAccountIfUnset).not.toHaveBeenCalled();
         expect(authRepository.updateUserWithRelations).not.toHaveBeenCalled();
         expect(tokenService.createTokenPair).not.toHaveBeenCalled();
       },
