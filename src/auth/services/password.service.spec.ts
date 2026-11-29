@@ -439,10 +439,13 @@ describe('PasswordService', () => {
         expect(fakeRedis.counts()).toEqual([1]);
       });
 
-      it('spends the issuance budget when the outcome of storing the code is unknown', async () => {
+      it('spends the issuance budget when the outcome of storing the code stays unknown', async () => {
         jest
           .spyOn(Logger.prototype, 'error')
           .mockImplementation(() => undefined);
+        authRepository.findTokenByHashedToken.mockRejectedValue(
+          new Error('Connection terminated unexpectedly'),
+        );
         for (let i = 0; i < 5; i++) {
           authRepository.replaceUserToken.mockRejectedValueOnce(
             new Error('Connection terminated unexpectedly'),
@@ -461,6 +464,58 @@ describe('PasswordService', () => {
         expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(5);
         expect(resetCodeEmails()).toHaveLength(0);
         expect(fakeRedis.counts()).toEqual([5]);
+      });
+
+      it('emails the code when its store lost the acknowledgement but the row committed', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        (generateResetCode as jest.Mock).mockReturnValueOnce({
+          token: 'code-acked-late',
+          expiresAt: new Date(Date.now() + 3_600_000),
+        });
+        tokenService.hashToken.mockImplementation((t) => `h:${t}`);
+        authRepository.replaceUserToken.mockRejectedValueOnce(
+          new Error('Connection terminated unexpectedly'),
+        );
+        authRepository.findTokenByHashedToken.mockResolvedValue({
+          ...mockResetToken,
+          userId: mockUser.id,
+          token: 'h:code-acked-late',
+        });
+
+        await expect(request()).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
+
+        expect(authRepository.findTokenByHashedToken).toHaveBeenCalledWith(
+          'h:code-acked-late',
+          TokenType.PASSWORD_RESET,
+        );
+        expect(resetCodeEmails()).toEqual([
+          [
+            'password.reset_requested',
+            expect.objectContaining({ resetToken: 'code-acked-late' }),
+          ],
+        ]);
+        expect(fakeRedis.counts()).toEqual([1]);
+      });
+
+      it('refunds the slot and emails nothing when the store lost its acknowledgement and the row is absent', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        authRepository.replaceUserToken.mockRejectedValueOnce(
+          new Error('Connection terminated unexpectedly'),
+        );
+        authRepository.findTokenByHashedToken.mockResolvedValue(null);
+
+        await expect(request()).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
+
+        expect(resetCodeEmails()).toHaveLength(0);
+        expect(fakeRedis.counts()).toEqual([0]);
       });
 
       it('still answers generically when the budget cannot be released after a storage failure', async () => {
@@ -806,6 +861,19 @@ describe('PasswordService', () => {
   });
 
   describe('validateResetToken', () => {
+    it('does not report a code as valid when it was replaced while its failure count was read', async () => {
+      authRepository.findTokenByHashedToken
+        .mockResolvedValueOnce(mockResetToken)
+        .mockResolvedValueOnce(null);
+
+      await expect(
+        service.validateResetToken('raw-reset-token', 'test@example.com', {
+          token: 'raw-reset-token',
+          email: 'test@example.com',
+        }),
+      ).rejects.toEqual(new NotFoundException('Invalid reset token'));
+    });
+
     it('should return success for a valid token', async () => {
       // Arrange
       authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
@@ -2397,7 +2465,9 @@ describe('PasswordService', () => {
         );
       }
       if (entry === 'validate') {
-        return result(200, { message: 'Valid reset token' }, left(all), prior);
+        return raced
+          ? result(404, NOT_FOUND, left(all), prior)
+          : result(200, { message: 'Valid reset token' }, left(all), prior);
       }
       if (raced) return result(404, NOT_FOUND, [foreign], prior);
       if (w.db === 'write-fails' || w.db === 'sessions-fail') {

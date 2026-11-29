@@ -47,6 +47,13 @@ export const RESET_REDIS_TRIP_AFTER_TIMEOUTS = 3;
 export const RESET_REDIS_COOLDOWN_MS = 1000;
 export const RESET_UNOWNED_MISS_KEY = 'password-reset:unowned-misses';
 
+class ResetCodeNotStoredError extends Error {
+  constructor() {
+    super('Reset code was not stored');
+    this.name = 'ResetCodeNotStoredError';
+  }
+}
+
 const normalizeEmail = (email: string) => email.toLowerCase().trim();
 
 @Injectable()
@@ -247,23 +254,45 @@ export class PasswordService implements OnModuleDestroy {
   private async issueResetCode(userId: string): Promise<string> {
     for (let attempt = 1; ; attempt++) {
       const { token, expiresAt } = generateResetCode(RESET_CODE_LIFETIME_HOURS);
+      const hashed = this.tokenService.hashToken(token);
       try {
         await this.authRepository.replaceUserToken({
           userId,
-          token: this.tokenService.hashToken(token),
+          token: hashed,
           expiresAt,
           type: TokenType.PASSWORD_RESET,
         });
         return token;
       } catch (error) {
-        const collided =
-          error instanceof Prisma.PrismaClientKnownRequestError &&
-          error.code === 'P2002';
-        if (!collided || attempt >= RESET_CODE_MAX_COLLISION_RETRIES) {
+        if (!(error instanceof Prisma.PrismaClientKnownRequestError)) {
+          if (await this.storedCodeOwnedBy(hashed, userId, error)) return token;
+          throw new ResetCodeNotStoredError();
+        }
+        if (
+          error.code !== 'P2002' ||
+          attempt >= RESET_CODE_MAX_COLLISION_RETRIES
+        ) {
           throw error;
         }
       }
     }
+  }
+
+  private async storedCodeOwnedBy(
+    hashed: string,
+    userId: string,
+    storeError: unknown,
+  ): Promise<boolean> {
+    let stored: Awaited<ReturnType<IAuthRepository['findTokenByHashedToken']>>;
+    try {
+      stored = await this.authRepository.findTokenByHashedToken(
+        hashed,
+        TokenType.PASSWORD_RESET,
+      );
+    } catch {
+      throw storeError;
+    }
+    return stored?.userId === userId;
   }
 
   /**
@@ -331,7 +360,10 @@ export class PasswordService implements OnModuleDestroy {
     try {
       token = await this.issueResetCode(user.id);
     } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError ||
+        error instanceof ResetCodeNotStoredError
+      ) {
         await this.releaseIssuance(email, admission);
       }
       this.logFailure('Failed to store reset code', error);
@@ -359,7 +391,14 @@ export class PasswordService implements OnModuleDestroy {
     email: string,
     data: ValidateResetTokenDto, // eslint-disable-line @typescript-eslint/no-unused-vars
   ): Promise<{ message: string }> {
-    await this.findOwnedLiveCode(token, email);
+    const resetToken = await this.findOwnedLiveCode(token, email);
+    const current = await this.authRepository.findTokenByHashedToken(
+      this.tokenService.hashToken(token),
+      TokenType.PASSWORD_RESET,
+    );
+    if (current?.id !== resetToken.id) {
+      throw new NotFoundException('Invalid reset token');
+    }
 
     return { message: 'Valid reset token' };
   }

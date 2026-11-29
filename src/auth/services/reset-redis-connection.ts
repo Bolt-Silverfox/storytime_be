@@ -39,6 +39,7 @@ export const resetRedisOptions = (
   connectionName: string | undefined,
 ): Partial<RedisOptions> => ({
   connectionName: `${connectionName ?? 'storytime'}:password-reset`,
+  lazyConnect: false,
   enableOfflineQueue: false,
   autoResendUnfulfilledCommands: false,
   maxRetriesPerRequest: 0,

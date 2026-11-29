@@ -462,6 +462,7 @@ d('PasswordService reset attempts against a real Redis', () => {
         username: noSelectUser,
         password: secret,
         connectionName: clientName,
+        lazyConnect: true,
       });
       restricted.on('error', () => undefined);
       service = serviceOn(restricted);
@@ -476,6 +477,7 @@ d('PasswordService reset attempts against a real Redis', () => {
       expect(
         await deniedSelects(noSelectUser, `${clientName}:password-reset`),
       ).toBeGreaterThan(0);
+      expect(restricted.status).toBe('wait');
 
       await admin.call('ACL', 'SETUSER', noSelectUser, '+select');
       await Promise.all(started.map(shutDown));
@@ -486,6 +488,7 @@ d('PasswordService reset attempts against a real Redis', () => {
         username: noSelectUser,
         password: secret,
         connectionName: clientName,
+        lazyConnect: true,
       });
       restricted.on('error', () => undefined);
       service = serviceOn(restricted);
