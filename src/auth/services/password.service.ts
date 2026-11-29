@@ -33,7 +33,11 @@ import {
 import * as bcrypt from 'bcryptjs';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { AppEvents, UserPasswordChangedEvent } from '@/shared/events';
-import { AUTH_REPOSITORY, IAuthRepository } from '../repositories';
+import {
+  AUTH_REPOSITORY,
+  IAuthRepository,
+  TokenOwnerEmailChangedError,
+} from '../repositories';
 
 const RESET_MAX_FAILED_ATTEMPTS = 5;
 const RESET_MAX_ISSUANCES = 5;
@@ -356,7 +360,10 @@ export class PasswordService implements OnModuleDestroy {
     try {
       token = await this.issueResetCode(user.id, user.email);
     } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError ||
+        error instanceof TokenOwnerEmailChangedError
+      ) {
         await this.releaseIssuance(email, admission);
       }
       this.logFailure('Failed to store reset code', error);

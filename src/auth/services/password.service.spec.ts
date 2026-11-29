@@ -310,6 +310,21 @@ describe('PasswordService', () => {
         );
       });
 
+      it('refunds the issuance slot when no code was stored because the account moved to another email', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        authRepository.replaceUserToken.mockRejectedValueOnce(
+          new TokenOwnerEmailChangedError(),
+        );
+
+        await service.requestPasswordReset({ email: 'test@example.com' });
+        expect(fakeRedis.counts()).toEqual([0]);
+
+        await service.requestPasswordReset({ email: 'test@example.com' });
+        expect(fakeRedis.counts()).toEqual([1]);
+      });
+
       it('emails an 8-digit code', async () => {
         const actual = jest.requireActual<
           typeof import('@/shared/utils/generate-token')
