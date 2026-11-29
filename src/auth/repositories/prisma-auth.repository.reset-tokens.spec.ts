@@ -73,6 +73,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
   });
 
   afterAll(async () => {
+    if (!prisma) return;
     try {
       await prisma.user.deleteMany({
         where: { id: { in: users.map((u) => u.id) } },
@@ -168,6 +169,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
     try {
       await Promise.race([lockedByBlocker, blocker]);
       replacements = Promise.all([replace('rt-race-a'), replace('rt-race-b')]);
+      replacements.catch(() => undefined);
 
       let waitingOnLock = 0;
       for (let i = 0; i < 200 && waitingOnLock < 2; i++) {
@@ -195,12 +197,90 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
     expect([own('rt-race-a'), own('rt-race-b')]).toContain(live[0].token);
   });
 
+  it('leaves exactly one code when two first-time replacements race on a database that defaults to repeatable read', async () => {
+    const userId = own('rt-other');
+    await prisma.token.deleteMany({ where: { userId } });
+    const rrUrl = new URL(url!);
+    rrUrl.searchParams.set('application_name', applicationName);
+    rrUrl.searchParams.set(
+      'options',
+      '-c default_transaction_isolation=repeatable\\ read',
+    );
+    const rrClient = new PrismaClient({
+      datasources: { db: { url: String(rrUrl) } },
+    });
+    const rrRepo = new PrismaAuthRepository(
+      rrClient as unknown as PrismaService,
+    );
+    const observer = new PrismaClient({ datasources: { db: { url } } });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let locked!: () => void;
+    const userLocked = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    let blocker: Promise<unknown> | undefined;
+    let replacements: Promise<unknown> | undefined;
+    try {
+      const [isolation] = await rrClient.$queryRaw<
+        { default_transaction_isolation: string }[]
+      >`SHOW default_transaction_isolation`;
+      expect(isolation.default_transaction_isolation).toBe('repeatable read');
+      blocker = prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
+          locked();
+          await released;
+        },
+        { timeout: 20_000 },
+      );
+      blocker.catch(() => undefined);
+      await Promise.race([userLocked, blocker]);
+      replacements = Promise.all(
+        ['rt-first-a', 'rt-first-b'].map((token) =>
+          rrRepo.replaceUserToken({
+            userId,
+            token: own(token),
+            expiresAt,
+            type: TokenType.PASSWORD_RESET,
+          }),
+        ),
+      );
+      replacements.catch(() => undefined);
+
+      let waitingOnLock = 0;
+      for (let i = 0; i < 200 && waitingOnLock < 2; i++) {
+        const [row] = await observer.$queryRaw<{ waiting: number }[]>`
+          SELECT count(*)::int AS waiting FROM pg_stat_activity
+          WHERE wait_event_type = 'Lock' AND datname = current_database()
+          AND application_name = ${applicationName}`;
+        waitingOnLock = row.waiting;
+        if (waitingOnLock < 2) await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(waitingOnLock).toBe(2);
+    } finally {
+      release();
+      await Promise.allSettled([blocker, replacements]);
+      await observer.$disconnect();
+      await rrClient.$disconnect();
+    }
+    await replacements;
+
+    expect(
+      await prisma.token.count({
+        where: { userId, type: TokenType.PASSWORD_RESET },
+      }),
+    ).toBe(1);
+  });
+
   describe('a verification racing a resend for the same user', () => {
     let observer: PrismaClient;
     beforeEach(() => {
       observer = new PrismaClient({ datasources: { db: { url } } });
     });
-    afterEach(() => observer.$disconnect());
+    afterEach(() => observer?.$disconnect());
 
     const lockWaiters = async (expected: number) => {
       let waiting = 0;
@@ -265,6 +345,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       try {
         await Promise.race([claimed.opened, verify]);
         resent = resend();
+        resent.catch(() => undefined);
         expect(await lockWaiters(1)).toBe(1);
       } finally {
         finish.open();
@@ -294,12 +375,14 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       try {
         await Promise.race([locked.opened, blocker]);
         resent = resend();
+        resent.catch(() => undefined);
         expect(await lockWaiters(1)).toBe(1);
         verify = repo.transaction(async (tx) => {
           const consumed = await tx.consumeToken(id);
           if (consumed) await tx.markEmailVerified(own('rt-owner'));
           return consumed;
         });
+        verify.catch(() => undefined);
         expect(await lockWaiters(2)).toBe(2);
       } finally {
         release.open();
@@ -527,7 +610,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
     });
 
     afterAll(async () => {
-      await prisma.user.deleteMany({
+      await prisma?.user.deleteMany({
         where: { id: { in: variants.map((u) => u.id) } },
       });
     });

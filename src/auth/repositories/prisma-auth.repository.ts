@@ -9,7 +9,7 @@ import type {
   LearningExpectation,
   UserIP,
 } from '@prisma/client';
-import { OnboardingStatus } from '@prisma/client';
+import { OnboardingStatus, Prisma } from '@prisma/client';
 import { isTokenExpired } from '../services/token-expiry';
 import { TokenType } from '../dto/auth.dto';
 import {
@@ -327,13 +327,16 @@ export class PrismaAuthRepository implements IAuthRepository {
     expiresAt: Date;
     type: TokenType;
   }): Promise<Token> {
-    return this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM users WHERE id = ${data.userId} FOR UPDATE`;
-      await tx.token.deleteMany({
-        where: { userId: data.userId, type: data.type },
-      });
-      return tx.token.create({ data });
-    });
+    return this.prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${data.userId} FOR UPDATE`;
+        await tx.token.deleteMany({
+          where: { userId: data.userId, type: data.type },
+        });
+        return tx.token.create({ data });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 
   // ==================== Security / IP Tracking Operations ====================
