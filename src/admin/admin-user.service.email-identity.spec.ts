@@ -21,14 +21,18 @@ describe('AdminUserService email identity', () => {
         .mockRejectedValue(new EmailAlreadyRegisteredError()),
     });
 
-    await expect(
-      service.createAdmin({
+    const error: unknown = await service
+      .createAdmin({
         email: 'new.admin@example.com',
         password: 'Password1#',
         name: 'Admin',
-      }),
-    ).rejects.toEqual(
-      new ConflictException('User with this email already exists'),
+      })
+      .catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ConflictException);
+    expect((error as ConflictException).getStatus()).toBe(409);
+    expect((error as ConflictException).message).toBe(
+      'User with this email already exists',
     );
   });
 
@@ -43,9 +47,13 @@ describe('AdminUserService email identity', () => {
       updateUserFields,
     });
 
-    await expect(
-      service.updateUser('user-a', { email: 'mixed@example.com' }),
-    ).rejects.toEqual(new ConflictException('Email already in use'));
+    const error: unknown = await service
+      .updateUser('user-a', { email: 'mixed@example.com' })
+      .catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ConflictException);
+    expect((error as ConflictException).getStatus()).toBe(409);
+    expect((error as ConflictException).message).toBe('Email already in use');
     expect(updateUserFields).toHaveBeenCalledWith('user-a', {
       email: 'mixed@example.com',
     });

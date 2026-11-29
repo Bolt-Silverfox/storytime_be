@@ -195,7 +195,7 @@ export class PasswordService implements OnModuleDestroy {
 
   private async findOwnedLiveCode(token: string, email: string) {
     const resetToken = await this.authRepository.findTokenByHashedToken(
-      this.tokenService.hashToken(token),
+      this.tokenService.hashResetCode(token),
       TokenType.PASSWORD_RESET,
     );
     const ownsResetToken =
@@ -256,7 +256,7 @@ export class PasswordService implements OnModuleDestroy {
         await this.authRepository.replaceUserToken({
           id,
           userId,
-          token: this.tokenService.hashToken(token),
+          token: this.tokenService.hashResetCode(token),
           expiresAt,
           type: TokenType.PASSWORD_RESET,
           expectedEmail: deliveryEmail,
@@ -386,7 +386,7 @@ export class PasswordService implements OnModuleDestroy {
   ): Promise<{ message: string }> {
     const resetToken = await this.findOwnedLiveCode(token, email);
     const current = await this.authRepository.findTokenByHashedToken(
-      this.tokenService.hashToken(token),
+      this.tokenService.hashResetCode(token),
       TokenType.PASSWORD_RESET,
     );
     if (current?.id !== resetToken.id) {

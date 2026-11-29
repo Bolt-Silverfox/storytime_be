@@ -121,7 +121,8 @@ describe('PasswordService', () => {
     mockAuthRepository.transaction!.mockImplementation((fn) => fn(resetTx));
 
     const mockTokenService: Partial<jest.Mocked<TokenService>> = {
-      hashToken: jest.fn().mockReturnValue('hashed-reset-token'),
+      hashResetCode: jest.fn().mockReturnValue('hashed-reset-token'),
+      hashToken: jest.fn().mockReturnValue('unkeyed-hash-must-not-be-used'),
     };
 
     const mockEventEmitter: Partial<jest.Mocked<EventEmitter2>> = {
@@ -312,7 +313,7 @@ describe('PasswordService', () => {
         (generateResetCode as jest.Mock)
           .mockReturnValueOnce({ token: 'code-a', expiresAt: new Date() })
           .mockReturnValueOnce({ token: 'code-b', expiresAt: new Date() });
-        tokenService.hashToken.mockImplementation((t) => `h:${t}`);
+        tokenService.hashResetCode.mockImplementation((t) => `h:${t}`);
         authRepository.replaceUserToken
           .mockRejectedValueOnce(uniqueViolation())
           .mockResolvedValueOnce(makeToken());
@@ -514,7 +515,7 @@ describe('PasswordService', () => {
           token: 'code-acked-late',
           expiresAt: new Date(Date.now() + 3_600_000),
         });
-        tokenService.hashToken.mockImplementation((t) => `h:${t}`);
+        tokenService.hashResetCode.mockImplementation((t) => `h:${t}`);
         authRepository.replaceUserToken.mockRejectedValueOnce(
           new Error('Connection terminated unexpectedly'),
         );
@@ -681,6 +682,7 @@ describe('PasswordService', () => {
           .map(([data]) => data)
           .slice(-1);
         authRepository.deleteUserTokensByType.mockClear();
+        authRepository.deleteToken.mockClear();
         authRepository.replaceUserToken.mockClear();
         eventEmitter.emit.mockClear();
 
@@ -689,6 +691,7 @@ describe('PasswordService', () => {
         });
 
         expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
+        expect(authRepository.deleteToken).not.toHaveBeenCalled();
         expect(authRepository.replaceUserToken).not.toHaveBeenCalled();
         expect(eventEmitter.emit).not.toHaveBeenCalled();
         const live = {
@@ -707,7 +710,7 @@ describe('PasswordService', () => {
             email: mockUser.email,
           }),
         ).resolves.toBeDefined();
-        expect(tokenService.hashToken).toHaveBeenLastCalledWith(lastCode);
+        expect(tokenService.hashResetCode).toHaveBeenLastCalledWith(lastCode);
       });
 
       it('does not count a denied request, so a slot refunded by a failed fifth replacement admits exactly one more', async () => {
@@ -959,7 +962,9 @@ describe('PasswordService', () => {
 
       // Assert
       expect(result).toEqual({ message: 'Valid reset token' });
-      expect(tokenService.hashToken).toHaveBeenCalledWith('raw-reset-token');
+      expect(tokenService.hashResetCode).toHaveBeenCalledWith(
+        'raw-reset-token',
+      );
       expect(authRepository.findTokenByHashedToken).toHaveBeenCalledWith(
         'hashed-reset-token',
         TokenType.PASSWORD_RESET,
@@ -1122,7 +1127,7 @@ describe('PasswordService', () => {
         id: 'token-1',
         hash: 'h:old-code',
       };
-      tokenService.hashToken.mockImplementation((t) => `h:${t}`);
+      tokenService.hashResetCode.mockImplementation((t) => `h:${t}`);
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
       authRepository.findTokensByUserEmail.mockImplementation(() =>
         Promise.resolve(stored ? [liveResetCode({ id: stored.id })] : []),
@@ -2029,7 +2034,7 @@ describe('PasswordService', () => {
           Promise.resolve(live ? [liveResetCode()] : []),
         );
         fakeRedis.seed('password-reset:token-failures:token-1', 4);
-        tokenService.hashToken.mockImplementation((code) => `h:${code}`);
+        tokenService.hashResetCode.mockImplementation((code) => `h:${code}`);
         authRepository.findTokenByHashedToken.mockImplementation((hash) =>
           Promise.resolve(
             live && hash === 'h:raw-reset-token' ? mockResetToken : null,
@@ -2297,7 +2302,9 @@ describe('PasswordService', () => {
       (bcrypt.hash as jest.Mock).mockImplementation(
         record('bcrypt.hash', () => Promise.resolve('hashed-password')),
       );
-      tokenService.hashToken.mockImplementation((code: string) => `h:${code}`);
+      tokenService.hashResetCode.mockImplementation(
+        (code: string) => `h:${code}`,
+      );
       authRepository.findUserByEmailIgnoringCase.mockImplementation(
         record('findUserByEmail', (email: string) =>
           Promise.resolve(users.find((u) => u.email === email) ?? null),

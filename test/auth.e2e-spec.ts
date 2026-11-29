@@ -36,7 +36,10 @@ import { FakeRedisClient } from '../src/shared/testing/fake-redis';
 import { createHash } from 'crypto';
 import * as bcrypt from 'bcryptjs';
 import { TokenType } from '../src/auth/dto/auth.dto';
+import { resetCodeDigest } from '../src/auth/services/reset-code-digest';
 import { OAuth2Client } from 'google-auth-library';
+
+const E2E_JWT_SECRET = 'test-jwt-secret-key-for-e2e-tests';
 
 // SharedModule's InfraMetricsService injects REDIS_CLIENT, which the app gets
 // from the @Global RedisModule. Tests don't have a Redis server, so provide an
@@ -98,7 +101,7 @@ describe('Authentication (e2e)', () => {
     const mockConfigService = {
       get: jest.fn((key: string) => {
         const config: Record<string, string> = {
-          JWT_SECRET: 'test-jwt-secret-key-for-e2e-tests',
+          JWT_SECRET: E2E_JWT_SECRET,
           JWT_EXPIRES_IN: '1h',
           GOOGLE_CLIENT_ID: 'test-google-client-id',
           GOOGLE_CLIENT_SECRET: 'test-google-client-secret',
@@ -222,7 +225,10 @@ describe('Authentication (e2e)', () => {
 
   const seedToken = (email: string, raw: string, type: TokenType) => {
     const user = mockState.users.get(email)!;
-    const token = createHash('sha256').update(raw).digest('hex');
+    const token =
+      type === TokenType.PASSWORD_RESET
+        ? resetCodeDigest(E2E_JWT_SECRET, raw)
+        : createHash('sha256').update(raw).digest('hex');
     mockState.tokens.set(token, {
       id: `token-${raw}`,
       userId: user.id,
@@ -657,9 +663,7 @@ describe('Authentication (e2e)', () => {
       expect(issued).toHaveLength(1);
       expect(issued[0]).not.toBe('87654321');
       expect(
-        mockState.tokens.get(
-          createHash('sha256').update(issued[0]).digest('hex'),
-        ),
+        mockState.tokens.get(resetCodeDigest(E2E_JWT_SECRET, issued[0])),
       ).toEqual(
         expect.objectContaining({
           userId: user.id,
@@ -671,9 +675,7 @@ describe('Authentication (e2e)', () => {
         .send({ token: issued[0], email });
       expectSuccessResponse(replacement, 201);
       expect(
-        mockState.tokens.has(
-          createHash('sha256').update('87654321').digest('hex'),
-        ),
+        mockState.tokens.has(resetCodeDigest(E2E_JWT_SECRET, '87654321')),
       ).toBe(false);
       const stale = await request(server)
         .post('/api/v1/auth/validate-reset-token')
@@ -768,9 +770,7 @@ describe('Authentication (e2e)', () => {
       expectSuccessResponse(res, 200);
       expect(user.passwordHash).not.toBe(oldHash);
       expect(
-        mockState.tokens.has(
-          createHash('sha256').update('12345678').digest('hex'),
-        ),
+        mockState.tokens.has(resetCodeDigest(E2E_JWT_SECRET, '12345678')),
       ).toBe(false);
       await expect(
         bcrypt.compare('NewPassword1#', user.passwordHash as string),
@@ -804,7 +804,7 @@ describe('Authentication (e2e)', () => {
       await registerUser(bystander);
       seedToken(email, '34567890', TokenType.PASSWORD_RESET);
       seedToken(bystander, '45678912', TokenType.PASSWORD_RESET);
-      const seeded = createHash('sha256').update('34567890').digest('hex');
+      const seeded = resetCodeDigest(E2E_JWT_SECRET, '34567890');
       const before = await request(server)
         .post('/api/v1/auth/validate-reset-token')
         .send({ token: '34567890', email });
@@ -816,12 +816,12 @@ describe('Authentication (e2e)', () => {
           .send({ token: `0000000${i}`, email });
         expect(miss.status).toBe(404);
       }
+      expect(mockState.tokens.has(seeded)).toBe(false);
       const valid = await request(server)
         .post('/api/v1/auth/validate-reset-token')
         .send({ token: '34567890', email });
 
       expect(valid.status).toBe(404);
-      expect(mockState.tokens.has(seeded)).toBe(false);
       const untouched = await request(server)
         .post('/api/v1/auth/validate-reset-token')
         .send({ token: '45678912', email: bystander });

@@ -48,7 +48,10 @@ d('PasswordService reset attempts against a real Redis', () => {
     const created = new PasswordService(
       repository,
       { emit: jest.fn() } as unknown as EventEmitter2,
-      { hashToken: (code: string) => `h:${code}` } as unknown as TokenService,
+      {
+        hashResetCode: (code: string) => `h:${code}`,
+        hashToken: () => 'unkeyed-hash-must-not-be-used',
+      } as unknown as TokenService,
       { client: redisClient } as unknown as RedisService,
     );
     started.push(created);

@@ -582,6 +582,64 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
     expect(owner.onboardingStatus).toBe('email_verified');
   });
 
+  it('keeps two concurrent verifications on the invalid-token path on a database that defaults to repeatable read', async () => {
+    const rrUrl = new URL(url!);
+    rrUrl.searchParams.set('application_name', applicationName);
+    rrUrl.searchParams.set(
+      'options',
+      '-c default_transaction_isolation=repeatable\\ read',
+    );
+    const rrClient = new PrismaClient({
+      datasources: { db: { url: String(rrUrl) } },
+    });
+    const rrRepo = new PrismaAuthRepository(
+      rrClient as unknown as PrismaService,
+    );
+    const { id } = await prisma.token.findUniqueOrThrow({
+      where: { token: own('rt-2') },
+    });
+    const verify = () =>
+      rrRepo.transaction(async (tx) => {
+        if (!(await tx.consumeToken(id))) return false;
+        await tx.markEmailVerified(own('rt-owner'));
+        return true;
+      });
+    let verifications: Promise<boolean>[] = [];
+    try {
+      verifications = [verify(), verify()];
+      await Promise.allSettled(verifications);
+    } finally {
+      await rrClient.$disconnect();
+    }
+
+    const results = await Promise.all(verifications);
+    expect(results.sort()).toEqual([false, true]);
+  });
+
+  it.each([
+    ['account_created', 'email_verified'],
+    ['email_verified', 'email_verified'],
+    ['profile_setup', 'profile_setup'],
+    ['pin_setup', 'pin_setup'],
+  ] as const)(
+    'verifying the email of an account at %s leaves it at %s',
+    async (before, after) => {
+      await prisma.user.update({
+        where: { id: own('rt-owner') },
+        data: { onboardingStatus: before },
+      });
+
+      await repo.transaction((tx) => tx.markEmailVerified(own('rt-owner')));
+
+      expect(
+        await prisma.user.findUniqueOrThrow({
+          where: { id: own('rt-owner') },
+          select: { isEmailVerified: true, onboardingStatus: true },
+        }),
+      ).toEqual({ isEmailVerified: true, onboardingStatus: after });
+    },
+  );
+
   it('deletes a token that is already gone without failing', async () => {
     const { id } = await prisma.token.findUniqueOrThrow({
       where: { token: own('rt-1') },
@@ -1152,10 +1210,16 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
     it('completes both without a deadlock when an admin email change races a claim of the same code', async () => {
       const id = await idOf(own('rt-1'));
 
-      const outcomes = await Promise.all([
+      const racing = [
         admins().updateUserFields(own('rt-owner'), { email: moved() }),
         repo.transaction((tx) => tx.consumeToken(id, `rt-owner@${domain}`)),
-      ]);
+      ] as const;
+      let outcomes: Awaited<(typeof racing)[number]>[] = [];
+      try {
+        outcomes = await Promise.all(racing);
+      } finally {
+        await Promise.allSettled(racing);
+      }
 
       expect(outcomes[0]).toEqual(expect.objectContaining({ email: moved() }));
       expect(await codesOf(own('rt-owner'))).toEqual([]);
