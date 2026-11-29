@@ -73,6 +73,21 @@ describe('FakeRedisClient', () => {
       expect(redis.failures('dropped')).toBeUndefined();
     });
 
+    it('keeps another connection registered when one is disconnected twice', async () => {
+      const redis = new FakeRedisClient();
+      const retiring = redis.duplicate();
+      const staying = redis.duplicate();
+
+      retiring.disconnect();
+      retiring.disconnect();
+      redis.disconnect();
+      const kept = charge(staying, 'kept');
+      redis.reconnect();
+
+      await expect(kept).resolves.toBe(1);
+      expect(redis.failures('kept')).toBe(1);
+    });
+
     it('reports a retired connection as ended', () => {
       const redis = new FakeRedisClient();
       const connection = redis.duplicate();

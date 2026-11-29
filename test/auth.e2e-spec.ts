@@ -697,17 +697,19 @@ describe('Authentication (e2e)', () => {
       const unknown = await request(server)
         .post('/api/v1/auth/request-password-reset')
         .send({ email: 'e2e-nobody-here@example.com' });
+      const insertsBefore = tokenCreate.mock.calls.length;
       const res = await request(server)
         .post('/api/v1/auth/request-password-reset')
         .send({ email });
 
       expect(res.status).toBe(unknown.status);
       expect(res.body).toEqual(unknown.body);
-      expect(tokenCreate).toHaveBeenCalled();
+      expect(tokenCreate.mock.calls.length).toBe(insertsBefore + 1);
       const capped = await request(server)
         .post('/api/v1/auth/request-password-reset')
         .send({ email });
       expectSuccessResponse(capped, 200);
+      expect(tokenCreate.mock.calls.length).toBe(insertsBefore + 1);
       const kept = await request(server)
         .post('/api/v1/auth/validate-reset-token')
         .send({ token: '45678901', email });

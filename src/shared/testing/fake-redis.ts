@@ -221,6 +221,7 @@ export class FakeRedisClient {
   }
 
   private retire() {
+    if (this.retired) return;
     this.retired = true;
     this.connections.splice(this.connections.indexOf(this), 1);
     const queued = this.offlineQueue;

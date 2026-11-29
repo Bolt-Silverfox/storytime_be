@@ -72,7 +72,12 @@ describe('token expiry across a daylight-saving change', () => {
       execFileSync(
         process.execPath,
         ['-r', 'ts-node/register/transpile-only', '-e', script],
-        { env: { ...process.env, TZ: 'America/New_York' }, encoding: 'utf8' },
+        {
+          env: { ...process.env, TZ: 'America/New_York' },
+          encoding: 'utf8',
+          timeout: 20_000,
+          killSignal: 'SIGKILL',
+        },
       ),
     ) as Record<string, number>;
   };
