@@ -383,7 +383,7 @@ export class ValidateResetTokenDto {
   @ApiProperty({
     example: '12345678',
     description:
-      'Reset code from the email. New codes have 8 digits; codes issued before the change have 6 and stay valid until they expire.',
+      'Reset code from the email. New codes have 8 digits; codes issued before the change have 6 and are accepted only while still valid (unexpired, not replaced and under the wrong-guess cap).',
   })
   @IsNotEmpty()
   token: string;
@@ -399,7 +399,7 @@ export class ResetPasswordDto {
   @ApiProperty({
     example: '12345678',
     description:
-      'Reset code from the email. New codes have 8 digits; codes issued before the change have 6 and stay valid until they expire.',
+      'Reset code from the email. New codes have 8 digits; codes issued before the change have 6 and are accepted only while still valid (unexpired, not replaced and under the wrong-guess cap).',
   })
   @IsNotEmpty()
   token: string;
