@@ -93,8 +93,18 @@ d('PasswordService reset attempts against a real Redis', () => {
   const spareCounterKey = () =>
     `password-reset:token-failures:${tokenId}-spare`;
   const waitFor = async (condition: () => boolean | Promise<boolean>) => {
-    for (let i = 0; i < 600; i++) {
-      if (await condition()) return;
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline) {
+      const check = Promise.resolve(condition());
+      check.catch(() => undefined);
+      let timer: NodeJS.Timeout | undefined;
+      const met = await Promise.race([
+        check,
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), deadline - Date.now());
+        }),
+      ]).finally(() => clearTimeout(timer));
+      if (met) return;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     throw new Error('Expected Redis state was not reached within 6s');

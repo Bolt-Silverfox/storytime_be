@@ -8,7 +8,7 @@ import {
   OnModuleDestroy,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { Prisma } from '@prisma/client';
 import { RedisService } from '@/redis/redis.service';
 import { TokenService } from './token.service';
@@ -46,13 +46,6 @@ export const RESET_REDIS_MAX_IN_FLIGHT = 32;
 export const RESET_REDIS_TRIP_AFTER_TIMEOUTS = 3;
 export const RESET_REDIS_COOLDOWN_MS = 1000;
 export const RESET_UNOWNED_MISS_KEY = 'password-reset:unowned-misses';
-
-class ResetCodeNotStoredError extends Error {
-  constructor() {
-    super('Reset code was not stored');
-    this.name = 'ResetCodeNotStoredError';
-  }
-}
 
 const normalizeEmail = (email: string) => email.toLowerCase().trim();
 
@@ -214,12 +207,7 @@ export class PasswordService implements OnModuleDestroy {
         ? 0
         : await this.failuresOf(resetToken.id);
       if (isTokenExpired(resetToken)) {
-        await this.chargeOwnedTokens(email);
-        await this.deleteQuietly(
-          resetToken.id,
-          'Failed to delete expired reset code',
-        );
-        throw new UnauthorizedException('Reset token has expired');
+        return this.rejectExpired(resetToken.id, email);
       }
       if (failures < RESET_MAX_FAILED_ATTEMPTS) {
         return resetToken;
@@ -240,6 +228,12 @@ export class PasswordService implements OnModuleDestroy {
     throw new NotFoundException('Invalid reset token');
   }
 
+  private async rejectExpired(tokenId: string, email: string): Promise<never> {
+    await this.chargeOwnedTokens(email);
+    await this.deleteQuietly(tokenId, 'Failed to delete expired reset code');
+    throw new UnauthorizedException('Reset token has expired');
+  }
+
   private async releaseIssuance(
     email: string,
     admission: IssuanceAdmission,
@@ -254,19 +248,20 @@ export class PasswordService implements OnModuleDestroy {
   private async issueResetCode(userId: string): Promise<string> {
     for (let attempt = 1; ; attempt++) {
       const { token, expiresAt } = generateResetCode(RESET_CODE_LIFETIME_HOURS);
-      const hashed = this.tokenService.hashToken(token);
+      const id = randomUUID();
       try {
         await this.authRepository.replaceUserToken({
+          id,
           userId,
-          token: hashed,
+          token: this.tokenService.hashToken(token),
           expiresAt,
           type: TokenType.PASSWORD_RESET,
         });
         return token;
       } catch (error) {
         if (!(error instanceof Prisma.PrismaClientKnownRequestError)) {
-          if (await this.storedCodeOwnedBy(hashed, userId, error)) return token;
-          throw new ResetCodeNotStoredError();
+          if (await this.storedCodeOwnedBy(id, userId, error)) return token;
+          throw error;
         }
         if (
           error.code !== 'P2002' ||
@@ -279,16 +274,13 @@ export class PasswordService implements OnModuleDestroy {
   }
 
   private async storedCodeOwnedBy(
-    hashed: string,
+    id: string,
     userId: string,
     storeError: unknown,
   ): Promise<boolean> {
-    let stored: Awaited<ReturnType<IAuthRepository['findTokenByHashedToken']>>;
+    let stored: Awaited<ReturnType<IAuthRepository['findTokenById']>>;
     try {
-      stored = await this.authRepository.findTokenByHashedToken(
-        hashed,
-        TokenType.PASSWORD_RESET,
-      );
+      stored = await this.authRepository.findTokenById(id);
     } catch {
       throw storeError;
     }
@@ -360,10 +352,7 @@ export class PasswordService implements OnModuleDestroy {
     try {
       token = await this.issueResetCode(user.id);
     } catch (error) {
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError ||
-        error instanceof ResetCodeNotStoredError
-      ) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError) {
         await this.releaseIssuance(email, admission);
       }
       this.logFailure('Failed to store reset code', error);
@@ -398,6 +387,9 @@ export class PasswordService implements OnModuleDestroy {
     );
     if (current?.id !== resetToken.id) {
       throw new NotFoundException('Invalid reset token');
+    }
+    if (isTokenExpired(current)) {
+      await this.rejectExpired(current.id, email);
     }
 
     return { message: 'Valid reset token' };

@@ -94,6 +94,7 @@ describe('PasswordService', () => {
       createToken: jest.fn(),
       replaceUserToken: jest.fn(),
       findTokenByHashedToken: jest.fn(),
+      findTokenById: jest.fn(),
       findTokensByUserEmail: jest.fn().mockResolvedValue([]),
       deleteToken: jest.fn(),
       updateUser: jest.fn(),
@@ -179,6 +180,7 @@ describe('PasswordService', () => {
       );
       expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
       expect(authRepository.replaceUserToken).toHaveBeenCalledWith({
+        id: expect.any(String),
         userId: 'user-1',
         token: 'hashed-reset-token',
         expiresAt: expect.any(Date),
@@ -443,7 +445,7 @@ describe('PasswordService', () => {
         jest
           .spyOn(Logger.prototype, 'error')
           .mockImplementation(() => undefined);
-        authRepository.findTokenByHashedToken.mockRejectedValue(
+        authRepository.findTokenById.mockRejectedValue(
           new Error('Connection terminated unexpectedly'),
         );
         for (let i = 0; i < 5; i++) {
@@ -478,20 +480,24 @@ describe('PasswordService', () => {
         authRepository.replaceUserToken.mockRejectedValueOnce(
           new Error('Connection terminated unexpectedly'),
         );
-        authRepository.findTokenByHashedToken.mockResolvedValue({
-          ...mockResetToken,
-          userId: mockUser.id,
-          token: 'h:code-acked-late',
-        });
+        authRepository.findTokenById.mockImplementation((id: string) =>
+          Promise.resolve({
+            ...mockResetToken,
+            id,
+            userId: mockUser.id,
+            token: 'h:code-acked-late',
+          }),
+        );
 
         await expect(request()).resolves.toEqual({
           message: 'Password reset token sent',
         });
 
-        expect(authRepository.findTokenByHashedToken).toHaveBeenCalledWith(
-          'h:code-acked-late',
-          TokenType.PASSWORD_RESET,
-        );
+        const [stored] = authRepository.replaceUserToken.mock.calls[0] as [
+          { id: string },
+        ];
+        expect(stored.id).toEqual(expect.any(String));
+        expect(authRepository.findTokenById).toHaveBeenCalledWith(stored.id);
         expect(resetCodeEmails()).toEqual([
           [
             'password.reset_requested',
@@ -501,21 +507,26 @@ describe('PasswordService', () => {
         expect(fakeRedis.counts()).toEqual([1]);
       });
 
-      it('refunds the slot and emails nothing when the store lost its acknowledgement and the row is absent', async () => {
+      it('keeps the slot spent and emails nothing when a lost-acknowledgement code was already replaced by a concurrent request', async () => {
         jest
           .spyOn(Logger.prototype, 'error')
           .mockImplementation(() => undefined);
         authRepository.replaceUserToken.mockRejectedValueOnce(
           new Error('Connection terminated unexpectedly'),
         );
-        authRepository.findTokenByHashedToken.mockResolvedValue(null);
+        authRepository.findTokenById.mockResolvedValue(null);
+        authRepository.findTokenByHashedToken.mockResolvedValue({
+          ...mockResetToken,
+          id: 'concurrent-replacement',
+          userId: mockUser.id,
+        });
 
         await expect(request()).resolves.toEqual({
           message: 'Password reset token sent',
         });
 
         expect(resetCodeEmails()).toHaveLength(0);
-        expect(fakeRedis.counts()).toEqual([0]);
+        expect(fakeRedis.counts()).toEqual([1]);
       });
 
       it('still answers generically when the budget cannot be released after a storage failure', async () => {
@@ -861,6 +872,29 @@ describe('PasswordService', () => {
   });
 
   describe('validateResetToken', () => {
+    it('reports a code as expired when it expires while the final lookup is pending', async () => {
+      jest.useFakeTimers({
+        doNotFake: ['setImmediate', 'nextTick'],
+        now: Date.now(),
+      });
+      const expiresAt = new Date(Date.now() + 1_000);
+      const row = { ...mockResetToken, expiresAt };
+      authRepository.findTokenByHashedToken
+        .mockResolvedValueOnce(row)
+        .mockImplementationOnce(() => {
+          jest.setSystemTime(expiresAt.getTime() + 1);
+          return Promise.resolve(row);
+        });
+
+      await expect(
+        service.validateResetToken('raw-reset-token', 'test@example.com', {
+          token: 'raw-reset-token',
+          email: 'test@example.com',
+        }),
+      ).rejects.toEqual(new UnauthorizedException('Reset token has expired'));
+      expect(authRepository.deleteToken).toHaveBeenCalledWith(row.id);
+    });
+
     it('does not report a code as valid when it was replaced while its failure count was read', async () => {
       authRepository.findTokenByHashedToken
         .mockResolvedValueOnce(mockResetToken)
