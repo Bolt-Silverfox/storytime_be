@@ -24,7 +24,7 @@ export class EmailVerificationService {
   ) {}
 
   async sendEmailVerification(email: string) {
-    const user = await this.authRepository.findUserByEmail(email);
+    const user = await this.authRepository.findUserByEmailIgnoringCase(email);
     if (!user) {
       throw new ResourceNotFoundException('User');
     }

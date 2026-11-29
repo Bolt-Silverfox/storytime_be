@@ -124,7 +124,10 @@ export interface IAdminUserRepository {
     email: string;
     passwordHash: string;
     name: string;
-  }): Promise<Pick<User, 'id' | 'email' | 'name' | 'role' | 'createdAt'>>;
+  }): Promise<Pick<
+    User,
+    'id' | 'email' | 'name' | 'role' | 'createdAt'
+  > | null>;
 
   updateUserFields(
     userId: string,

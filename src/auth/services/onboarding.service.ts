@@ -12,7 +12,11 @@ import {
   RegisterDto,
   LoginResponseDto,
 } from '../dto/auth.dto';
-import { AUTH_REPOSITORY, IAuthRepository } from '../repositories';
+import {
+  AUTH_REPOSITORY,
+  EmailAlreadyRegisteredError,
+  IAuthRepository,
+} from '../repositories';
 import { PasswordService } from './password.service';
 import { TokenService } from './token.service';
 import { EmailVerificationService } from './email-verification.service';
@@ -59,14 +63,21 @@ export class OnboardingService {
       data.password,
     );
 
-    // Ensure transaction support in repository
-    const user = await this.authRepository.createUser({
-      name: data.fullName,
-      email: data.email,
-      passwordHash: hashedPassword,
-      role: role.toString(),
-      onboardingStatus: OnboardingStatus.account_created,
-    });
+    let user: Awaited<ReturnType<IAuthRepository['createUser']>>;
+    try {
+      user = await this.authRepository.createUser({
+        name: data.fullName,
+        email: data.email,
+        passwordHash: hashedPassword,
+        role: role.toString(),
+        onboardingStatus: OnboardingStatus.account_created,
+      });
+    } catch (error) {
+      if (error instanceof EmailAlreadyRegisteredError) {
+        throw new ResourceAlreadyExistsException('User', 'email', data.email);
+      }
+      throw error;
+    }
 
     // side-effects (notification preferences, etc.) are handled by activity-log and notification-preference listeners
 

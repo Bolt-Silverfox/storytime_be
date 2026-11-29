@@ -1,5 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import {
+  accountIdsWithEmail,
+  lockEmailIdentity,
+} from '../../prisma/email-identity';
 import type {
   User,
   Profile,
@@ -13,6 +17,7 @@ import { OnboardingStatus, Prisma } from '@prisma/client';
 import { isTokenExpired } from '../services/token-expiry';
 import { TokenType } from '../dto/auth.dto';
 import {
+  EmailAlreadyRegisteredError,
   IAuthRepository,
   IAuthRepositoryTransaction,
   UserWithProfileAndAvatar,
@@ -22,8 +27,6 @@ import {
   TokenWithUser,
   UserLinkedAccountInfo,
 } from './auth.repository.interface';
-
-const escapeLikePattern = (value: string) => value.replace(/[\\%_]/g, '\\$&');
 
 @Injectable()
 export class PrismaAuthRepository implements IAuthRepository {
@@ -36,10 +39,17 @@ export class PrismaAuthRepository implements IAuthRepository {
   }
 
   async findUserByEmailIgnoringCase(email: string): Promise<User | null> {
-    const matches = await this.prisma.user.findMany({
-      where: {
-        email: { equals: escapeLikePattern(email), mode: 'insensitive' },
-      },
+    return this.selectAccountByEmail(this.prisma, email);
+  }
+
+  private async selectAccountByEmail(
+    client: Prisma.TransactionClient,
+    email: string,
+  ): Promise<User | null> {
+    const ids = await accountIdsWithEmail(client, email);
+    if (ids.length === 0) return null;
+    const matches = await client.user.findMany({
+      where: { id: { in: ids } },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
     const lowercase = email.toLowerCase();
@@ -125,9 +135,15 @@ export class PrismaAuthRepository implements IAuthRepository {
     isEmailVerified?: boolean;
     profile?: { create: { country: string } };
   }): Promise<UserWithProfileAndAvatar> {
-    return this.prisma.user.create({
-      data: data as Parameters<typeof this.prisma.user.create>[0]['data'],
-      include: { profile: true, avatar: true },
+    return this.prisma.$transaction(async (tx) => {
+      await lockEmailIdentity(tx, data.email);
+      if (await this.selectAccountByEmail(tx, data.email)) {
+        throw new EmailAlreadyRegisteredError();
+      }
+      return tx.user.create({
+        data: data as Parameters<typeof tx.user.create>[0]['data'],
+        include: { profile: true, avatar: true },
+      });
     });
   }
 
@@ -209,10 +225,15 @@ export class PrismaAuthRepository implements IAuthRepository {
   async linkGoogleAccountIfUnset(
     userId: string,
     googleId: string,
-    options: { verifyEmail?: boolean } = {},
+    options: { verifyEmail?: boolean; email?: string } = {},
   ): Promise<{ count: number }> {
     return this.prisma.user.updateMany({
-      where: { id: userId, googleId: null, isDeleted: false },
+      where: {
+        id: userId,
+        googleId: null,
+        isDeleted: false,
+        ...(options.email !== undefined && { email: options.email }),
+      },
       data: { googleId, ...(options.verifyEmail && { isEmailVerified: true }) },
     });
   }
@@ -220,10 +241,15 @@ export class PrismaAuthRepository implements IAuthRepository {
   async linkAppleAccountIfUnset(
     userId: string,
     appleId: string,
-    options: { verifyEmail?: boolean } = {},
+    options: { verifyEmail?: boolean; email?: string } = {},
   ): Promise<{ count: number }> {
     return this.prisma.user.updateMany({
-      where: { id: userId, appleId: null, isDeleted: false },
+      where: {
+        id: userId,
+        appleId: null,
+        isDeleted: false,
+        ...(options.email !== undefined && { email: options.email }),
+      },
       data: { appleId, ...(options.verifyEmail && { isEmailVerified: true }) },
     });
   }

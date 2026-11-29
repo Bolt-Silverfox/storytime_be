@@ -1,6 +1,8 @@
 import { randomBytes } from 'crypto';
 import { PrismaClient } from '@prisma/client';
 import { PrismaAuthRepository } from './prisma-auth.repository';
+import { PrismaAdminUserRepository } from '../../admin/repositories/prisma-admin-user.repository';
+import { EmailAlreadyRegisteredError } from './auth.repository.interface';
 import { PrismaService } from '../../prisma/prisma.service';
 import { TokenType } from '../dto/auth.dto';
 
@@ -70,6 +72,10 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         },
       ],
     });
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
   });
 
   afterAll(async () => {
@@ -165,11 +171,13 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         expiresAt,
         type: TokenType.PASSWORD_RESET,
       });
+    let racing: Promise<unknown>[] = [];
     let replacements: Promise<unknown> | undefined;
     try {
       await Promise.race([lockedByBlocker, blocker]);
-      replacements = Promise.all([replace('rt-race-a'), replace('rt-race-b')]);
-      replacements.catch(() => undefined);
+      racing = [replace('rt-race-a'), replace('rt-race-b')];
+      racing.forEach((writer) => void writer.catch(() => undefined));
+      replacements = Promise.all(racing);
 
       let waitingOnLock = 0;
       for (let i = 0; i < 200 && waitingOnLock < 2; i++) {
@@ -183,7 +191,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       expect(waitingOnLock).toBe(2);
     } finally {
       releaseBlocker();
-      await Promise.allSettled([blocker, replacements]);
+      await Promise.allSettled([blocker, ...racing]);
       await observer.$disconnect();
     }
     await blocker;
@@ -222,7 +230,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       locked = resolve;
     });
     let blocker: Promise<unknown> | undefined;
-    let replacements: Promise<unknown> | undefined;
+    let racing: Promise<unknown>[] = [];
     try {
       const [isolation] = await rrClient.$queryRaw<
         { default_transaction_isolation: string }[]
@@ -238,17 +246,15 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       );
       blocker.catch(() => undefined);
       await Promise.race([userLocked, blocker]);
-      replacements = Promise.all(
-        ['rt-first-a', 'rt-first-b'].map((token) =>
-          rrRepo.replaceUserToken({
-            userId,
-            token: own(token),
-            expiresAt,
-            type: TokenType.PASSWORD_RESET,
-          }),
-        ),
+      racing = ['rt-first-a', 'rt-first-b'].map((token) =>
+        rrRepo.replaceUserToken({
+          userId,
+          token: own(token),
+          expiresAt,
+          type: TokenType.PASSWORD_RESET,
+        }),
       );
-      replacements.catch(() => undefined);
+      racing.forEach((writer) => void writer.catch(() => undefined));
 
       let waitingOnLock = 0;
       for (let i = 0; i < 200 && waitingOnLock < 2; i++) {
@@ -262,11 +268,11 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       expect(waitingOnLock).toBe(2);
     } finally {
       release();
-      await Promise.allSettled([blocker, replacements]);
+      await Promise.allSettled([blocker, ...racing]);
       await observer.$disconnect();
       await rrClient.$disconnect();
     }
-    await replacements;
+    await Promise.all(racing);
 
     expect(
       await prisma.token.count({
@@ -412,10 +418,12 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       where: { token: own('rt-1') },
     });
 
-    const results = await Promise.all([
+    const claims = [
       claimAndWrite(id, own('rt-owner')),
       claimAndWrite(id, own('rt-owner')),
-    ]);
+    ];
+    await Promise.allSettled(claims);
+    const results = await Promise.all(claims);
 
     expect(results.sort()).toEqual([false, true]);
     expect(await remaining()).toEqual([own('rt-2'), own('rt-3'), own('rt-4')]);
@@ -543,7 +551,6 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       releaseFirst();
       await Promise.allSettled([first, second]);
       await observer.$disconnect();
-      jest.useRealTimers();
     }
   }, 15_000);
 
@@ -558,7 +565,9 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         return true;
       });
 
-    const results = await Promise.all([verify(), verify()]);
+    const verifications = [verify(), verify()];
+    await Promise.allSettled(verifications);
+    const results = await Promise.all(verifications);
 
     expect(results.sort()).toEqual([false, true]);
     expect(await remaining()).toEqual([own('rt-1'), own('rt-3'), own('rt-4')]);
@@ -646,6 +655,116 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         });
       },
     );
+  });
+
+  it.each([
+    [
+      'google',
+      (id: string, email: string) =>
+        repo.linkGoogleAccountIfUnset(id, own('google-late'), {
+          verifyEmail: true,
+          email,
+        }),
+    ],
+    [
+      'apple',
+      (id: string, email: string) =>
+        repo.linkAppleAccountIfUnset(id, own('apple-late'), {
+          verifyEmail: true,
+          email,
+        }),
+    ],
+  ] as const)(
+    'does not link %s when the matched email changed before the write',
+    async (_provider, link) => {
+      const matched = `RT-Owner@${domain}`;
+      await prisma.user.update({
+        where: { id: own('rt-owner') },
+        data: { email: `changed@${domain}` },
+      });
+
+      await expect(link(own('rt-owner'), matched)).resolves.toEqual({
+        count: 0,
+      });
+
+      expect(
+        await prisma.user.findUniqueOrThrow({
+          where: { id: own('rt-owner') },
+          select: { googleId: true, appleId: true, isEmailVerified: true },
+        }),
+      ).toEqual({ googleId: null, appleId: null, isEmailVerified: false });
+    },
+  );
+
+  describe('creating accounts whose emails differ only in casing', () => {
+    const racers = [`Race.Case@${domain}`, `race.case@${domain}`];
+    const cleanup = () =>
+      prisma.user.deleteMany({
+        where: { email: { in: racers } },
+      });
+    beforeEach(cleanup);
+    afterEach(cleanup);
+
+    it('creates exactly one account when two registrations race', async () => {
+      const created = racers.map((email) =>
+        repo.createUser({
+          name: 'racer',
+          email,
+          passwordHash: 'x',
+          role: 'parent',
+        }),
+      );
+
+      const outcomes = await Promise.allSettled(created);
+
+      expect(outcomes.filter((o) => o.status === 'fulfilled')).toHaveLength(1);
+      expect(
+        outcomes
+          .filter((o): o is PromiseRejectedResult => o.status === 'rejected')
+          .map((o) => o.reason as unknown),
+      ).toEqual([expect.any(EmailAlreadyRegisteredError)]);
+      expect(
+        await prisma.user.count({ where: { email: { in: racers } } }),
+      ).toBe(1);
+    });
+
+    it('lets admin creation find and refuse an email that exists in another casing', async () => {
+      const admins = new PrismaAdminUserRepository(
+        prisma as unknown as PrismaService,
+      );
+      await repo.createUser({
+        name: 'first',
+        email: racers[0],
+        passwordHash: 'x',
+        role: 'parent',
+      });
+
+      expect((await admins.findByEmail(racers[1]))?.email).toBe(racers[0]);
+      await expect(
+        admins.createAdmin({ email: racers[1], passwordHash: 'x', name: 'a' }),
+      ).resolves.toBeNull();
+      expect(
+        await prisma.user.count({ where: { email: { in: racers } } }),
+      ).toBe(1);
+    });
+
+    it('refuses an account whose email matches an existing one in another casing', async () => {
+      await repo.createUser({
+        name: 'first',
+        email: racers[0],
+        passwordHash: 'x',
+        role: 'parent',
+      });
+
+      await expect(
+        repo.createUser({
+          name: 'second',
+          email: racers[1],
+          passwordHash: 'x',
+          role: 'parent',
+        }),
+      ).rejects.toBeInstanceOf(EmailAlreadyRegisteredError);
+    });
   });
 
   describe('findUserByEmailIgnoringCase', () => {

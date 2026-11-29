@@ -408,11 +408,15 @@ export class AdminUserService {
 
     const passwordHash = await bcrypt.hash(data.password, 10);
 
-    return this.userRepo.createAdmin({
+    const admin = await this.userRepo.createAdmin({
       email: data.email,
       passwordHash,
       name: data.name,
     });
+    if (!admin) {
+      throw new ConflictException('User with this email already exists');
+    }
+    return admin;
   }
 
   async updateUser(
@@ -435,7 +439,7 @@ export class AdminUserService {
 
     if (data.email && data.email !== user.email) {
       const existingUser = await this.userRepo.findByEmail(data.email);
-      if (existingUser) {
+      if (existingUser && existingUser.id !== userId) {
         throw new ConflictException('Email already in use');
       }
     }

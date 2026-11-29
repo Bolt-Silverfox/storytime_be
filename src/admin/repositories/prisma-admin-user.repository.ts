@@ -1,5 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import {
+  accountIdsWithEmail,
+  lockEmailIdentity,
+} from '../../prisma/email-identity';
 import { Prisma, Role, User, UserUsage } from '@prisma/client';
 import type {
   IAdminUserRepository,
@@ -168,8 +172,13 @@ export class PrismaAdminUserRepository implements IAdminUserRepository {
     return this.prisma.user.findUnique({ where: { id: userId } });
   }
 
-  findByEmail(email: string): Promise<User | null> {
-    return this.prisma.user.findUnique({ where: { email } });
+  async findByEmail(email: string): Promise<User | null> {
+    const ids = await accountIdsWithEmail(this.prisma, email);
+    if (ids.length === 0) return null;
+    return this.prisma.user.findFirst({
+      where: { id: { in: ids } },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
   }
 
   findActiveById(userId: string): Promise<User | null> {
@@ -182,27 +191,34 @@ export class PrismaAdminUserRepository implements IAdminUserRepository {
     email: string;
     passwordHash: string;
     name: string;
-  }): Promise<Pick<User, 'id' | 'email' | 'name' | 'role' | 'createdAt'>> {
-    return this.prisma.user.create({
-      data: {
-        email: data.email,
-        passwordHash: data.passwordHash,
-        name: data.name,
-        role: Role.admin,
-        isEmailVerified: true,
-        profile: {
-          create: {
-            country: 'NG',
+  }): Promise<Pick<
+    User,
+    'id' | 'email' | 'name' | 'role' | 'createdAt'
+  > | null> {
+    return this.prisma.$transaction(async (tx) => {
+      await lockEmailIdentity(tx, data.email);
+      if ((await accountIdsWithEmail(tx, data.email)).length > 0) return null;
+      return tx.user.create({
+        data: {
+          email: data.email,
+          passwordHash: data.passwordHash,
+          name: data.name,
+          role: Role.admin,
+          isEmailVerified: true,
+          profile: {
+            create: {
+              country: 'NG',
+            },
           },
         },
-      },
-      select: {
-        id: true,
-        email: true,
-        name: true,
-        role: true,
-        createdAt: true,
-      },
+        select: {
+          id: true,
+          email: true,
+          name: true,
+          role: true,
+          createdAt: true,
+        },
+      });
     });
   }
 

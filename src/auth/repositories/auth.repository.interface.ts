@@ -112,12 +112,12 @@ export interface IAuthRepository {
   linkGoogleAccountIfUnset(
     userId: string,
     googleId: string,
-    options?: { verifyEmail?: boolean },
+    options?: { verifyEmail?: boolean; email?: string },
   ): Promise<{ count: number }>;
   linkAppleAccountIfUnset(
     userId: string,
     appleId: string,
-    options?: { verifyEmail?: boolean },
+    options?: { verifyEmail?: boolean; email?: string },
   ): Promise<{ count: number }>;
 
   // Session operations
@@ -224,6 +224,13 @@ export interface IAuthRepositoryTransaction {
     userId: string,
     field: LinkableProviderField,
   ): Promise<void>;
+}
+
+export class EmailAlreadyRegisteredError extends Error {
+  constructor() {
+    super('An account already uses this email in another casing');
+    this.name = 'EmailAlreadyRegisteredError';
+  }
 }
 
 export const AUTH_REPOSITORY = Symbol('AUTH_REPOSITORY');

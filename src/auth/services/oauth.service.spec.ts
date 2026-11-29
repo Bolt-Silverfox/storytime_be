@@ -6,6 +6,7 @@ import { TokenService } from './token.service';
 import { PasswordService } from './password.service';
 import {
   AUTH_REPOSITORY,
+  EmailAlreadyRegisteredError,
   IAuthRepository,
   UserWithProfileAndAvatar,
 } from '../repositories';
@@ -279,7 +280,7 @@ describe('OAuthService', () => {
       expect(authRepository.linkGoogleAccountIfUnset).toHaveBeenCalledWith(
         mockUser.id,
         'google-owner',
-        { verifyEmail: true },
+        { verifyEmail: true, email: mockUser.email },
       );
       expect(tokenService.createTokenPair).toHaveBeenCalled();
     });
@@ -355,6 +356,7 @@ describe('OAuthService', () => {
             : authRepository.linkAppleAccountIfUnset,
         ).toHaveBeenCalledWith(unlinkedUser.id, `${provider}-new`, {
           verifyEmail: true,
+          email: mockUser.email,
         });
         expect(authRepository.updateUserWithRelations).not.toHaveBeenCalled();
         expect(tokenService.createTokenPair).not.toHaveBeenCalled();
@@ -377,6 +379,7 @@ describe('OAuthService', () => {
             : authRepository.linkAppleAccountIfUnset,
         ).toHaveBeenCalledWith(unlinkedUser.id, `${provider}-new`, {
           verifyEmail: true,
+          email: mockUser.email,
         });
         expect(authRepository.updateUserWithRelations).not.toHaveBeenCalled();
         expect(authRepository.findUserByIdWithProfile).toHaveBeenCalledWith(
@@ -459,20 +462,28 @@ describe('OAuthService', () => {
       },
     );
 
-    it('keeps the unique-index error when no account holds the subject after a failed create', async () => {
-      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
-      authRepository.createUser.mockRejectedValue(
-        new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
-          code: 'P2002',
-          clientVersion: 'test',
-        }),
-      );
+    it.each([
+      [
+        'the unique index',
+        () =>
+          new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+            code: 'P2002',
+            clientVersion: 'test',
+          }),
+      ],
+      ['a case-variant account', () => new EmailAlreadyRegisteredError()],
+    ])(
+      'refuses with the link message when a first sign-in create meets %s and no account holds the subject',
+      async (_cause, taken) => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
+        authRepository.createUser.mockRejectedValue(taken());
 
-      await expect(verifiedProviderLogin('google')).rejects.toThrow(
-        'Unique constraint failed',
-      );
-      expect(tokenService.createTokenPair).not.toHaveBeenCalled();
-    });
+        await expect(verifiedProviderLogin('google')).rejects.toEqual(
+          linkRefused,
+        );
+        expect(tokenService.createTokenPair).not.toHaveBeenCalled();
+      },
+    );
 
     it('links Apple to an account that has only a Google link', async () => {
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
@@ -485,7 +496,7 @@ describe('OAuthService', () => {
       expect(authRepository.linkAppleAccountIfUnset).toHaveBeenCalledWith(
         mockUser.id,
         'apple-new',
-        { verifyEmail: true },
+        { verifyEmail: true, email: mockUser.email },
       );
       expect(authRepository.linkGoogleAccountIfUnset).not.toHaveBeenCalled();
       expect(tokenService.createTokenPair).toHaveBeenCalled();
@@ -528,13 +539,55 @@ describe('OAuthService', () => {
       expect(authRepository.linkGoogleAccountIfUnset).toHaveBeenCalledWith(
         stored.id,
         'google-owner',
-        { verifyEmail: true },
+        { verifyEmail: true, email: stored.email },
       );
       expect(authRepository.createUser).not.toHaveBeenCalled();
     });
   });
 
   describe('loginWithAppleIdToken', () => {
+    it.each([
+      ['missing', undefined],
+      ['empty', ''],
+    ])(
+      'refuses a first-time Apple sign-in whose email is %s before any account lookup or create',
+      async (_label, email) => {
+        (appleSigninAuth.verifyIdToken as jest.Mock).mockResolvedValue({
+          sub: 'apple-new',
+          email,
+          email_verified: 'true',
+        });
+        authRepository.findUserByAppleId.mockResolvedValue(null);
+
+        await expect(
+          service.loginWithAppleIdToken('valid-token'),
+        ).rejects.toEqual(
+          new BadRequestException('An email address is required to sign in'),
+        );
+        expect(
+          authRepository.findUserByEmailIgnoringCase,
+        ).not.toHaveBeenCalled();
+        expect(authRepository.createUser).not.toHaveBeenCalled();
+      },
+    );
+
+    it('signs in a linked Apple subject whose token carries no email', async () => {
+      (appleSigninAuth.verifyIdToken as jest.Mock).mockResolvedValue({
+        sub: 'apple-linked',
+      });
+      authRepository.findUserByAppleId.mockResolvedValue(mockUser);
+      authRepository.countKidsByParentId.mockResolvedValue(0);
+      tokenService.createTokenPair.mockResolvedValue({
+        jwt: 'jwt-token',
+        refreshToken: 'refresh-token',
+      });
+
+      await service.loginWithAppleIdToken('valid-token');
+
+      expect(tokenService.createTokenPair).toHaveBeenCalled();
+      expect(authRepository.findUserByEmailIgnoringCase).not.toHaveBeenCalled();
+    });
+
     it.each([
       { label: "'false'", claim: 'false' },
       { label: 'missing', claim: undefined },

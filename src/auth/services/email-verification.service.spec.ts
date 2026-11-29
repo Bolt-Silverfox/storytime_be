@@ -61,7 +61,7 @@ describe('EmailVerificationService', () => {
 
   beforeEach(async () => {
     const mockAuthRepository: Partial<jest.Mocked<IAuthRepository>> = {
-      findUserByEmail: jest.fn(),
+      findUserByEmailIgnoringCase: jest.fn(),
       deleteUserTokensByType: jest.fn(),
       createToken: jest.fn(),
       replaceUserToken: jest.fn(),
@@ -123,7 +123,7 @@ describe('EmailVerificationService', () => {
   describe('sendEmailVerification', () => {
     it('should send verification email successfully', async () => {
       // Arrange
-      authRepository.findUserByEmail.mockResolvedValue(mockUser);
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
       authRepository.replaceUserToken.mockResolvedValue(makeToken());
 
       // Act
@@ -131,7 +131,7 @@ describe('EmailVerificationService', () => {
 
       // Assert
       expect(result).toEqual({ message: 'Verification email sent' });
-      expect(authRepository.findUserByEmail).toHaveBeenCalledWith(
+      expect(authRepository.findUserByEmailIgnoringCase).toHaveBeenCalledWith(
         'test@example.com',
       );
       expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
@@ -156,7 +156,7 @@ describe('EmailVerificationService', () => {
 
     it('should throw ResourceNotFoundException when user is not found', async () => {
       // Arrange
-      authRepository.findUserByEmail.mockResolvedValue(null);
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
 
       // Act & Assert
       await expect(
@@ -165,7 +165,7 @@ describe('EmailVerificationService', () => {
     });
 
     it('keeps the previous verification token when its replacement cannot be stored, and sends nothing', async () => {
-      authRepository.findUserByEmail.mockResolvedValue(mockUser);
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
       authRepository.replaceUserToken.mockRejectedValue(new Error('db down'));
 
       await expect(

@@ -4,6 +4,7 @@ import { OnboardingService } from './onboarding.service';
 import { NotFoundException } from '@nestjs/common';
 import {
   AUTH_REPOSITORY,
+  EmailAlreadyRegisteredError,
   IAuthRepository,
   UserWithLearningExpectations,
   UserWithProfileAndAvatar,
@@ -122,6 +123,23 @@ describe('OnboardingService', () => {
         }),
       ).rejects.toThrow(ResourceAlreadyExistsException);
       expect(authRepository.createUser).not.toHaveBeenCalled();
+    });
+
+    it('answers a registration that loses a race to a case-variant sign-up like a duplicate email', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
+      passwordService.hashPassword.mockResolvedValue('hashed_password');
+      authRepository.createUser.mockRejectedValue(
+        new EmailAlreadyRegisteredError(),
+      );
+
+      await expect(
+        service.register({
+          fullName: 'Test User',
+          email: 'test@example.com',
+          password: 'password123',
+        }),
+      ).rejects.toThrow(ResourceAlreadyExistsException);
+      expect(tokenService.createTokenPair).not.toHaveBeenCalled();
     });
 
     it('should register a new user successfully', async () => {

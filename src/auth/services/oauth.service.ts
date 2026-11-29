@@ -17,6 +17,7 @@ import { ConfigService } from '@nestjs/config';
 import { Prisma, Role, User } from '@prisma/client';
 import {
   AUTH_REPOSITORY,
+  EmailAlreadyRegisteredError,
   IAuthRepository,
   UserWithProfileAndAvatar,
 } from '../repositories';
@@ -166,7 +167,7 @@ export class OAuthService {
   }
 
   private async linkVerifiedProvider(
-    existing: Pick<User, 'id' | 'googleId' | 'appleId'>,
+    existing: Pick<User, 'id' | 'email' | 'googleId' | 'appleId'>,
     googleId: string | undefined,
     appleId: string | undefined,
   ): Promise<UserWithProfileAndAvatar | null> {
@@ -178,6 +179,7 @@ export class OAuthService {
               googleId,
               {
                 verifyEmail: true,
+                email: existing.email,
               },
             ),
           )
@@ -188,6 +190,7 @@ export class OAuthService {
                 appleId,
                 {
                   verifyEmail: true,
+                  email: existing.email,
                 },
               ),
             )
@@ -219,6 +222,10 @@ export class OAuthService {
 
     // 1. Try find by googleId or appleId
     user = await this.findUserByProviderSubject(googleId, appleId);
+
+    if (!user && !sentEmail) {
+      throw new BadRequestException('An email address is required to sign in');
+    }
 
     // 2. Try find by email
     if (!user) {
@@ -260,9 +267,18 @@ export class OAuthService {
           },
         });
       } catch (error) {
-        if (!isUniqueViolation(error)) throw error;
+        if (
+          !isUniqueViolation(error) &&
+          !(error instanceof EmailAlreadyRegisteredError)
+        ) {
+          throw error;
+        }
         user = await this.findUserByProviderSubject(googleId, appleId);
-        if (!user) throw error;
+        if (!user) {
+          throw new UnauthorizedException(
+            'Sign in with your password to link this provider',
+          );
+        }
       }
 
       // side-effects are handled by event listeners
