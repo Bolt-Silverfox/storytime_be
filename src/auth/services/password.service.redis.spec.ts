@@ -14,7 +14,7 @@ import {
 import { makeToken, makeUser } from '@/shared/testing/prisma-fixtures';
 import { TokenType } from '../dto/auth.dto';
 import { RespCommandReader } from '@/shared/testing/resp-command-reader';
-import { ResetAttemptCounter } from './reset-attempt-counter';
+import { IssuanceBudget } from './reset-attempt-counter';
 import {
   ResetRedisConnection,
   resetRedisOptions,
@@ -395,7 +395,12 @@ d('PasswordService reset attempts against a real Redis', () => {
     const link = await replyProxy(verifiedOnly);
     try {
       link.replies = 'held';
-      const pending = link.client.set(pendingAdminKey(), 'pending');
+      const pending = link.client.set(
+        pendingAdminKey(),
+        'pending',
+        'PX',
+        60_000,
+      );
       const outcome = pending.then(
         () => 'resolved',
         (error: Error) => error.message,
@@ -484,35 +489,81 @@ d('PasswordService reset attempts against a real Redis', () => {
     }
   });
 
-  it('releases one issuance on the real counter without dropping below zero or losing the window', async () => {
-    const connection = new ResetRedisConnection(
-      () => new Redis({ ...endpoint, ...resetRedisOptions(2000, clientName) }),
-      {
-        timeoutMs: 2000,
-        maxInFlight: 4,
-        tripAfterTimeouts: 3,
-        cooldownMs: 1000,
-      },
-    );
-    const counter = new ResetAttemptCounter(connection, 3_600_000);
-    const key = counterKey();
-    try {
-      await counter.release(key);
-      expect(await admin.exists(key)).toBe(0);
+  describe('issuance budget on the real Redis', () => {
+    let connection: ResetRedisConnection;
+    let budget: IssuanceBudget;
+    const key = () => counterKey();
+    const issuedCount = async () => admin.hget(key(), 'count');
 
-      expect(await counter.chargeMiss(key)).toBe(1);
-      expect(await counter.chargeMiss(key)).toBe(2);
-      await counter.release(key);
+    beforeEach(() => {
+      connection = new ResetRedisConnection(
+        () =>
+          new Redis({ ...endpoint, ...resetRedisOptions(2000, clientName) }),
+        {
+          timeoutMs: 2000,
+          maxInFlight: 4,
+          tripAfterTimeouts: 3,
+          cooldownMs: 1000,
+        },
+      );
+      budget = new IssuanceBudget(connection, 3_600_000, 2);
+    });
+    afterEach(() => connection.close());
 
-      expect(await admin.get(key)).toBe('1');
-      expect(await admin.pttl(key)).toBeGreaterThan(3_500_000);
-      expect(await admin.pttl(key)).toBeLessThanOrEqual(3_600_000);
-      await counter.release(key);
-      await counter.release(key);
-      expect(await admin.get(key)).toBe('0');
-    } finally {
-      await connection.close();
-    }
+    it('admits up to its capacity in one window and sets the window TTL once', async () => {
+      const first = await budget.admit(key());
+      const second = await budget.admit(key());
+
+      expect(first.admitted).toBe(true);
+      expect(second).toEqual({ admitted: true, window: first.window });
+      expect(await issuedCount()).toBe('2');
+      expect(await admin.pttl(key())).toBeGreaterThan(3_500_000);
+      expect(await admin.pttl(key())).toBeLessThanOrEqual(3_600_000);
+    });
+
+    it('leaves the budget and its TTL unchanged when it denies a request', async () => {
+      await budget.admit(key());
+      await budget.admit(key());
+      expect(await admin.pexpire(key(), 900_000)).toBe(1);
+
+      const denied = await budget.admit(key());
+
+      expect(denied.admitted).toBe(false);
+      expect(await issuedCount()).toBe('2');
+      expect(await admin.pttl(key())).toBeLessThanOrEqual(900_000);
+      expect(await admin.pttl(key())).toBeGreaterThan(800_000);
+    });
+
+    it('returns a released slot to the window that admitted it, keeping the TTL and never going below zero', async () => {
+      const admitted = await budget.admit(key());
+      await budget.admit(key());
+      expect(await admin.pexpire(key(), 900_000)).toBe(1);
+
+      await budget.release(key(), admitted.window);
+      expect(await issuedCount()).toBe('1');
+      expect(await admin.pttl(key())).toBeGreaterThan(800_000);
+      await budget.release(key(), admitted.window);
+      await budget.release(key(), admitted.window);
+
+      expect(await issuedCount()).toBe('0');
+      expect((await budget.admit(key())).admitted).toBe(true);
+    });
+
+    it('ignores a release from a window that has rolled over and creates nothing for a missing window', async () => {
+      const stale = await budget.admit(key());
+      expect(await admin.pexpire(key(), 1)).toBe(1);
+      await waitFor(async () => (await admin.exists(key())) === 0);
+      expect(await admin.exists(key())).toBe(0);
+
+      await budget.release(key(), stale.window);
+      expect(await admin.exists(key())).toBe(0);
+
+      const fresh = await budget.admit(key());
+      expect(fresh.window).not.toBe(stale.window);
+      await budget.release(key(), stale.window);
+
+      expect(await issuedCount()).toBe('1');
+    });
   });
 
   it('burns the code after five wrong guesses and sets the window TTL', async () => {
