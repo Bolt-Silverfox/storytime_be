@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import * as crypto from 'crypto';
 import { generateResetCode, generateToken } from './generate-token';
 
@@ -51,22 +52,36 @@ describe('generateResetCode', () => {
 });
 
 describe('token expiry across a daylight-saving change', () => {
-  const issuedAt = new Date('2026-03-07T17:00:00Z');
+  const issuedAt = Date.parse('2026-03-07T17:00:00Z');
+  const issueInNewYork = () => {
+    const script = `
+      const { generateResetCode, generateToken } = require(${JSON.stringify(
+        require.resolve('./generate-token'),
+      )});
+      Date.now = () => ${issuedAt};
+      const dayLater = new Date(${issuedAt} + 24 * 3600000);
+      console.log(JSON.stringify({
+        springsForward:
+          new Date(${issuedAt}).getTimezoneOffset() -
+          dayLater.getTimezoneOffset(),
+        generateResetCode: generateResetCode(24).expiresAt.getTime(),
+        generateToken: generateToken(24).expiresAt.getTime(),
+      }));
+    `;
+    return JSON.parse(
+      execFileSync(
+        process.execPath,
+        ['-r', 'ts-node/register/transpile-only', '-e', script],
+        { env: { ...process.env, TZ: 'America/New_York' }, encoding: 'utf8' },
+      ),
+    ) as Record<string, number>;
+  };
 
-  beforeEach(() => {
-    jest.useFakeTimers({ now: issuedAt });
-  });
+  it('expires every token exactly 24 elapsed hours after issue in a zone whose clocks spring forward that day', () => {
+    const issued = issueInNewYork();
 
-  afterEach(() => {
-    jest.useRealTimers();
-  });
-
-  it.each([
-    ['generateResetCode', () => generateResetCode(24)],
-    ['generateToken', () => generateToken(24)],
-  ])('%s expires exactly 24 elapsed hours after issue', (_name, issue) => {
-    expect(issue().expiresAt.getTime() - issuedAt.getTime()).toBe(
-      24 * 3_600_000,
-    );
-  });
+    expect(issued.springsForward).toBe(60);
+    expect(issued.generateResetCode - issuedAt).toBe(24 * 3_600_000);
+    expect(issued.generateToken - issuedAt).toBe(24 * 3_600_000);
+  }, 30_000);
 });

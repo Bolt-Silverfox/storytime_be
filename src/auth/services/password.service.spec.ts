@@ -74,6 +74,12 @@ describe('PasswordService', () => {
     }),
     user: mockUser,
   };
+  const liveResetCode = (overrides: Parameters<typeof makeToken>[0] = {}) =>
+    makeToken({
+      type: TokenType.PASSWORD_RESET,
+      expiresAt: mockResetToken.expiresAt,
+      ...overrides,
+    });
 
   beforeEach(async () => {
     // Default bcrypt mocks (can be overridden per-test)
@@ -811,11 +817,7 @@ describe('PasswordService', () => {
 
     const stubActiveToken = (id = 'token-1', expiresAt?: Date) => {
       authRepository.findTokensByUserEmail.mockResolvedValue([
-        makeToken({
-          id,
-          type: TokenType.PASSWORD_RESET,
-          ...(expiresAt && { expiresAt }),
-        }),
+        liveResetCode({ id, ...(expiresAt && { expiresAt }) }),
       ]);
     };
 
@@ -893,6 +895,30 @@ describe('PasswordService', () => {
       expect(authRepository.deleteToken).not.toHaveBeenCalled();
     });
 
+    it('charges the shared unowned-miss counter, not an expired code, when the account holds only expired reset codes', async () => {
+      stubActiveToken('token-old', new Date(Date.now() - 1000));
+      authRepository.findTokenByHashedToken.mockResolvedValue(null);
+
+      await expect(validate('g0', 'test@example.com')).rejects.toThrow(
+        new NotFoundException('Invalid reset token'),
+      );
+
+      expect(counterKeys()).toEqual(['password-reset:unowned-misses']);
+    });
+
+    it('looks up the codes to charge with the email exactly as submitted, as issuance does', async () => {
+      authRepository.findTokenByHashedToken.mockResolvedValue(null);
+
+      await expect(validate('g0', 'Test@Example.com')).rejects.toThrow(
+        NotFoundException,
+      );
+
+      expect(authRepository.findTokensByUserEmail).toHaveBeenCalledWith(
+        'Test@Example.com',
+        TokenType.PASSWORD_RESET,
+      );
+    });
+
     it('lets the owner use a freshly issued code after an attacker burned the previous one', async () => {
       let stored: { id: string; hash: string } | null = {
         id: 'token-1',
@@ -901,11 +927,7 @@ describe('PasswordService', () => {
       tokenService.hashToken.mockImplementation((t) => `h:${t}`);
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
       authRepository.findTokensByUserEmail.mockImplementation(() =>
-        Promise.resolve(
-          stored
-            ? [makeToken({ id: stored.id, type: TokenType.PASSWORD_RESET })]
-            : [],
-        ),
+        Promise.resolve(stored ? [liveResetCode({ id: stored.id })] : []),
       );
       authRepository.findTokenByHashedToken.mockImplementation((hash) =>
         Promise.resolve(
@@ -1036,8 +1058,8 @@ describe('PasswordService', () => {
     it('answers 503 when charging a later owned token fails, still burning the token whose charge reached the cap', async () => {
       jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
       authRepository.findTokensByUserEmail.mockResolvedValue([
-        makeToken({ id: 'token-1', type: TokenType.PASSWORD_RESET }),
-        makeToken({ id: 'token-2', type: TokenType.PASSWORD_RESET }),
+        liveResetCode({ id: 'token-1' }),
+        liveResetCode({ id: 'token-2' }),
       ]);
       fakeRedis.seed('password-reset:token-failures:token-1', 4);
       const evalOnce = FakeRedisClient.prototype.eval;
@@ -1112,9 +1134,7 @@ describe('PasswordService', () => {
           return pending;
         };
 
-        const withCodes = await outcome([
-          makeToken({ type: TokenType.PASSWORD_RESET }),
-        ]);
+        const withCodes = await outcome([liveResetCode()]);
         const withoutCodes = await outcome([]);
 
         expect(withCodes).toEqual([503, expect.anything()]);
@@ -1181,7 +1201,7 @@ describe('PasswordService', () => {
       ).rejects.toThrow(new NotFoundException('Invalid reset token'));
     });
 
-    it('rejects a code that expires while its failure count is being read, charging the owner and deleting the code', async () => {
+    it('rejects a code that expires while its failure count is being read, charging the shared unowned counter and deleting the code', async () => {
       jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
       const expiresAt = new Date(Date.now() + 1000);
       stubActiveToken('token-1', expiresAt);
@@ -1220,8 +1240,9 @@ describe('PasswordService', () => {
         new UnauthorizedException('Reset token has expired'),
       );
       expect(fakeRedis.failures('password-reset:token-failures:token-1')).toBe(
-        1,
+        undefined,
       );
+      expect(fakeRedis.failures('password-reset:unowned-misses')).toBe(1);
       expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
     });
 
@@ -1604,7 +1625,7 @@ describe('PasswordService', () => {
 
       const stubActiveToken = () => {
         authRepository.findTokensByUserEmail.mockResolvedValue([
-          makeToken({ type: TokenType.PASSWORD_RESET }),
+          liveResetCode(),
         ]);
       };
 
@@ -1642,7 +1663,7 @@ describe('PasswordService', () => {
       it('sends the caller charge before the token owner charge, so a slow owner command cannot delay the caller verdict', async () => {
         authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
         authRepository.findTokensByUserEmail.mockResolvedValue([
-          makeToken({ id: 'token-2', type: TokenType.PASSWORD_RESET }),
+          liveResetCode({ id: 'token-2' }),
         ]);
         const sent: string[] = [];
         const evalOnce = FakeRedisClient.prototype.eval;
@@ -1730,9 +1751,7 @@ describe('PasswordService', () => {
         let live = true;
         const events: string[] = [];
         authRepository.findTokensByUserEmail.mockImplementation(() =>
-          Promise.resolve(
-            live ? [makeToken({ type: TokenType.PASSWORD_RESET })] : [],
-          ),
+          Promise.resolve(live ? [liveResetCode()] : []),
         );
         fakeRedis.seed('password-reset:token-failures:token-1', 4);
         tokenService.hashToken.mockImplementation((code) => `h:${code}`);
@@ -2261,7 +2280,7 @@ describe('PasswordService', () => {
         return missed(404, NOT_FOUND, true);
       }
       if (presented !== 'own-live') {
-        const expired = missed(401, EXPIRED, !raced);
+        const expired = missed(401, EXPIRED, false);
         return expired.status === 401
           ? { ...expired, remaining: [foreign] }
           : expired;

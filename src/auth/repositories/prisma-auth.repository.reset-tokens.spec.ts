@@ -23,6 +23,12 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
 
   beforeAll(async () => {
     const runUrl = new URL(url!);
+    const poolLimit = runUrl.searchParams.get('connection_limit');
+    if (poolLimit !== null && Number(poolLimit) < 3) {
+      throw new Error(
+        'RESET_TOKENS_SCRATCH_DATABASE_URL needs connection_limit of at least 3 for the race tests',
+      );
+    }
     runUrl.searchParams.set('application_name', applicationName);
     prisma = new PrismaClient({ datasources: { db: { url: String(runUrl) } } });
     await prisma.$connect();
@@ -160,7 +166,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       });
     let replacements: Promise<unknown> | undefined;
     try {
-      await lockedByBlocker;
+      await Promise.race([lockedByBlocker, blocker]);
       replacements = Promise.all([replace('rt-race-a'), replace('rt-race-b')]);
 
       let waitingOnLock = 0;
@@ -175,10 +181,11 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       expect(waitingOnLock).toBe(2);
     } finally {
       releaseBlocker();
-      await blocker;
-      await replacements;
+      await Promise.allSettled([blocker, replacements]);
       await observer.$disconnect();
     }
+    await blocker;
+    await replacements;
 
     const live = await prisma.token.findMany({
       where: { userId: own('rt-owner'), type: TokenType.PASSWORD_RESET },
@@ -256,11 +263,12 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       });
       let resent: Promise<unknown> | undefined;
       try {
-        await claimed.opened;
+        await Promise.race([claimed.opened, verify]);
         resent = resend();
         expect(await lockWaiters(1)).toBe(1);
       } finally {
         finish.open();
+        await Promise.allSettled([verify, resent]);
       }
 
       await expect(verify).resolves.toBe(true);
@@ -284,7 +292,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       let resent: Promise<unknown> | undefined;
       let verify: Promise<boolean> | undefined;
       try {
-        await locked.opened;
+        await Promise.race([locked.opened, blocker]);
         resent = resend();
         expect(await lockWaiters(1)).toBe(1);
         verify = repo.transaction(async (tx) => {
@@ -295,8 +303,9 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         expect(await lockWaiters(2)).toBe(2);
       } finally {
         release.open();
-        await blocker;
+        await Promise.allSettled([blocker, resent, verify]);
       }
+      await blocker;
 
       await expect(resent).resolves.toMatchObject({ token: own('rt-resent') });
       await expect(verify).resolves.toBe(false);
@@ -556,6 +565,25 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         )?.id,
       ).toBe(own('ci-dup-older'));
     });
+
+    it.each([
+      [`CI-Case@${domain}`, 'ci-older'],
+      [`Ci-CASE@${domain}`, 'ci-newer'],
+    ])(
+      'finds reset codes only for the account issuance selects for %s',
+      async (email, selected) => {
+        await prisma.token.createMany({
+          data: ['ci-newer', 'ci-older'].map((name) => ({
+            userId: own(name),
+            token: own(`code-${name}`),
+            type: TokenType.PASSWORD_RESET,
+            expiresAt,
+          })),
+        });
+
+        expect(await found(email)).toEqual([own(`code-${selected}`)]);
+      },
+    );
 
     it.each(['a_', 'a%', '%'])(
       'treats %s in the local part literally instead of as a pattern',

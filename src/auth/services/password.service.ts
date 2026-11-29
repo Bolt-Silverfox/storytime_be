@@ -143,10 +143,12 @@ export class PasswordService implements OnModuleDestroy {
   }
 
   private async chargeOwnedTokens(email: string) {
-    const ownedTokens = await this.authRepository.findTokensByUserEmail(
-      normalizeEmail(email),
-      TokenType.PASSWORD_RESET,
-    );
+    const ownedTokens = (
+      await this.authRepository.findTokensByUserEmail(
+        email,
+        TokenType.PASSWORD_RESET,
+      )
+    ).filter((owned) => !isTokenExpired(owned));
     const chargedKeys =
       ownedTokens.length > 0
         ? ownedTokens.map((owned) => this.tokenFailuresKey(owned.id))

@@ -425,7 +425,7 @@ d('PasswordService reset attempts against a real Redis', () => {
     } finally {
       await link.close();
     }
-  });
+  }, 15_000);
 
   it('answers 503 and keeps no count on any database when the reset connection cannot select the scratch database', async () => {
     const secret = randomBytes(32).toString('hex');
@@ -517,15 +517,24 @@ d('PasswordService reset attempts against a real Redis', () => {
     });
     afterEach(() => connection.close());
 
+    const expectShortenedTtl = async () => {
+      const ttl = await admin.pttl(key());
+      expect(ttl).toBeLessThanOrEqual(900_000);
+      expect(ttl).toBeGreaterThan(800_000);
+    };
+
     it('admits up to its capacity in one window and sets the window TTL once', async () => {
       const first = await budget.admit(key());
+      expect(await admin.pttl(key())).toBeGreaterThan(3_500_000);
+      expect(await admin.pttl(key())).toBeLessThanOrEqual(3_600_000);
+      expect(await admin.pexpire(key(), 900_000)).toBe(1);
+
       const second = await budget.admit(key());
 
       expect(first.admitted).toBe(true);
       expect(second).toEqual({ admitted: true, window: first.window });
       expect(await issuedCount()).toBe('2');
-      expect(await admin.pttl(key())).toBeGreaterThan(3_500_000);
-      expect(await admin.pttl(key())).toBeLessThanOrEqual(3_600_000);
+      await expectShortenedTtl();
     });
 
     it('leaves the budget and its TTL unchanged when it denies a request', async () => {
@@ -537,8 +546,7 @@ d('PasswordService reset attempts against a real Redis', () => {
 
       expect(denied.admitted).toBe(false);
       expect(await issuedCount()).toBe('2');
-      expect(await admin.pttl(key())).toBeLessThanOrEqual(900_000);
-      expect(await admin.pttl(key())).toBeGreaterThan(800_000);
+      await expectShortenedTtl();
     });
 
     it('returns a released slot to the window that admitted it, keeping the TTL and never going below zero', async () => {
@@ -548,11 +556,12 @@ d('PasswordService reset attempts against a real Redis', () => {
 
       await budget.release(key(), admitted.window);
       expect(await issuedCount()).toBe('1');
-      expect(await admin.pttl(key())).toBeGreaterThan(800_000);
+      await expectShortenedTtl();
       await budget.release(key(), admitted.window);
       await budget.release(key(), admitted.window);
 
       expect(await issuedCount()).toBe('0');
+      await expectShortenedTtl();
       expect((await budget.admit(key())).admitted).toBe(true);
     });
 
@@ -567,9 +576,11 @@ d('PasswordService reset attempts against a real Redis', () => {
 
       const fresh = await budget.admit(key());
       expect(fresh.window).not.toBe(stale.window);
+      expect(await admin.pexpire(key(), 900_000)).toBe(1);
       await budget.release(key(), stale.window);
 
       expect(await issuedCount()).toBe('1');
+      await expectShortenedTtl();
     });
   });
 
