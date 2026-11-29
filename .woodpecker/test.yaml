@@ -6,7 +6,7 @@
 # workers die with SIGKILL / "ran out of memory", 5-9 suites fail). In band,
 # the heap grows across suites until it aborts (exit 134);
 # --workerIdleMemoryLimit=1G moves the run into one worker that jest restarts
-# whenever it is still holding more than 1 GB after a suite.
+# whenever its V8 heap usage (heapUsed, not RSS) exceeds 1 GB after a suite.
 # `--coverage` is not passed (GitHub's dev job did; it only wrote a report that
 # nothing uploaded, and V8 coverage costs memory). Postgres and redis are
 # service containers reached by name; ci/woodpecker/scripts/wait-for.mjs waits
