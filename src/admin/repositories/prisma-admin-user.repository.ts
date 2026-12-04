@@ -1,6 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import {
+  accountIdsWithEmail,
+  withEmailIdentity,
+} from '../../prisma/email-identity';
 import { Prisma, Role, User, UserUsage } from '@prisma/client';
+import { TokenType } from '../../auth/dto/auth.dto';
 import type {
   IAdminUserRepository,
   AdminUserListItem,
@@ -168,8 +173,13 @@ export class PrismaAdminUserRepository implements IAdminUserRepository {
     return this.prisma.user.findUnique({ where: { id: userId } });
   }
 
-  findByEmail(email: string): Promise<User | null> {
-    return this.prisma.user.findUnique({ where: { email } });
+  async findByEmail(email: string): Promise<User | null> {
+    const ids = await accountIdsWithEmail(this.prisma, email);
+    if (ids.length === 0) return null;
+    return this.prisma.user.findFirst({
+      where: { id: { in: ids } },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
   }
 
   findActiveById(userId: string): Promise<User | null> {
@@ -183,27 +193,29 @@ export class PrismaAdminUserRepository implements IAdminUserRepository {
     passwordHash: string;
     name: string;
   }): Promise<Pick<User, 'id' | 'email' | 'name' | 'role' | 'createdAt'>> {
-    return this.prisma.user.create({
-      data: {
-        email: data.email,
-        passwordHash: data.passwordHash,
-        name: data.name,
-        role: Role.admin,
-        isEmailVerified: true,
-        profile: {
-          create: {
-            country: 'NG',
+    return withEmailIdentity(this.prisma, data.email, null, (tx) =>
+      tx.user.create({
+        data: {
+          email: data.email,
+          passwordHash: data.passwordHash,
+          name: data.name,
+          role: Role.admin,
+          isEmailVerified: true,
+          profile: {
+            create: {
+              country: 'NG',
+            },
           },
         },
-      },
-      select: {
-        id: true,
-        email: true,
-        name: true,
-        role: true,
-        createdAt: true,
-      },
-    });
+        select: {
+          id: true,
+          email: true,
+          name: true,
+          role: true,
+          createdAt: true,
+        },
+      }),
+    );
   }
 
   updateUserFields(
@@ -215,17 +227,35 @@ export class PrismaAdminUserRepository implements IAdminUserRepository {
       'id' | 'email' | 'name' | 'role' | 'isEmailVerified' | 'updatedAt'
     >
   > {
-    return this.prisma.user.update({
-      where: { id: userId },
-      data,
-      select: {
-        id: true,
-        email: true,
-        name: true,
-        role: true,
-        isEmailVerified: true,
-        updatedAt: true,
-      },
+    const update = (client: Prisma.TransactionClient) =>
+      client.user.update({
+        where: { id: userId },
+        data,
+        select: {
+          id: true,
+          email: true,
+          name: true,
+          role: true,
+          isEmailVerified: true,
+          updatedAt: true,
+        },
+      });
+    const email = typeof data.email === 'string' ? data.email : data.email?.set;
+    if (email === undefined) return update(this.prisma);
+    return withEmailIdentity(this.prisma, email, userId, async (tx) => {
+      const [owner] = await tx.$queryRaw<{ moves: boolean }[]>`
+        SELECT lower(email) <> lower(${email}) AS moves
+        FROM users WHERE id = ${userId} FOR UPDATE`;
+      const updated = await update(tx);
+      if (owner?.moves) {
+        await tx.token.deleteMany({
+          where: {
+            userId,
+            type: { in: [TokenType.VERIFICATION, TokenType.PASSWORD_RESET] },
+          },
+        });
+      }
+      return updated;
     });
   }
 

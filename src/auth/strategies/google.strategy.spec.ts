@@ -5,22 +5,46 @@ import { OAuth2Client } from 'google-auth-library';
 import { Request } from 'express';
 import { GoogleStrategy } from './google.strategy';
 
-jest.mock('google-auth-library', () => ({
-  OAuth2Client: jest.fn(),
-}));
+describe('GoogleStrategy (browser callback and id-token guard)', () => {
+  const strategy = new GoogleStrategy({
+    get: () => 'client-id',
+  } as unknown as ConfigService);
+  afterEach(() => jest.restoreAllMocks());
 
-describe('GoogleStrategy', () => {
+  it.each<[unknown, boolean]>([
+    [true, true],
+    [false, false],
+    [undefined, false],
+    ['true', false],
+  ])(
+    'maps an email_verified claim of %p to emailVerified %p',
+    async (claim, expected) => {
+      jest.spyOn(OAuth2Client.prototype, 'verifyIdToken').mockResolvedValue({
+        getPayload: () => ({
+          sub: 'google-sub',
+          email: 'person@example.com',
+          email_verified: claim,
+        }),
+      } as never);
+
+      const profile = await strategy.validate({
+        body: { idToken: 'token' },
+      } as Request);
+
+      expect(profile.emailVerified).toBe(expected);
+    },
+  );
+
   it('logs neither the id_token nor its payload when verification fails', async () => {
     const idToken = 'eyJsentinel.header.signature';
     const email = 'kid.parent@example.com';
     const verifyIdToken = jest
-      .fn()
+      .spyOn(OAuth2Client.prototype, 'verifyIdToken')
       .mockRejectedValue(
-        new Error(`Token used too late: {"email":"${email}"} ${idToken}`),
+        new Error(
+          `Token used too late: {"email":"${email}"} ${idToken}`,
+        ) as never,
       );
-    (OAuth2Client as unknown as jest.Mock).mockImplementation(() => ({
-      verifyIdToken,
-    }));
     const logged: unknown[][] = [];
     for (const level of ['log', 'error', 'warn', 'debug'] as const) {
       jest
@@ -29,9 +53,6 @@ describe('GoogleStrategy', () => {
           logged.push(args);
         });
     }
-    const strategy = new GoogleStrategy({
-      get: () => 'client-id',
-    } as unknown as ConfigService);
 
     await expect(
       strategy.validate({ body: { idToken } } as Request),
