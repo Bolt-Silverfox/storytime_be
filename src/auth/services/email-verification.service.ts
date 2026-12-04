@@ -4,7 +4,11 @@ import {
   InvalidTokenException,
   TokenExpiredException,
 } from '@/shared/exceptions';
-import { AUTH_REPOSITORY, IAuthRepository } from '../repositories';
+import {
+  AUTH_REPOSITORY,
+  IAuthRepository,
+  TokenOwnerEmailChangedError,
+} from '../repositories';
 import { TokenService } from './token.service';
 import { generateToken } from '@/shared/utils/generate-token';
 import { TokenType } from '../dto/auth.dto';
@@ -24,7 +28,7 @@ export class EmailVerificationService {
   ) {}
 
   async sendEmailVerification(email: string) {
-    const user = await this.authRepository.findUserByEmail(email);
+    const user = await this.authRepository.findUserByEmailIgnoringCase(email);
     if (!user) {
       throw new ResourceNotFoundException('User');
     }
@@ -32,16 +36,20 @@ export class EmailVerificationService {
     const { token, expiresAt } = generateToken(24);
     const hashedToken = this.tokenService.hashToken(token);
 
-    await this.authRepository.deleteUserTokensByType(
-      user.id,
-      TokenType.VERIFICATION,
-    );
-    await this.authRepository.createToken({
-      userId: user.id,
-      token: hashedToken,
-      expiresAt,
-      type: TokenType.VERIFICATION,
-    });
+    try {
+      await this.authRepository.replaceUserToken({
+        userId: user.id,
+        token: hashedToken,
+        expiresAt,
+        type: TokenType.VERIFICATION,
+        expectedEmail: user.email,
+      });
+    } catch (error) {
+      if (error instanceof TokenOwnerEmailChangedError) {
+        throw new ResourceNotFoundException('User');
+      }
+      throw error;
+    }
 
     this.eventEmitter.emit('email.verification_requested', {
       userId: user.id,
@@ -77,7 +85,14 @@ export class EmailVerificationService {
     }
 
     const verified = await this.authRepository.transaction(async (tx) => {
-      if (!(await tx.consumeToken(verificationToken.id))) return false;
+      if (
+        !(await tx.consumeToken(
+          verificationToken.id,
+          verificationToken.user.email,
+        ))
+      ) {
+        return false;
+      }
       await tx.markEmailVerified(verificationToken.userId);
       return true;
     });

@@ -4,6 +4,7 @@ import { OnboardingService } from './onboarding.service';
 import { NotFoundException } from '@nestjs/common';
 import {
   AUTH_REPOSITORY,
+  EmailAlreadyRegisteredError,
   IAuthRepository,
   UserWithLearningExpectations,
   UserWithProfileAndAvatar,
@@ -14,7 +15,7 @@ import { TokenService } from './token.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { ConfigService } from '@nestjs/config';
 import { EmailVerificationService } from './email-verification.service';
-import { Role, OnboardingStatus } from '@prisma/client';
+import { Prisma, Role, OnboardingStatus } from '@prisma/client';
 
 describe('OnboardingService', () => {
   let service: OnboardingService;
@@ -57,6 +58,7 @@ describe('OnboardingService', () => {
       updateProfile: jest.fn(),
       findAvatarByUrl: jest.fn(),
       createAvatar: jest.fn(),
+      findAvatarByName: jest.fn(),
       updateUser: jest.fn(),
       countKidsByParentId: jest.fn(),
       findActiveLearningExpectations: jest.fn(),
@@ -124,6 +126,23 @@ describe('OnboardingService', () => {
       expect(authRepository.createUser).not.toHaveBeenCalled();
     });
 
+    it('answers a registration that loses a race to a case-variant sign-up like a duplicate email', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
+      passwordService.hashPassword.mockResolvedValue('hashed_password');
+      authRepository.createUser.mockRejectedValue(
+        new EmailAlreadyRegisteredError(),
+      );
+
+      await expect(
+        service.register({
+          fullName: 'Test User',
+          email: 'test@example.com',
+          password: 'password123',
+        }),
+      ).rejects.toThrow(ResourceAlreadyExistsException);
+      expect(tokenService.createTokenPair).not.toHaveBeenCalled();
+    });
+
     it('should register a new user successfully', async () => {
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
       passwordService.hashPassword.mockResolvedValue('hashed_password');
@@ -161,6 +180,45 @@ describe('OnboardingService', () => {
 
       expect(result).toBeDefined();
       expect(authRepository.updateProfile).toHaveBeenCalled();
+    });
+
+    it('uses the avatar already stored under its unique name when the create conflicts on a new image url', async () => {
+      authRepository.findUserByIdWithProfile.mockResolvedValue(mockUser);
+      authRepository.updateProfile.mockResolvedValue(mockProfile);
+      authRepository.findUserByIdWithLearningExpectations.mockResolvedValue(
+        mockUser,
+      );
+      authRepository.countKidsByParentId.mockResolvedValue(0);
+      authRepository.findAvatarByUrl.mockResolvedValue(null);
+      authRepository.createAvatar.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+          code: 'P2002',
+          clientVersion: 'test',
+        }),
+      );
+      authRepository.findAvatarByName.mockResolvedValue({
+        id: 'avatar-existing',
+        name: 'user_user-1',
+        displayName: null,
+        url: 'https://example.com/earlier.png',
+        isSystemAvatar: false,
+        publicId: null,
+        createdAt: new Date(),
+        isDeleted: false,
+        deletedAt: null,
+      });
+
+      await service.completeProfile('user-1', {
+        language: 'English',
+        profileImageUrl: 'https://example.com/new.png',
+      });
+
+      expect(authRepository.findAvatarByName).toHaveBeenCalledWith(
+        'user_user-1',
+      );
+      expect(authRepository.updateUser).toHaveBeenCalledWith('user-1', {
+        avatarId: 'avatar-existing',
+      });
     });
 
     it('should throw NotFoundException when user does not exist', async () => {
