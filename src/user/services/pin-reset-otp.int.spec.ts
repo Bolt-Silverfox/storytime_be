@@ -16,10 +16,16 @@ const run = randomBytes(8).toString('hex');
 
 jest.setTimeout(30_000);
 
+const MIN_CONNECTIONS = 3;
+
 const clientNamed = (applicationName: string, options?: string) => {
   const url = new URL(databaseUrl!);
   url.searchParams.set('application_name', applicationName);
   if (options) url.searchParams.set('options', options);
+  const poolLimit = url.searchParams.get('connection_limit');
+  if (poolLimit !== null && Number(poolLimit) < MIN_CONNECTIONS) {
+    url.searchParams.set('connection_limit', String(MIN_CONNECTIONS));
+  }
   return new PrismaClient({ datasources: { db: { url: String(url) } } });
 };
 
@@ -91,10 +97,8 @@ describeDb.each([
   ['UserPinService', UserPinService],
 ] as const)('PIN reset OTP via %s (real Postgres)', (_name, flowClass) => {
   const applicationName = `pinotp-${run}-${_name}`;
-  const prisma = clientNamed(applicationName);
-  const observer = new PrismaClient({
-    datasources: { db: { url: databaseUrl } },
-  });
+  let prisma: PrismaClient;
+  let observer: PrismaClient;
   const tag = `pinotp_${run}_${_name}`;
   let n = 0;
   let flows: PinResetFlows;
@@ -102,6 +106,8 @@ describeDb.each([
   const sentOtps = new Map<string, string>();
 
   beforeAll(async () => {
+    prisma = clientNamed(applicationName);
+    observer = clientNamed(`${applicationName}-observer`);
     startingPinHash = await hashPin('111111');
     const moduleRef = await Test.createTestingModule({
       providers: [
@@ -127,7 +133,7 @@ describeDb.each([
     try {
       await prisma.user.deleteMany({ where: { email: { startsWith: tag } } });
     } finally {
-      await Promise.all([prisma.$disconnect(), observer.$disconnect()]);
+      await Promise.all([prisma?.$disconnect(), observer?.$disconnect()]);
     }
   });
 
@@ -141,8 +147,11 @@ describeDb.each([
     });
 
   const issue = async (user: { id: string; email: string }) => {
+    sentOtps.delete(user.email);
     await flows.requestPinResetOtp(user.id);
-    return sentOtps.get(user.email)!;
+    const otp = sentOtps.get(user.email);
+    if (otp === undefined) throw new Error('no code was emailed');
+    return otp;
   };
 
   const wrongOtp = (otp: string) =>
@@ -207,6 +216,14 @@ describeDb.each([
         'clearTimeout',
       ],
     });
+    try {
+      await expectExpiryWhileQueued();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  const expectExpiryWhileQueued = async () => {
     const user = await makeUser();
     const otp = await issue(user);
     const expiresAt = Date.now() + 60_000;
@@ -241,9 +258,8 @@ describeDb.each([
     } finally {
       await lock.release().catch(() => undefined);
       await outcome;
-      jest.useRealTimers();
     }
-  });
+  };
 
   it('refuses the right code after five wrong guesses', async () => {
     const user = await makeUser();
@@ -359,16 +375,22 @@ describeDb(
   'PIN reset tokens on a database that defaults to repeatable read',
   () => {
     const applicationName = `pinotp-rr-${run}`;
-    const rrClient = clientNamed(
-      applicationName,
-      '-c default_transaction_isolation=repeatable\\ read',
-    );
-    const prisma = new PrismaClient({
-      datasources: { db: { url: databaseUrl } },
-    });
-    const repo = new PrismaUserRepository(rrClient as unknown as PrismaService);
+    let rrClient: PrismaClient;
+    let prisma: PrismaClient;
+    let observer: PrismaClient;
+    let repo: PrismaUserRepository;
     const tag = `pinotp_rr_${run}`;
     let n = 0;
+
+    beforeAll(() => {
+      rrClient = clientNamed(
+        applicationName,
+        '-c default_transaction_isolation=repeatable\\ read',
+      );
+      prisma = clientNamed(`${applicationName}-setup`);
+      observer = clientNamed(`${applicationName}-observer`);
+      repo = new PrismaUserRepository(rrClient as unknown as PrismaService);
+    });
 
     afterAll(async () => {
       try {
@@ -376,7 +398,11 @@ describeDb(
           where: { email: { startsWith: tag } },
         });
       } finally {
-        await Promise.all([prisma.$disconnect(), rrClient.$disconnect()]);
+        await Promise.all([
+          prisma?.$disconnect(),
+          rrClient?.$disconnect(),
+          observer?.$disconnect(),
+        ]);
       }
     });
 
@@ -399,15 +425,18 @@ describeDb(
     ) => {
       const lock = await holdUserRowLock(prisma, userId);
       let racing: Promise<T>[] = [];
+      let released: Promise<void> | undefined;
       try {
         racing = contenders();
         racing.forEach((p) => void p.catch(() => undefined));
         expect(
-          await lockWaitersBehind(prisma, applicationName, lock.holderPid, 2),
+          await lockWaitersBehind(observer, applicationName, lock.holderPid, 2),
         ).toBe(2);
       } finally {
-        await lock.release();
+        released = lock.release();
+        await Promise.allSettled([released, ...racing]);
       }
+      await released;
       return Promise.allSettled(racing);
     };
 
