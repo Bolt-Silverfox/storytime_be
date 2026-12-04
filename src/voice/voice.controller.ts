@@ -13,6 +13,7 @@ import {
   Query,
   Req,
   UnauthorizedException,
+  UnsupportedMediaTypeException,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -43,7 +44,13 @@ import { StoryQuotaService } from '../story/story-quota.service';
 import { StoryService } from '../story/story.service';
 import { UploadService, uploadOwner } from '../upload/upload.service';
 import { TextToSpeechService } from '../story/text-to-speech.service';
-import { DEFAULT_VOICE } from './voice.constants';
+import { extname } from 'path';
+import {
+  ALLOWED_VOICE_UPLOAD_EXTENSIONS,
+  ALLOWED_VOICE_UPLOAD_MIME_TYPES,
+  DEFAULT_VOICE,
+  MAX_VOICE_UPLOAD_BYTES,
+} from './voice.constants';
 import { GuestStoryAudioService } from './guest-story-audio.service';
 import {
   BatchStoryAudioDto,
@@ -119,17 +126,35 @@ export class VoiceController {
       required: ['file', 'name'],
     },
   })
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: MAX_VOICE_UPLOAD_BYTES, files: 1 },
+      fileFilter: (_req, file, cb) => {
+        const ext = extname(file.originalname ?? '').toLowerCase();
+        const allowed =
+          ALLOWED_VOICE_UPLOAD_MIME_TYPES.includes(file.mimetype) &&
+          ALLOWED_VOICE_UPLOAD_EXTENSIONS.includes(ext);
+        cb(
+          allowed
+            ? null
+            : new UnsupportedMediaTypeException(
+                'Only audio files (mp3, wav, m4a, ogg) are allowed',
+              ),
+          allowed,
+        );
+      },
+    }),
+  )
   @ApiOperation({ summary: 'Upload a custom voice (audio file)' })
   async uploadVoiceFile(
     @UploadedFile(
       new ParseFilePipeBuilder()
         .addFileTypeValidator({
           fileType:
-            /^(audio\/mpeg|audio\/wav|audio\/x-m4a|audio\/m4a|audio\/mp4|audio\/ogg|audio\/webm)$/,
+            /^(audio\/mpeg|audio\/wav|audio\/x-m4a|audio\/m4a|audio\/mp4|audio\/ogg)$/,
         })
         .addMaxSizeValidator({
-          maxSize: 25 * 1024 * 1024, // 25MB
+          maxSize: MAX_VOICE_UPLOAD_BYTES,
         })
         .build({
           errorHttpStatusCode: HttpStatus.UNPROCESSABLE_ENTITY,
@@ -139,41 +164,16 @@ export class VoiceController {
     @Body() dto: UploadVoiceDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const { userId } = req.authUserData;
-
-    // Upload file to Cloudinary
-    const uploadResult = await this.uploadService.uploadFile(
-      file,
+    const { voice, cloudinary } = await this.voiceService.uploadVoiceFile(
       uploadOwner(req.authUserData),
+      file,
+      dto,
     );
-
-    let voice;
-    try {
-      voice = await this.voiceService.uploadVoice(
-        userId,
-        uploadResult.secure_url,
-        dto,
-        file.buffer,
-        uploadResult.public_id,
-      );
-    } catch (error) {
-      await this.uploadService
-        .deleteImage(uploadResult.public_id, uploadResult.resource_type)
-        .catch((cleanupError: Error) => {
-          this.logger.warn(
-            `Failed to release voice upload "${uploadResult.public_id}": ${cleanupError.message}`,
-          );
-        });
-      throw error;
-    }
 
     return {
       message: 'Voice uploaded successfully',
       voice,
-      cloudinary: {
-        url: uploadResult.secure_url,
-        publicId: uploadResult.public_id,
-      },
+      cloudinary,
     };
   }
 
