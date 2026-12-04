@@ -257,12 +257,12 @@ describe('UserPinService', () => {
 
       try {
         await service.requestPinResetOtp('user-123');
+        expect(randomSpy).not.toHaveBeenCalled();
       } finally {
         randomIntSpy.mockRestore();
         randomSpy.mockRestore();
       }
 
-      expect(randomSpy).not.toHaveBeenCalled();
       expect(mockNotificationService.sendNotification).toHaveBeenCalledWith(
         'PinReset',
         expect.objectContaining({ otp: '000042' }),

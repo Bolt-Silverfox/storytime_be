@@ -48,8 +48,11 @@ describeDb.each([
   });
 
   afterAll(async () => {
-    await prisma.user.deleteMany({ where: { email: { startsWith: tag } } });
-    await prisma.$disconnect();
+    try {
+      await prisma.user.deleteMany({ where: { email: { startsWith: tag } } });
+    } finally {
+      await prisma.$disconnect();
+    }
   });
 
   const makeUser = async () =>
@@ -64,6 +67,19 @@ describeDb.each([
   const issue = async (user: { id: string; email: string }) => {
     await flows.requestPinResetOtp(user.id);
     return sentOtps.get(user.email)!;
+  };
+
+  const waitForLockWaiter = async () => {
+    for (let i = 0; i < 200; i++) {
+      const [{ waiting }] = await prisma.$queryRaw<{ waiting: number }[]>`
+        SELECT count(*)::int AS waiting FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND wait_event_type = 'Lock'
+          AND query ILIKE '%FROM users WHERE id%FOR UPDATE%'`;
+      if (waiting > 0) return;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error('the reset never waited for the row lock');
   };
 
   const wrongOtp = (otp: string) =>
@@ -116,32 +132,59 @@ describeDb.each([
   it('rejects a code that expires while the claim waits for the row lock', async () => {
     const user = await makeUser();
     const otp = await issue(user);
+    const expiresAt = Date.now() + 3_000;
     await prisma.token.updateMany({
       where: { userId: user.id, type: 'pin_reset' },
-      data: { expiresAt: new Date(Date.now() + 400) },
+      data: { expiresAt: new Date(expiresAt) },
     });
 
     let releaseLock!: () => void;
-    const lockHeld = new Promise<void>((resolve) => {
-      void prisma.$transaction(
-        async (tx) => {
-          await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
-          resolve();
-          await new Promise<void>((release) => (releaseLock = release));
-        },
-        { timeout: 10_000 },
-      );
-    });
-    await lockHeld;
-
-    const attempt = flows.resetPinWithOtp(user.id, otp, '555555');
-    await new Promise((r) => setTimeout(r, 800));
-    releaseLock();
-
-    await expect(attempt).rejects.toThrow('OTP has expired');
-    expect(await verifyPinHash('111111', await currentPinHash(user.id))).toBe(
-      true,
+    const gate = new Promise<void>((release) => (releaseLock = release));
+    let lockHeld!: () => void;
+    const locked = new Promise<void>((resolve) => (lockHeld = resolve));
+    const holder = prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
+        lockHeld();
+        await gate;
+      },
+      { timeout: 15_000 },
     );
+    const holderSettled = holder.then(
+      () => undefined,
+      (error: unknown) => new Error('lock holder failed', { cause: error }),
+    );
+
+    try {
+      await Promise.race([
+        locked,
+        holderSettled.then((error) => {
+          throw error ?? new Error('lock holder ended before taking the lock');
+        }),
+      ]);
+
+      const attempt = flows.resetPinWithOtp(user.id, otp, '555555');
+      const outcome = attempt.then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      await waitForLockWaiter();
+      expect(Date.now()).toBeLessThan(expiresAt);
+      await new Promise((r) => setTimeout(r, expiresAt - Date.now() + 100));
+      releaseLock();
+
+      const error = await outcome;
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe(
+        'OTP has expired. Please request a new one.',
+      );
+      expect(await verifyPinHash('111111', await currentPinHash(user.id))).toBe(
+        true,
+      );
+    } finally {
+      releaseLock();
+      await holderSettled;
+    }
   });
 
   it('refuses the right code after five wrong guesses', async () => {
@@ -229,6 +272,7 @@ describeDb.each([
       randomIntSpy.mockRestore();
     }
 
-    expect(sentOtps.get(first.email)).toBe(sentOtps.get(second.email));
+    expect(sentOtps.get(first.email)).toBe('123456');
+    expect(sentOtps.get(second.email)).toBe('123456');
   });
 });
