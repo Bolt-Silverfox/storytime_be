@@ -14,9 +14,9 @@ import {
   VOICE_USER_REPOSITORY,
   IVoiceUserRepository,
 } from './repositories';
+import { CircuitBreakerService } from '@/shared/services/circuit-breaker.service';
 import { SubscriptionService } from '@/subscription/subscription.service';
 import { UploadService } from '@/upload/upload.service';
-import { CircuitBreakerService } from '@/shared/services/circuit-breaker.service';
 
 const mockCacheManager = {
   get: jest.fn(),
@@ -39,6 +39,11 @@ const mockVoiceRepository: Record<keyof IVoiceRepository, jest.Mock> = {
   createUploadedVoiceWithinCap: jest.fn(),
   updateVoice: jest.fn(),
   hardDeleteVoice: jest.fn(),
+  findByIdAndUser: jest.fn(),
+  softDeleteOwnedIfUnreferenced: jest.fn(),
+  clearElevenLabsVoiceId: jest.fn(),
+  isElevenLabsIdUsedByAnotherVoice: jest.fn(),
+  isElevenLabsIdOfUploadedVoice: jest.fn(),
 };
 
 const mockVoiceUserRepository: Record<keyof IVoiceUserRepository, jest.Mock> = {
@@ -72,17 +77,17 @@ describe('VoiceService', () => {
         VoiceCatalogService,
         VoicePreferenceService,
         VoiceLibraryService,
-        {
-          provide: SubscriptionService,
-          useValue: { isPremiumUser: jest.fn() },
-        },
-        { provide: UploadService, useValue: {} },
         { provide: VOICE_REPOSITORY, useValue: mockVoiceRepository },
         { provide: VOICE_USER_REPOSITORY, useValue: mockVoiceUserRepository },
         { provide: ConfigService, useValue: mockConfigService },
         { provide: HttpService, useValue: mockHttpService },
         { provide: ElevenLabsTTSProvider, useValue: mockElevenLabsProvider },
         { provide: CACHE_MANAGER, useValue: mockCacheManager },
+        { provide: UploadService, useValue: { releaseRecorded: jest.fn() } },
+        {
+          provide: SubscriptionService,
+          useValue: { isPremiumUser: jest.fn() },
+        },
         {
           provide: CircuitBreakerService,
           useValue: {

@@ -94,7 +94,7 @@ describe('POST /voice/upload (multer limits and allow-list)', () => {
       })
       .expect(201);
     expect(voiceService.uploadVoiceFile).toHaveBeenCalledWith(
-      'user-1',
+      { userId: 'user-1', exempt: false },
       expect.objectContaining({ originalname: 'a.mp3' }),
       { name: 'Dad' },
     );

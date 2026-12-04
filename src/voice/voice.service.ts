@@ -5,6 +5,7 @@ import {
   UploadVoiceDto,
   VoiceResponseDto,
 } from './dto/voice.dto';
+import type { UploadOwner } from '@/upload/upload.service';
 import { VoiceLibraryService } from './services/voice-library.service';
 import { VoicePreferenceService } from './services/voice-preference.service';
 import { VoiceCatalogService } from './services/voice-catalog.service';
@@ -27,11 +28,15 @@ export class VoiceService {
   ) {}
 
   uploadVoiceFile(
-    userId: string,
+    owner: UploadOwner,
     file: Express.Multer.File,
     dto: UploadVoiceDto,
   ) {
-    return this.library.uploadVoiceFile(userId, file, dto);
+    return this.library.uploadVoiceFile(owner, file, dto);
+  }
+
+  deleteVoice(userId: string, voiceId: string): Promise<void> {
+    return this.library.deleteVoice(userId, voiceId);
   }
 
   // --- Create a voice using ElevenLabs ID ---

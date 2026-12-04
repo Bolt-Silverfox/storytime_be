@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   ForbiddenException,
   Get,
   Headers,
@@ -41,7 +42,7 @@ import { FREE_TIER_LIMITS } from '@/shared/constants/free-tier.constants';
 import { GuestSessionService } from '@/guest/guest-session.service';
 import { StoryQuotaService } from '../story/story-quota.service';
 import { StoryService } from '../story/story.service';
-import { UploadService } from '../upload/upload.service';
+import { UploadService, uploadOwner } from '../upload/upload.service';
 import { TextToSpeechService } from '../story/text-to-speech.service';
 import { extname } from 'path';
 import {
@@ -163,10 +164,8 @@ export class VoiceController {
     @Body() dto: UploadVoiceDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const { userId } = req.authUserData;
-
     const { voice, cloudinary } = await this.voiceService.uploadVoiceFile(
-      userId,
+      uploadOwner(req.authUserData),
       file,
       dto,
     );
@@ -202,6 +201,23 @@ export class VoiceController {
     @Req() req: AuthenticatedRequest,
   ): Promise<VoiceResponseDto[]> {
     return this.voiceService.listVoices(req.authUserData.userId);
+  }
+
+  @Delete(':id')
+  @UseGuards(AuthSessionGuard)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Delete one of your voices and free its uploaded sample',
+  })
+  @ApiResponse({ status: 200, description: 'Voice deleted' })
+  @ApiResponse({ status: 404, description: 'Voice not found' })
+  @ApiResponse({ status: 409, description: 'Voice is still selected' })
+  async deleteVoice(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    await this.voiceService.deleteVoice(req.authUserData.userId, id);
+    return { success: true };
   }
 
   // --- Set preferred voice ---
