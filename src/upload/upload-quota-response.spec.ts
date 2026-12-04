@@ -1,12 +1,28 @@
-import { INestApplication } from '@nestjs/common';
+import {
+  Controller,
+  INestApplication,
+  Post,
+  UploadedFile,
+  UseInterceptors,
+} from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
-import { UploadController } from './upload.controller';
 import { UploadService } from './upload.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { AuthSessionGuard } from '@/shared/guards/auth.guard';
 import { HttpExceptionFilter } from '@/shared/filters/http-exception.filter';
 import { MAX_USER_UPLOAD_BYTES } from '@/shared/constants/upload.constants';
+
+@Controller('quota-probe')
+class QuotaProbeController {
+  constructor(private readonly uploads: UploadService) {}
+
+  @Post()
+  @UseInterceptors(FileInterceptor('file'))
+  upload(@UploadedFile() file: Express.Multer.File) {
+    return this.uploads.uploadFile(file, { userId: 'u1', exempt: false });
+  }
+}
 
 describe('upload quota response body', () => {
   let app: INestApplication;
@@ -25,22 +41,9 @@ describe('upload quota response body', () => {
       $transaction: (fn: (t: typeof tx) => Promise<unknown>) => fn(tx),
     };
     const moduleRef = await Test.createTestingModule({
-      controllers: [UploadController],
+      controllers: [QuotaProbeController],
       providers: [UploadService, { provide: PrismaService, useValue: prisma }],
-    })
-      .overrideGuard(AuthSessionGuard)
-      .useValue({
-        canActivate: (ctx: {
-          switchToHttp: () => { getRequest: () => Record<string, unknown> };
-        }) => {
-          ctx.switchToHttp().getRequest().authUserData = {
-            userId: 'u1',
-            userRole: 'parent',
-          };
-          return true;
-        },
-      })
-      .compile();
+    }).compile();
     app = moduleRef.createNestApplication();
     app.useGlobalFilters(new HttpExceptionFilter());
     await app.init();
@@ -52,7 +55,7 @@ describe('upload quota response body', () => {
     const res = await request(
       app.getHttpServer() as Parameters<typeof request>[0],
     )
-      .post('/upload')
+      .post('/quota-probe')
       .attach('file', Buffer.from('data'), 'a.txt')
       .expect(413);
     expect(res.body).toMatchObject({

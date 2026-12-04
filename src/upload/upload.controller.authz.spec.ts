@@ -2,20 +2,13 @@ import { INestApplication, NotFoundException } from '@nestjs/common';
 import request from 'supertest';
 import { UploadController } from './upload.controller';
 import { UploadService } from './upload.service';
-import {
-  ALICE,
-  ADMIN,
-  bearer,
-  createAuthzApp,
-} from '@/shared/testing/authz-harness';
+import { ALICE, bearer, createAuthzApp } from '@/shared/testing/authz-harness';
 
 describe('UploadController authorization', () => {
   let app: INestApplication;
   const uploads = {
     deleteOwned: jest.fn().mockResolvedValue(undefined),
-    uploadFile: jest
-      .fn()
-      .mockResolvedValue({ secure_url: 'https://x/y', public_id: 'p' }),
+    uploadFile: jest.fn(),
   };
 
   beforeEach(async () => {
@@ -28,40 +21,15 @@ describe('UploadController authorization', () => {
 
   afterEach(() => app.close());
 
-  const post = () =>
-    request(app.getHttpServer())
-      .post('/upload')
-      .attach('file', Buffer.from('data'), 'a.txt');
-
-  it('rejects anonymous callers with 401 without touching storage', async () => {
-    await post().expect(401);
-    expect(uploads.uploadFile).not.toHaveBeenCalled();
-  });
-
-  it('accepts an authenticated user', async () => {
-    await post().set('Authorization', bearer('alice')).expect(201);
-    expect(uploads.uploadFile).toHaveBeenCalledTimes(1);
-  });
-
-  it('charges the upload to the caller, and exempts admins', async () => {
-    await post().set('Authorization', bearer('alice')).expect(201);
-    expect(uploads.uploadFile).toHaveBeenLastCalledWith(expect.anything(), {
-      userId: ALICE,
-      exempt: false,
-    });
-    await post().set('Authorization', bearer('admin')).expect(201);
-    expect(uploads.uploadFile).toHaveBeenLastCalledWith(expect.anything(), {
-      userId: ADMIN,
-      exempt: true,
-    });
-  });
-
-  it('rejects a file over 5 MB with 413 without touching storage', async () => {
-    await request(app.getHttpServer())
+  it('does not expose POST /upload, even to an authenticated user', async () => {
+    await request(app.getHttpServer() as Parameters<typeof request>[0])
       .post('/upload')
       .set('Authorization', bearer('alice'))
-      .attach('file', Buffer.alloc(5 * 1024 * 1024 + 1), 'big.bin')
-      .expect(413);
+      .attach('file', Buffer.from('<html></html>'), {
+        filename: 'x.html',
+        contentType: 'text/html',
+      })
+      .expect(404);
     expect(uploads.uploadFile).not.toHaveBeenCalled();
   });
 
