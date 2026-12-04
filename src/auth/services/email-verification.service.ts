@@ -4,13 +4,17 @@ import {
   InvalidTokenException,
   TokenExpiredException,
 } from '@/shared/exceptions';
-import { AUTH_REPOSITORY, IAuthRepository } from '../repositories';
+import {
+  AUTH_REPOSITORY,
+  IAuthRepository,
+  TokenOwnerEmailChangedError,
+} from '../repositories';
 import { TokenService } from './token.service';
 import { generateToken } from '@/shared/utils/generate-token';
 import { TokenType } from '../dto/auth.dto';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { AppEvents, UserEmailVerifiedEvent } from '@/shared/events';
-import { OnboardingStatus } from '@prisma/client';
+import { isTokenExpired } from './token-expiry';
 
 @Injectable()
 export class EmailVerificationService {
@@ -24,7 +28,7 @@ export class EmailVerificationService {
   ) {}
 
   async sendEmailVerification(email: string) {
-    const user = await this.authRepository.findUserByEmail(email);
+    const user = await this.authRepository.findUserByEmailIgnoringCase(email);
     if (!user) {
       throw new ResourceNotFoundException('User');
     }
@@ -32,16 +36,20 @@ export class EmailVerificationService {
     const { token, expiresAt } = generateToken(24);
     const hashedToken = this.tokenService.hashToken(token);
 
-    await this.authRepository.deleteUserTokensByType(
-      user.id,
-      TokenType.VERIFICATION,
-    );
-    await this.authRepository.createToken({
-      userId: user.id,
-      token: hashedToken,
-      expiresAt,
-      type: TokenType.VERIFICATION,
-    });
+    try {
+      await this.authRepository.replaceUserToken({
+        userId: user.id,
+        token: hashedToken,
+        expiresAt,
+        type: TokenType.VERIFICATION,
+        expectedEmail: user.email,
+      });
+    } catch (error) {
+      if (error instanceof TokenOwnerEmailChangedError) {
+        throw new ResourceNotFoundException('User');
+      }
+      throw error;
+    }
 
     this.eventEmitter.emit('email.verification_requested', {
       userId: user.id,
@@ -64,17 +72,33 @@ export class EmailVerificationService {
       throw new InvalidTokenException('verification token');
     }
 
-    if (verificationToken.expiresAt < new Date()) {
-      await this.authRepository.deleteToken(verificationToken.id);
+    if (isTokenExpired(verificationToken)) {
+      try {
+        await this.authRepository.deleteToken(verificationToken.id);
+      } catch (error) {
+        const kind = error instanceof Error ? error.name : typeof error;
+        this.logger.error(
+          `Failed to delete expired verification token (${kind})`,
+        );
+      }
       throw new TokenExpiredException();
     }
 
-    await this.authRepository.updateUser(verificationToken.userId, {
-      isEmailVerified: true,
-      onboardingStatus: OnboardingStatus.email_verified,
+    const verified = await this.authRepository.transaction(async (tx) => {
+      if (
+        !(await tx.consumeToken(
+          verificationToken.id,
+          verificationToken.user.email,
+        ))
+      ) {
+        return false;
+      }
+      await tx.markEmailVerified(verificationToken.userId);
+      return true;
     });
-
-    await this.authRepository.deleteToken(verificationToken.id);
+    if (!verified) {
+      throw new InvalidTokenException('verification token');
+    }
 
     this.eventEmitter.emit(AppEvents.USER_EMAIL_VERIFIED, {
       userId: verificationToken.user.id,

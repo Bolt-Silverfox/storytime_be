@@ -38,8 +38,8 @@ describeDb('registering an ElevenLabs id (real Postgres)', () => {
     {} as ElevenLabsTTSProvider,
     new VoiceResponseMapper(),
     { getBreaker: () => breaker } as unknown as CircuitBreakerService,
-    {} as UploadService,
     {} as SubscriptionService,
+    {} as UploadService,
   );
   let counter = 0;
   let uploaderId: string;

@@ -49,7 +49,7 @@ export class GoogleStrategy extends PassportStrategy(
         firstName: payload.given_name,
         lastName: payload.family_name,
         picture: payload.picture,
-        emailVerified: payload.email_verified,
+        emailVerified: payload.email_verified === true,
         provider: 'google',
         providerId: payload.sub,
       };

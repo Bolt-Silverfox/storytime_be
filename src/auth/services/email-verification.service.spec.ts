@@ -1,9 +1,12 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { Logger } from '@nestjs/common';
 import { EmailVerificationService } from './email-verification.service';
 import { TokenService } from './token.service';
 import {
   AUTH_REPOSITORY,
   IAuthRepository,
+  IAuthRepositoryTransaction,
+  TokenOwnerEmailChangedError,
   TokenWithUser,
 } from '../repositories';
 import { makeToken, makeUser } from '@/shared/testing/prisma-fixtures';
@@ -25,10 +28,18 @@ jest.mock('@/shared/utils/generate-token', () => ({
 }));
 
 describe('EmailVerificationService', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
   let service: EmailVerificationService;
   let authRepository: jest.Mocked<IAuthRepository>;
   let tokenService: jest.Mocked<TokenService>;
   let eventEmitter: jest.Mocked<EventEmitter2>;
+  let liveTokens: Map<string, Date>;
+  let verifiedUsers: string[];
+  let verifyTx: jest.Mocked<IAuthRepositoryTransaction>;
 
   const mockUser = makeUser({
     passwordHash: 'hashed_password',
@@ -51,13 +62,41 @@ describe('EmailVerificationService', () => {
 
   beforeEach(async () => {
     const mockAuthRepository: Partial<jest.Mocked<IAuthRepository>> = {
-      findUserByEmail: jest.fn(),
+      findUserByEmailIgnoringCase: jest.fn(),
       deleteUserTokensByType: jest.fn(),
       createToken: jest.fn(),
+      replaceUserToken: jest.fn(),
       findTokenByHashedToken: jest.fn(),
       deleteToken: jest.fn(),
       updateUser: jest.fn(),
+      transaction: jest.fn(),
     };
+    liveTokens = new Map([[mockTokenRecord.id, mockTokenRecord.expiresAt]]);
+    verifiedUsers = [];
+    verifyTx = {
+      consumeToken: jest.fn(async (id: string) => {
+        await new Promise((resolve) => setImmediate(resolve));
+        const expiresAt = liveTokens.get(id);
+        if (!expiresAt || expiresAt <= new Date()) return false;
+        liveTokens.delete(id);
+        return true;
+      }),
+      markEmailVerified: jest.fn((userId: string) => {
+        verifiedUsers.push(userId);
+        return Promise.resolve();
+      }),
+    } as unknown as jest.Mocked<IAuthRepositoryTransaction>;
+    mockAuthRepository.transaction!.mockImplementation(async (fn) => {
+      const snapshot = new Map(liveTokens);
+      const verifiedBefore = [...verifiedUsers];
+      try {
+        return await fn(verifyTx);
+      } catch (error) {
+        liveTokens = snapshot;
+        verifiedUsers = verifiedBefore;
+        throw error;
+      }
+    });
 
     const mockTokenService: Partial<jest.Mocked<TokenService>> = {
       hashToken: jest.fn().mockReturnValue('hashed-token'),
@@ -85,30 +124,27 @@ describe('EmailVerificationService', () => {
   describe('sendEmailVerification', () => {
     it('should send verification email successfully', async () => {
       // Arrange
-      authRepository.findUserByEmail.mockResolvedValue(mockUser);
-      authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
-      authRepository.createToken.mockResolvedValue(makeToken());
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
 
       // Act
       const result = await service.sendEmailVerification('test@example.com');
 
       // Assert
       expect(result).toEqual({ message: 'Verification email sent' });
-      expect(authRepository.findUserByEmail).toHaveBeenCalledWith(
+      expect(authRepository.findUserByEmailIgnoringCase).toHaveBeenCalledWith(
         'test@example.com',
       );
-      expect(authRepository.deleteUserTokensByType).toHaveBeenCalledWith(
-        'user-1',
-        TokenType.VERIFICATION,
-      );
+      expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
       expect(tokenService.hashToken).toHaveBeenCalledWith(
         'raw-verification-token',
       );
-      expect(authRepository.createToken).toHaveBeenCalledWith({
+      expect(authRepository.replaceUserToken).toHaveBeenCalledWith({
         userId: 'user-1',
         token: 'hashed-token',
         expiresAt: expect.any(Date),
         type: TokenType.VERIFICATION,
+        expectedEmail: 'test@example.com',
       });
       expect(eventEmitter.emit).toHaveBeenCalledWith(
         'email.verification_requested',
@@ -122,7 +158,7 @@ describe('EmailVerificationService', () => {
 
     it('should throw ResourceNotFoundException when user is not found', async () => {
       // Arrange
-      authRepository.findUserByEmail.mockResolvedValue(null);
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
 
       // Act & Assert
       await expect(
@@ -130,24 +166,29 @@ describe('EmailVerificationService', () => {
       ).rejects.toThrow(ResourceNotFoundException);
     });
 
-    it('should delete existing verification tokens before creating new one', async () => {
-      // Arrange
-      const callOrder: string[] = [];
-      authRepository.findUserByEmail.mockResolvedValue(mockUser);
-      authRepository.deleteUserTokensByType.mockImplementation(() => {
-        callOrder.push('deleteTokens');
-        return Promise.resolve();
-      });
-      authRepository.createToken.mockImplementation(() => {
-        callOrder.push('createToken');
-        return Promise.resolve(makeToken());
-      });
+    it('answers like an unknown email, and sends nothing, when the account moved to another email before the code was stored', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
+      authRepository.replaceUserToken.mockRejectedValue(
+        new TokenOwnerEmailChangedError(),
+      );
 
-      // Act
-      await service.sendEmailVerification('test@example.com');
+      await expect(
+        service.sendEmailVerification('test@example.com'),
+      ).rejects.toBeInstanceOf(ResourceNotFoundException);
 
-      // Assert
-      expect(callOrder).toEqual(['deleteTokens', 'createToken']);
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('keeps the previous verification token when its replacement cannot be stored, and sends nothing', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
+      authRepository.replaceUserToken.mockRejectedValue(new Error('db down'));
+
+      await expect(
+        service.sendEmailVerification('test@example.com'),
+      ).rejects.toThrow('db down');
+
+      expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
     });
   });
 
@@ -170,11 +211,107 @@ describe('EmailVerificationService', () => {
         'hashed-token',
         TokenType.VERIFICATION,
       );
-      expect(authRepository.updateUser).toHaveBeenCalledWith('user-1', {
-        isEmailVerified: true,
-        onboardingStatus: 'email_verified',
-      });
-      expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
+      expect(verifiedUsers).toEqual(['user-1']);
+      expect(liveTokens.has('token-1')).toBe(false);
+      expect(authRepository.updateUser).not.toHaveBeenCalled();
+    });
+
+    it('claims the token before marking the email verified, in one transaction', async () => {
+      authRepository.findTokenByHashedToken.mockResolvedValue(mockTokenRecord);
+
+      await service.verifyEmail('raw-verification-token');
+
+      expect(authRepository.transaction).toHaveBeenCalledTimes(1);
+      expect(verifyTx.consumeToken.mock.invocationCallOrder[0]).toBeLessThan(
+        verifyTx.markEmailVerified.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('claims the code for the email its owner held when the code was read', async () => {
+      authRepository.findTokenByHashedToken.mockResolvedValue(mockTokenRecord);
+
+      await service.verifyEmail('raw-verification-token');
+
+      expect(verifyTx.consumeToken).toHaveBeenCalledWith(
+        'token-1',
+        'test@example.com',
+      );
+    });
+
+    it('verifies nothing and emits nothing when the owner moved to another email before the claim', async () => {
+      authRepository.findTokenByHashedToken.mockResolvedValue(mockTokenRecord);
+      verifyTx.consumeToken.mockImplementation((_id, expectedEmail) =>
+        Promise.resolve(expectedEmail === 'moved@example.com'),
+      );
+
+      await expect(
+        service.verifyEmail('raw-verification-token'),
+      ).rejects.toBeInstanceOf(InvalidTokenException);
+
+      expect(verifiedUsers).toEqual([]);
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('verifies once and emits once when the same token is presented concurrently', async () => {
+      authRepository.findTokenByHashedToken.mockResolvedValue(mockTokenRecord);
+
+      const results = await Promise.allSettled([
+        service.verifyEmail('raw-verification-token'),
+        service.verifyEmail('raw-verification-token'),
+      ]);
+
+      expect(results.map((r) => r.status).sort()).toEqual([
+        'fulfilled',
+        'rejected',
+      ]);
+      const rejected = results.find(
+        (r): r is PromiseRejectedResult => r.status === 'rejected',
+      )!;
+      expect(rejected.reason).toBeInstanceOf(InvalidTokenException);
+      expect(verifiedUsers).toEqual(['user-1']);
+      expect(
+        eventEmitter.emit.mock.calls.filter(
+          ([event]) => event === AppEvents.USER_EMAIL_VERIFIED,
+        ),
+      ).toHaveLength(1);
+    });
+
+    it('keeps the token and emits nothing when marking the email verified fails', async () => {
+      authRepository.findTokenByHashedToken.mockResolvedValue(mockTokenRecord);
+      verifyTx.markEmailVerified.mockRejectedValueOnce(
+        new Error('db unavailable'),
+      );
+
+      await expect(
+        service.verifyEmail('raw-verification-token'),
+      ).rejects.toThrow('db unavailable');
+
+      expect(liveTokens.has('token-1')).toBe(true);
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+      await expect(
+        service.verifyEmail('raw-verification-token'),
+      ).resolves.toEqual({ message: 'Email verified successfully' });
+    });
+
+    it('rejects a token at its exact expiry instant', async () => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+      try {
+        const now = new Date('2026-06-01T00:00:00Z');
+        jest.setSystemTime(now);
+        authRepository.findTokenByHashedToken.mockResolvedValue({
+          ...mockTokenRecord,
+          expiresAt: now,
+        });
+        liveTokens.set(mockTokenRecord.id, now);
+
+        await expect(
+          service.verifyEmail('raw-verification-token'),
+        ).rejects.toThrow(TokenExpiredException);
+        expect(verifiedUsers).toEqual([]);
+        expect(eventEmitter.emit).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     it('should emit USER_EMAIL_VERIFIED event on success', async () => {
@@ -237,6 +374,31 @@ describe('EmailVerificationService', () => {
         TokenExpiredException,
       );
       expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
+    });
+
+    it('still answers TokenExpiredException when deleting the expired token fails, logging the failure by class only', async () => {
+      const errorSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      authRepository.findTokenByHashedToken.mockResolvedValue({
+        ...mockTokenRecord,
+        expiresAt: new Date('2020-01-01'),
+      });
+      authRepository.deleteToken.mockRejectedValue(
+        new Error(`db down for ${mockTokenRecord.user.email}`),
+      );
+
+      await expect(service.verifyEmail('expired-token')).rejects.toThrow(
+        TokenExpiredException,
+      );
+
+      expect(errorSpy).toHaveBeenCalledWith(
+        'Failed to delete expired verification token (Error)',
+      );
+      expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(
+        mockTokenRecord.user.email,
+      );
+      errorSpy.mockRestore();
     });
   });
 });

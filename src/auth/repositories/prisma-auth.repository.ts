@@ -1,5 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import {
+  accountIdsWithEmail,
+  holdsEmail,
+  TokenOwnerEmailChangedError,
+  withEmailIdentity,
+} from '../../prisma/email-identity';
 import type {
   User,
   Profile,
@@ -9,6 +15,8 @@ import type {
   LearningExpectation,
   UserIP,
 } from '@prisma/client';
+import { OnboardingStatus, Prisma } from '@prisma/client';
+import { isTokenExpired } from '../services/token-expiry';
 import { TokenType } from '../dto/auth.dto';
 import {
   IAuthRepository,
@@ -31,17 +39,44 @@ export class PrismaAuthRepository implements IAuthRepository {
     return this.prisma.user.findUnique({ where: { email } });
   }
 
+  async findUserByEmailIgnoringCase(email: string): Promise<User | null> {
+    return this.selectAccountByEmail(this.prisma, email);
+  }
+
+  private async selectAccountByEmail(
+    client: Prisma.TransactionClient,
+    email: string,
+  ): Promise<User | null> {
+    const ids = await accountIdsWithEmail(client, email);
+    if (ids.length === 0) return null;
+    const loaded = await client.user.findMany({
+      where: { id: { in: ids } },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    const matches = loaded.filter((user) => holdsEmail(user.email, email));
+    const lowercase = email.toLowerCase();
+    return (
+      matches.find((user) => user.email === email) ??
+      matches.find((user) => user.email === lowercase) ??
+      matches[0] ??
+      null
+    );
+  }
+
   async findUserByEmailWithRelations(
     email: string,
   ): Promise<UserWithProfileAvatarAndKidCount | null> {
-    return this.prisma.user.findUnique({
-      where: { email },
+    const account = await this.findUserByEmailIgnoringCase(email);
+    if (!account) return null;
+    const loaded = await this.prisma.user.findUnique({
+      where: { id: account.id },
       include: {
         profile: true,
         avatar: true,
         _count: { select: { kids: true } },
       },
     });
+    return loaded && holdsEmail(loaded.email, email) ? loaded : null;
   }
 
   async findUserById(id: string): Promise<User | null> {
@@ -103,10 +138,12 @@ export class PrismaAuthRepository implements IAuthRepository {
     isEmailVerified?: boolean;
     profile?: { create: { country: string } };
   }): Promise<UserWithProfileAndAvatar> {
-    return this.prisma.user.create({
-      data: data as Parameters<typeof this.prisma.user.create>[0]['data'],
-      include: { profile: true, avatar: true },
-    });
+    return withEmailIdentity(this.prisma, data.email, null, (tx) =>
+      tx.user.create({
+        data: data as Parameters<typeof tx.user.create>[0]['data'],
+        include: { profile: true, avatar: true },
+      }),
+    );
   }
 
   async updateUser(
@@ -187,21 +224,53 @@ export class PrismaAuthRepository implements IAuthRepository {
   async linkGoogleAccountIfUnset(
     userId: string,
     googleId: string,
+    options: { verifiedEmail?: string } = {},
   ): Promise<{ count: number }> {
-    return this.prisma.user.updateMany({
-      where: { id: userId, googleId: null, isDeleted: false },
-      data: { googleId },
-    });
+    return this.linkProviderIfUnset(
+      userId,
+      { googleId: null },
+      { googleId },
+      options.verifiedEmail,
+    );
   }
 
   async linkAppleAccountIfUnset(
     userId: string,
     appleId: string,
+    options: { verifiedEmail?: string } = {},
   ): Promise<{ count: number }> {
-    return this.prisma.user.updateMany({
-      where: { id: userId, appleId: null, isDeleted: false },
-      data: { appleId },
-    });
+    return this.linkProviderIfUnset(
+      userId,
+      { appleId: null },
+      { appleId },
+      options.verifiedEmail,
+    );
+  }
+
+  private linkProviderIfUnset(
+    userId: string,
+    unset: { googleId: null } | { appleId: null },
+    subject: { googleId: string } | { appleId: string },
+    verifiedEmail: string | undefined,
+  ): Promise<{ count: number }> {
+    const where = { id: userId, isDeleted: false, ...unset };
+    if (verifiedEmail === undefined) {
+      return this.prisma.user.updateMany({ where, data: subject });
+    }
+    return this.prisma.$transaction(
+      async (tx) => {
+        const owner = await tx.$queryRaw<{ id: string }[]>`
+          SELECT id FROM users
+          WHERE id = ${userId} AND lower(email) = lower(${verifiedEmail})
+          FOR UPDATE`;
+        if (owner.length === 0) return { count: 0 };
+        return tx.user.updateMany({
+          where,
+          data: { ...subject, isEmailVerified: true },
+        });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 
   // ==================== Session Operations ====================
@@ -282,14 +351,57 @@ export class PrismaAuthRepository implements IAuthRepository {
     });
   }
 
+  findTokenById(id: string): Promise<Token | null> {
+    return this.prisma.token.findUnique({ where: { id } });
+  }
+
+  async findTokensByUserEmail(
+    email: string,
+    type: TokenType,
+  ): Promise<Token[]> {
+    const user = await this.findUserByEmailIgnoringCase(email);
+    if (!user) return [];
+    const tokens = await this.prisma.token.findMany({
+      where: { type, userId: user.id },
+    });
+    if (tokens.length === 0) return tokens;
+    const holders = await accountIdsWithEmail(this.prisma, email);
+    return holders.includes(user.id) ? tokens : [];
+  }
+
   async deleteToken(id: string): Promise<void> {
-    await this.prisma.token.delete({ where: { id } });
+    await this.prisma.token.deleteMany({ where: { id } });
   }
 
   async deleteUserTokensByType(userId: string, type: TokenType): Promise<void> {
     await this.prisma.token.deleteMany({
       where: { userId, type },
     });
+  }
+
+  async replaceUserToken(data: {
+    id?: string;
+    userId: string;
+    token: string;
+    expiresAt: Date;
+    type: TokenType;
+    expectedEmail?: string;
+  }): Promise<Token> {
+    const { expectedEmail, ...tokenData } = data;
+    return this.prisma.$transaction(
+      async (tx) => {
+        const [owner] = await tx.$queryRaw<{ email: string }[]>`
+          SELECT email FROM users WHERE id = ${data.userId} FOR UPDATE`;
+        if (owner && !holdsEmail(owner.email, expectedEmail)) {
+          throw new TokenOwnerEmailChangedError();
+        }
+        await tx.token.deleteMany({
+          where: { userId: data.userId, type: data.type },
+        });
+        return tx.token.create({ data: tokenData });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 
   // ==================== Security / IP Tracking Operations ====================
@@ -373,6 +485,10 @@ export class PrismaAuthRepository implements IAuthRepository {
     return this.prisma.avatar.findFirst({ where: { url } });
   }
 
+  findAvatarByName(name: string): Promise<Avatar | null> {
+    return this.prisma.avatar.findUnique({ where: { name } });
+  }
+
   async createAvatar(data: {
     url: string;
     name: string;
@@ -423,37 +539,70 @@ export class PrismaAuthRepository implements IAuthRepository {
   async transaction<T>(
     fn: (tx: IAuthRepositoryTransaction) => Promise<T>,
   ): Promise<T> {
-    return this.prisma.$transaction(async (prisma) => {
-      const tx: IAuthRepositoryTransaction = {
-        updateUser: async (id, data) => {
-          return prisma.user.update({ where: { id }, data });
-        },
-        deleteOtherSessions: async (userId, exceptSessionId) => {
-          await prisma.session.deleteMany({
-            where: {
-              userId,
-              id: { not: exceptSessionId },
-            },
-          });
-        },
-        findActiveUserLinkedProviderFields: async (userId) => {
-          return prisma.user.findUnique({
-            where: { id: userId, isDeleted: false },
-            select: {
-              googleId: true,
-              appleId: true,
-              hasLocalPassword: true,
-            },
-          });
-        },
-        unlinkProviderField: async (userId, field) => {
-          await prisma.user.update({
-            where: { id: userId },
-            data: { [field]: null },
-          });
-        },
-      };
-      return fn(tx);
-    });
+    return this.prisma.$transaction(
+      async (prisma) => {
+        const tx: IAuthRepositoryTransaction = {
+          consumeToken: async (id, expectedEmail) => {
+            const [owner] = await prisma.$queryRaw<{ email: string }[]>`
+            SELECT users.email FROM users JOIN tokens ON tokens."userId" = users.id
+            WHERE tokens.id = ${id} FOR UPDATE OF users`;
+            if (owner && !holdsEmail(owner.email, expectedEmail)) return false;
+            const [locked] = await prisma.$queryRaw<{ expiresAt: Date }[]>`
+            SELECT "expiresAt" FROM "tokens" WHERE "id" = ${id} FOR UPDATE`;
+            if (!locked || isTokenExpired(locked)) return false;
+            const { count } = await prisma.token.deleteMany({ where: { id } });
+            return count > 0;
+          },
+          updateUser: async (id, data) => {
+            return prisma.user.update({ where: { id }, data });
+          },
+          markEmailVerified: async (userId) => {
+            const current = await prisma.user.findUnique({
+              where: { id: userId },
+              select: { onboardingStatus: true },
+            });
+            await prisma.user.update({
+              where: { id: userId },
+              data: {
+                isEmailVerified: true,
+                ...(current?.onboardingStatus ===
+                  OnboardingStatus.account_created && {
+                  onboardingStatus: OnboardingStatus.email_verified,
+                }),
+              },
+            });
+          },
+          deleteAllUserSessions: async (userId) => {
+            await prisma.session.deleteMany({ where: { userId } });
+          },
+          deleteOtherSessions: async (userId, exceptSessionId) => {
+            await prisma.session.deleteMany({
+              where: {
+                userId,
+                id: { not: exceptSessionId },
+              },
+            });
+          },
+          findActiveUserLinkedProviderFields: async (userId) => {
+            return prisma.user.findUnique({
+              where: { id: userId, isDeleted: false },
+              select: {
+                googleId: true,
+                appleId: true,
+                hasLocalPassword: true,
+              },
+            });
+          },
+          unlinkProviderField: async (userId, field) => {
+            await prisma.user.update({
+              where: { id: userId },
+              data: { [field]: null },
+            });
+          },
+        };
+        return fn(tx);
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 }
