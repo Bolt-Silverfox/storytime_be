@@ -3,6 +3,8 @@ import {
   NotFoundException,
   UnauthorizedException,
   BadRequestException,
+  Logger,
+  HttpException,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -21,11 +23,11 @@ import {
 } from '@/shared/testing/prisma-fixtures';
 import { TokenType } from '../dto/auth.dto';
 import { AppEvents } from '@/shared/events';
-import { Role, OnboardingStatus } from '@prisma/client';
-import { HttpException, Logger } from '@nestjs/common';
-import { createHash } from 'crypto';
+import { Role, OnboardingStatus, Prisma } from '@prisma/client';
 import { RedisService } from '@/redis/redis.service';
 import { FakeRedisClient, FakeReply } from '@/shared/testing/fake-redis';
+import { READ_MISSES } from './reset-attempt-counter';
+import { TokenOwnerEmailChangedError } from '../repositories';
 
 jest.mock('bcryptjs', () => ({
   compare: jest.fn(),
@@ -35,11 +37,30 @@ jest.mock('bcryptjs', () => ({
 import * as bcrypt from 'bcryptjs';
 
 jest.mock('@/shared/utils/generate-token', () => ({
-  generateToken: jest.fn().mockReturnValue({
+  generateResetCode: jest.fn().mockReturnValue({
     token: 'raw-reset-token',
     expiresAt: new Date('2026-03-01T00:00:00Z'),
   }),
 }));
+
+import { generateResetCode } from '@/shared/utils/generate-token';
+
+const expectHttpRejection = async (
+  promise: Promise<unknown>,
+  type: new (...args: never[]) => HttpException,
+  status: number,
+  message: string,
+) => {
+  const error = await promise.then(
+    () => {
+      throw new Error('expected a rejection');
+    },
+    (e: unknown) => e,
+  );
+  expect(error).toBeInstanceOf(type);
+  expect((error as HttpException).getStatus()).toBe(status);
+  expect((error as HttpException).message).toBe(message);
+};
 
 describe('PasswordService', () => {
   afterEach(() => {
@@ -51,7 +72,7 @@ describe('PasswordService', () => {
   let authRepository: jest.Mocked<IAuthRepository>;
   let tokenService: jest.Mocked<TokenService>;
   let eventEmitter: jest.Mocked<EventEmitter2>;
-  let redis: FakeRedisClient;
+  let fakeRedis: FakeRedisClient;
   let resetTx: jest.Mocked<IAuthRepositoryTransaction>;
 
   const mockUser = makeUser({
@@ -71,6 +92,12 @@ describe('PasswordService', () => {
     }),
     user: mockUser,
   };
+  const liveResetCode = (overrides: Parameters<typeof makeToken>[0] = {}) =>
+    makeToken({
+      type: TokenType.PASSWORD_RESET,
+      expiresAt: mockResetToken.expiresAt,
+      ...overrides,
+    });
 
   beforeEach(async () => {
     // Default bcrypt mocks (can be overridden per-test)
@@ -83,7 +110,10 @@ describe('PasswordService', () => {
       findUserById: jest.fn(),
       deleteUserTokensByType: jest.fn(),
       createToken: jest.fn(),
+      replaceUserToken: jest.fn(),
       findTokenByHashedToken: jest.fn(),
+      findTokenById: jest.fn(),
+      findTokensByUserEmail: jest.fn().mockResolvedValue([]),
       deleteToken: jest.fn(),
       updateUser: jest.fn(),
       deleteAllUserSessions: jest.fn(),
@@ -108,15 +138,16 @@ describe('PasswordService', () => {
     mockAuthRepository.transaction!.mockImplementation((fn) => fn(resetTx));
 
     const mockTokenService: Partial<jest.Mocked<TokenService>> = {
-      hashToken: jest.fn().mockReturnValue('hashed-reset-token'),
+      hashResetCode: jest.fn().mockReturnValue('hashed-reset-token'),
+      hashToken: jest.fn().mockReturnValue('unkeyed-hash-must-not-be-used'),
     };
 
     const mockEventEmitter: Partial<jest.Mocked<EventEmitter2>> = {
       emit: jest.fn(),
     };
 
-    redis = new FakeRedisClient();
-    const mockRedis = { client: redis };
+    fakeRedis = new FakeRedisClient();
+    const mockRedis = { client: fakeRedis };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -140,12 +171,12 @@ describe('PasswordService', () => {
         ...mockUser,
         email: 'Test@Example.com',
       });
-      authRepository.createToken.mockResolvedValue(makeToken());
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
 
       await expect(
         service.requestPasswordReset({ email: 'test@example.com' }),
       ).resolves.toEqual({ message: 'Password reset token sent' });
-      expect(authRepository.createToken).toHaveBeenCalledWith(
+      expect(authRepository.replaceUserToken).toHaveBeenCalledWith(
         expect.objectContaining({ userId: mockUser.id }),
       );
     });
@@ -154,7 +185,7 @@ describe('PasswordService', () => {
       // Arrange
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
       authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
-      authRepository.createToken.mockResolvedValue(makeToken());
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
 
       // Act
       const result = await service.requestPasswordReset({
@@ -166,15 +197,14 @@ describe('PasswordService', () => {
       expect(authRepository.findUserByEmailIgnoringCase).toHaveBeenCalledWith(
         'test@example.com',
       );
-      expect(authRepository.deleteUserTokensByType).toHaveBeenCalledWith(
-        'user-1',
-        TokenType.PASSWORD_RESET,
-      );
-      expect(authRepository.createToken).toHaveBeenCalledWith({
+      expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
+      expect(authRepository.replaceUserToken).toHaveBeenCalledWith({
+        id: expect.any(String),
         userId: 'user-1',
         token: 'hashed-reset-token',
         expiresAt: expect.any(Date),
         type: TokenType.PASSWORD_RESET,
+        expectedEmail: 'test@example.com',
       });
       expect(eventEmitter.emit).toHaveBeenCalledWith(
         'password.reset_requested',
@@ -186,14 +216,617 @@ describe('PasswordService', () => {
       );
     });
 
-    it('should throw NotFoundException when user is not found', async () => {
-      // Arrange
+    describe('code issuance', () => {
+      beforeEach(() => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
+        authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
+        authRepository.replaceUserToken.mockResolvedValue(makeToken());
+      });
+
+      const uniqueViolation = () =>
+        new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+          code: 'P2002',
+          clientVersion: 'test',
+        });
+
+      it.each([
+        ['repeated hash collisions', uniqueViolation],
+        [
+          'a foreign-key failure',
+          () =>
+            new Prisma.PrismaClientKnownRequestError('Foreign key failed', {
+              code: 'P2003',
+              clientVersion: 'test',
+            }),
+        ],
+        [
+          'an unknown commit outcome',
+          () => new Error('Connection terminated unexpectedly'),
+        ],
+      ])(
+        'answers a known email whose code cannot be stored after %s exactly like an unknown email, logging only the error class',
+        async (_cause, failure) => {
+          const errorSpy = jest
+            .spyOn(Logger.prototype, 'error')
+            .mockImplementation(() => undefined);
+          authRepository.findUserByEmailIgnoringCase.mockResolvedValueOnce(
+            null,
+          );
+          const unknown = await service.requestPasswordReset({
+            email: 'ghost@example.com',
+          });
+          authRepository.replaceUserToken.mockRejectedValue(failure());
+
+          const known = await service
+            .requestPasswordReset({ email: 'test@example.com' })
+            .catch((error: unknown) => error);
+
+          expect(known).toEqual(unknown);
+          expect(eventEmitter.emit).not.toHaveBeenCalledWith(
+            'password.reset_requested',
+            expect.anything(),
+          );
+          const logged = errorSpy.mock.calls.map(([line]) => String(line));
+          expect(logged).toContainEqual(
+            expect.stringMatching(/^Failed to store reset code \(\w+\)$/),
+          );
+          expect(logged.join('\n')).not.toContain('test@example.com');
+        },
+      );
+
+      it('issues the code for the email it is delivered to, as the account holds it', async () => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
+          ...mockUser,
+          email: 'Test@Example.com',
+        });
+
+        await service.requestPasswordReset({ email: 'test@example.com' });
+
+        expect(authRepository.replaceUserToken).toHaveBeenCalledWith(
+          expect.objectContaining({ expectedEmail: 'Test@Example.com' }),
+        );
+        expect(eventEmitter.emit).toHaveBeenCalledWith(
+          'password.reset_requested',
+          expect.objectContaining({ email: 'Test@Example.com' }),
+        );
+      });
+
+      it('emails nothing when the account moved to another email before the code was stored', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        authRepository.replaceUserToken.mockRejectedValue(
+          new TokenOwnerEmailChangedError(),
+        );
+
+        await expect(
+          service.requestPasswordReset({ email: 'test@example.com' }),
+        ).resolves.toEqual({ message: 'Password reset token sent' });
+
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(1);
+        expect(eventEmitter.emit).not.toHaveBeenCalledWith(
+          'password.reset_requested',
+          expect.anything(),
+        );
+      });
+
+      it('refunds the issuance slot when no code was stored because the account moved to another email', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        authRepository.replaceUserToken.mockRejectedValueOnce(
+          new TokenOwnerEmailChangedError(),
+        );
+
+        await service.requestPasswordReset({ email: 'test@example.com' });
+        expect(fakeRedis.counts()).toEqual([0]);
+
+        await service.requestPasswordReset({ email: 'test@example.com' });
+        expect(fakeRedis.counts()).toEqual([1]);
+      });
+
+      it('emails an 8-digit code', async () => {
+        const actual = jest.requireActual<
+          typeof import('@/shared/utils/generate-token')
+        >('@/shared/utils/generate-token');
+        (generateResetCode as jest.Mock).mockImplementationOnce(
+          actual.generateResetCode,
+        );
+
+        await service.requestPasswordReset({ email: 'test@example.com' });
+
+        const [, payload] = eventEmitter.emit.mock.calls.find(
+          ([name]) => name === 'password.reset_requested',
+        ) as [string, { resetToken: string }];
+        expect(payload.resetToken).toMatch(/^\d{8}$/);
+      });
+
+      it('draws a new code when the stored hash collides with another token', async () => {
+        (generateResetCode as jest.Mock)
+          .mockReturnValueOnce({ token: 'code-a', expiresAt: new Date() })
+          .mockReturnValueOnce({ token: 'code-b', expiresAt: new Date() });
+        tokenService.hashResetCode.mockImplementation((t) => `h:${t}`);
+        authRepository.replaceUserToken
+          .mockRejectedValueOnce(uniqueViolation())
+          .mockResolvedValueOnce(makeToken());
+
+        await expect(
+          service.requestPasswordReset({ email: 'test@example.com' }),
+        ).resolves.toEqual({ message: 'Password reset token sent' });
+
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(2);
+        expect(authRepository.replaceUserToken).toHaveBeenLastCalledWith(
+          expect.objectContaining({ token: 'h:code-b' }),
+        );
+        expect(eventEmitter.emit).toHaveBeenCalledWith(
+          'password.reset_requested',
+          expect.objectContaining({ resetToken: 'code-b' }),
+        );
+      });
+
+      it('never emails a code whose token failed to persist', async () => {
+        (generateResetCode as jest.Mock)
+          .mockReturnValueOnce({ token: 'code-a', expiresAt: new Date() })
+          .mockReturnValueOnce({ token: 'code-b', expiresAt: new Date() });
+        authRepository.replaceUserToken
+          .mockRejectedValueOnce(uniqueViolation())
+          .mockResolvedValueOnce(makeToken());
+
+        await service.requestPasswordReset({ email: 'test@example.com' });
+
+        expect(eventEmitter.emit).not.toHaveBeenCalledWith(
+          'password.reset_requested',
+          expect.objectContaining({ resetToken: 'code-a' }),
+        );
+      });
+
+      it('gives up after repeated collisions without emailing a code', async () => {
+        authRepository.replaceUserToken.mockRejectedValue(uniqueViolation());
+
+        await expect(
+          service.requestPasswordReset({ email: 'test@example.com' }),
+        ).resolves.toEqual({ message: 'Password reset token sent' });
+
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(5);
+        expect(eventEmitter.emit).not.toHaveBeenCalledWith(
+          'password.reset_requested',
+          expect.anything(),
+        );
+      });
+
+      it('does not retry unrelated persistence errors', async () => {
+        authRepository.replaceUserToken.mockRejectedValue(new Error('db down'));
+
+        await expect(
+          service.requestPasswordReset({ email: 'test@example.com' }),
+        ).resolves.toEqual({ message: 'Password reset token sent' });
+
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(1);
+      });
+
+      it('keeps the previous code when its replacement cannot be stored, and sends nothing', async () => {
+        authRepository.replaceUserToken.mockRejectedValue(new Error('db down'));
+
+        await expect(
+          service.requestPasswordReset({ email: 'test@example.com' }),
+        ).resolves.toEqual({ message: 'Password reset token sent' });
+
+        expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
+        expect(authRepository.deleteToken).not.toHaveBeenCalled();
+        expect(eventEmitter.emit).not.toHaveBeenCalledWith(
+          'password.reset_requested',
+          expect.anything(),
+        );
+      });
+
+      it('does not retry Prisma errors other than a unique violation', async () => {
+        authRepository.replaceUserToken.mockRejectedValue(
+          new Prisma.PrismaClientKnownRequestError('Foreign key failed', {
+            code: 'P2003',
+            clientVersion: 'test',
+          }),
+        );
+
+        await expect(
+          service.requestPasswordReset({ email: 'test@example.com' }),
+        ).resolves.toEqual({ message: 'Password reset token sent' });
+
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    describe('issuance cap', () => {
+      const request = (email = 'test@example.com') =>
+        service.requestPasswordReset({ email });
+
+      beforeEach(() => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
+        authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
+        authRepository.replaceUserToken.mockResolvedValue(makeToken());
+      });
+
+      it('issues at most 5 codes per email per hour', async () => {
+        for (let i = 0; i < 8; i++) await request();
+
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(5);
+        expect(eventEmitter.emit).toHaveBeenCalledTimes(5);
+      });
+
+      const waitUntil = async (condition: () => boolean) => {
+        for (let i = 0; i < 100 && !condition(); i++) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        expect(condition()).toBe(true);
+      };
+      const writeConflict = () =>
+        new Prisma.PrismaClientKnownRequestError('Write conflict', {
+          code: 'P2034',
+          clientVersion: 'test',
+        });
+      const resetCodeEmails = () =>
+        eventEmitter.emit.mock.calls.filter(
+          ([event]) => event === 'password.reset_requested',
+        );
+
+      it('keeps the issuance budget when storing the code fails before commit, so the owner still gets a code', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        for (let i = 0; i < 5; i++) {
+          authRepository.replaceUserToken.mockRejectedValueOnce(
+            writeConflict(),
+          );
+        }
+        for (let i = 0; i < 5; i++) {
+          await expect(request()).resolves.toEqual({
+            message: 'Password reset token sent',
+          });
+        }
+        expect(resetCodeEmails()).toHaveLength(0);
+
+        await expect(request()).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
+
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(6);
+        expect(resetCodeEmails()).toHaveLength(1);
+        expect(fakeRedis.counts()).toEqual([1]);
+      });
+
+      it('keeps the issuance budget when the account lookup fails', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        for (let i = 0; i < 5; i++) {
+          authRepository.findUserByEmailIgnoringCase.mockRejectedValueOnce(
+            new Error('db down'),
+          );
+        }
+        for (let i = 0; i < 5; i++) {
+          await expect(request()).rejects.toThrow('db down');
+        }
+
+        await request();
+
+        expect(resetCodeEmails()).toHaveLength(1);
+        expect(fakeRedis.counts()).toEqual([1]);
+      });
+
+      it('spends the issuance budget when the outcome of storing the code stays unknown', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        authRepository.findTokenById.mockRejectedValue(
+          new Error('Connection terminated unexpectedly'),
+        );
+        for (let i = 0; i < 5; i++) {
+          authRepository.replaceUserToken.mockRejectedValueOnce(
+            new Error('Connection terminated unexpectedly'),
+          );
+        }
+        for (let i = 0; i < 5; i++) {
+          await expect(request()).resolves.toEqual({
+            message: 'Password reset token sent',
+          });
+        }
+
+        await expect(request()).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
+
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(5);
+        expect(resetCodeEmails()).toHaveLength(0);
+        expect(fakeRedis.counts()).toEqual([5]);
+      });
+
+      it('emails the code when its store lost the acknowledgement but the row committed', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        (generateResetCode as jest.Mock).mockReturnValueOnce({
+          token: 'code-acked-late',
+          expiresAt: new Date(Date.now() + 3_600_000),
+        });
+        tokenService.hashResetCode.mockImplementation((t) => `h:${t}`);
+        authRepository.replaceUserToken.mockRejectedValueOnce(
+          new Error('Connection terminated unexpectedly'),
+        );
+        authRepository.findTokenById.mockImplementation((id: string) =>
+          Promise.resolve({
+            ...mockResetToken,
+            id,
+            userId: mockUser.id,
+            token: 'h:code-acked-late',
+          }),
+        );
+
+        await expect(request()).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
+
+        const [stored] = authRepository.replaceUserToken.mock.calls[0] as [
+          { id: string },
+        ];
+        expect(stored.id).toEqual(expect.any(String));
+        expect(authRepository.findTokenById).toHaveBeenCalledWith(stored.id);
+        expect(resetCodeEmails()).toEqual([
+          [
+            'password.reset_requested',
+            expect.objectContaining({ resetToken: 'code-acked-late' }),
+          ],
+        ]);
+        expect(fakeRedis.counts()).toEqual([1]);
+      });
+
+      it('keeps the slot spent and emails nothing when a lost-acknowledgement code was already replaced by a concurrent request', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        authRepository.replaceUserToken.mockRejectedValueOnce(
+          new Error('Connection terminated unexpectedly'),
+        );
+        authRepository.findTokenById.mockResolvedValue(null);
+        authRepository.findTokenByHashedToken.mockResolvedValue({
+          ...mockResetToken,
+          id: 'concurrent-replacement',
+          userId: mockUser.id,
+        });
+
+        await expect(request()).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
+
+        expect(resetCodeEmails()).toHaveLength(0);
+        expect(fakeRedis.counts()).toEqual([1]);
+      });
+
+      it('still answers generically when the budget cannot be released after a storage failure', async () => {
+        const errorSpy = jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        authRepository.replaceUserToken.mockRejectedValueOnce(writeConflict());
+        fakeRedis.writeReply = 'down';
+
+        await expect(request()).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
+
+        expect(fakeRedis.counts()).toEqual([1]);
+        expect(errorSpy).toHaveBeenCalledWith(
+          'Failed to release reset issuance (Error)',
+        );
+        expect(errorSpy).toHaveBeenCalledWith(
+          'Failed to store reset code (P2034)',
+        );
+      });
+
+      it('answers over the cap exactly like a successful request', async () => {
+        for (let i = 0; i < 5; i++) await request();
+
+        await expect(request()).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
+      });
+
+      it('does not reveal whether the email exists once over the cap', async () => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
+        for (let i = 0; i < 5; i++) {
+          await expect(request('ghost@example.com')).resolves.toEqual({
+            message: 'Password reset token sent',
+          });
+        }
+
+        authRepository.findUserByEmailIgnoringCase.mockClear();
+
+        await expect(request('ghost@example.com')).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
+
+        expect(
+          authRepository.findUserByEmailIgnoringCase,
+        ).not.toHaveBeenCalled();
+      });
+
+      it('shares one counter across email casing and whitespace', async () => {
+        for (const e of ['a@example.com', 'A@Example.com', ' a@example.com ']) {
+          await request(e);
+        }
+
+        expect(fakeRedis.counts()).toEqual([3]);
+      });
+
+      it('counts each email separately and sets a TTL with the first request', async () => {
+        await request('one@example.com');
+        await request('two@example.com');
+
+        expect(fakeRedis.counts()).toEqual([1, 1]);
+        expect(fakeRedis.liveTtls()).toEqual([3_600_000, 3_600_000]);
+      });
+
+      it.each([
+        ['unreachable', 'down'],
+        ['returning a non-integer reply', 'garbage'],
+        ['stalled', 'slow'],
+      ] as const)(
+        'answers 503 and issues no code while the issuance counter is %s',
+        async (_label, reply) => {
+          jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+          jest
+            .spyOn(Logger.prototype, 'error')
+            .mockImplementation(() => undefined);
+          fakeRedis.chargeReply = reply;
+
+          const outcome = request().catch((error: unknown) => error);
+          await jest.advanceTimersByTimeAsync(2000);
+
+          await expect(outcome).resolves.toBeInstanceOf(
+            ServiceUnavailableException,
+          );
+          expect(
+            authRepository.findUserByEmailIgnoringCase,
+          ).not.toHaveBeenCalled();
+          expect(authRepository.replaceUserToken).not.toHaveBeenCalled();
+          expect(eventEmitter.emit).not.toHaveBeenCalled();
+          jest.useRealTimers();
+          jest.restoreAllMocks();
+        },
+      );
+
+      it('answers 503 without queueing the issuance charge while Redis is reconnecting', async () => {
+        fakeRedis.disconnect();
+
+        await expect(request()).rejects.toBeInstanceOf(
+          ServiceUnavailableException,
+        );
+        fakeRedis.reconnect();
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(fakeRedis.applied).toEqual([]);
+        expect(authRepository.replaceUserToken).not.toHaveBeenCalled();
+      });
+
+      it('leaves the existing code untouched when over the cap', async () => {
+        for (let i = 0; i < 5; i++) await request();
+        const [lastCode] = resetCodeEmails()
+          .map(([, payload]) => (payload as { resetToken: string }).resetToken)
+          .slice(-1);
+        const [stored] = authRepository.replaceUserToken.mock.calls
+          .map(([data]) => data)
+          .slice(-1);
+        authRepository.deleteUserTokensByType.mockClear();
+        authRepository.deleteToken.mockClear();
+        authRepository.replaceUserToken.mockClear();
+        eventEmitter.emit.mockClear();
+
+        await expect(request()).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
+
+        expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
+        expect(authRepository.deleteToken).not.toHaveBeenCalled();
+        expect(authRepository.replaceUserToken).not.toHaveBeenCalled();
+        expect(eventEmitter.emit).not.toHaveBeenCalled();
+        const live = {
+          ...makeToken({
+            ...stored,
+            id: 'token-last',
+            expiresAt: new Date(Date.now() + 3_600_000),
+          }),
+          user: mockUser,
+        };
+        authRepository.findTokenByHashedToken.mockResolvedValue(live);
+        authRepository.findTokensByUserEmail.mockResolvedValue([live]);
+        await expect(
+          service.validateResetToken(lastCode, mockUser.email, {
+            token: lastCode,
+            email: mockUser.email,
+          }),
+        ).resolves.toBeDefined();
+        expect(tokenService.hashResetCode).toHaveBeenLastCalledWith(lastCode);
+      });
+
+      it('does not count a denied request, so a slot refunded by a failed fifth replacement admits exactly one more', async () => {
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        for (let i = 0; i < 4; i++) await request();
+        let failFifth!: () => void;
+        authRepository.replaceUserToken.mockImplementationOnce(
+          () =>
+            new Promise((_, reject) => {
+              failFifth = () => reject(writeConflict());
+            }),
+        );
+        const fifth = request();
+        await waitUntil(
+          () => authRepository.replaceUserToken.mock.calls.length === 5,
+        );
+
+        await request();
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(5);
+        expect(fakeRedis.counts()).toEqual([5]);
+
+        failFifth();
+        await expect(fifth).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
+        expect(fakeRedis.counts()).toEqual([4]);
+
+        await request();
+        await request();
+
+        expect(authRepository.replaceUserToken).toHaveBeenCalledTimes(6);
+        expect(resetCodeEmails()).toHaveLength(5);
+        expect(fakeRedis.counts()).toEqual([5]);
+      });
+
+      it('ignores a refund from a window that has rolled over', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        let failHeld!: () => void;
+        authRepository.replaceUserToken.mockImplementationOnce(
+          () =>
+            new Promise((_, reject) => {
+              failHeld = () => reject(writeConflict());
+            }),
+        );
+        const held = request();
+        await waitUntil(
+          () => authRepository.replaceUserToken.mock.calls.length === 1,
+        );
+
+        jest.setSystemTime(Date.now() + 3_600_000);
+        await request();
+        expect(fakeRedis.counts()).toEqual([1]);
+
+        failHeld();
+        await expect(held).resolves.toEqual({
+          message: 'Password reset token sent',
+        });
+
+        expect(fakeRedis.counts()).toEqual([1]);
+        jest.useRealTimers();
+      });
+    });
+
+    it('answers an unknown email exactly like a known one, issuing nothing and logging no email', async () => {
+      const spies = (['log', 'error', 'warn', 'debug'] as const).map((level) =>
+        jest.spyOn(Logger.prototype, level).mockImplementation(() => undefined),
+      );
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
 
-      // Act & Assert
       await expect(
         service.requestPasswordReset({ email: 'nonexistent@example.com' }),
-      ).rejects.toThrow(NotFoundException);
+      ).resolves.toEqual({ message: 'Password reset token sent' });
+
+      expect(authRepository.replaceUserToken).not.toHaveBeenCalled();
+      expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+      expect(JSON.stringify(spies.map((spy) => spy.mock.calls))).not.toContain(
+        'nonexistent@example.com',
+      );
     });
 
     it('should alert but NOT record IP when reset requested from an unfamiliar IP', async () => {
@@ -201,7 +834,7 @@ describe('PasswordService', () => {
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
       authRepository.findKnownUserIP.mockResolvedValue(null);
       authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
-      authRepository.createToken.mockResolvedValue(makeToken());
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
 
       // Act
       await service.requestPasswordReset(
@@ -236,7 +869,7 @@ describe('PasswordService', () => {
       );
       authRepository.touchUserIP.mockResolvedValue(undefined);
       authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
-      authRepository.createToken.mockResolvedValue(makeToken());
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
 
       // Act
       await service.requestPasswordReset(
@@ -259,7 +892,7 @@ describe('PasswordService', () => {
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
       authRepository.findKnownUserIP.mockRejectedValue(new Error('db down'));
       authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
-      authRepository.createToken.mockResolvedValue(makeToken());
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
 
       // Act
       const result = await service.requestPasswordReset(
@@ -270,7 +903,7 @@ describe('PasswordService', () => {
 
       // Assert — reset proceeds despite the alert path failing
       expect(result).toEqual({ message: 'Password reset token sent' });
-      expect(authRepository.createToken).toHaveBeenCalled();
+      expect(authRepository.replaceUserToken).toHaveBeenCalled();
       expect(eventEmitter.emit).toHaveBeenCalledWith(
         'password.reset_requested',
         expect.objectContaining({ userId: 'user-1' }),
@@ -281,7 +914,7 @@ describe('PasswordService', () => {
       // Arrange
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
       authRepository.deleteUserTokensByType.mockResolvedValue(undefined);
-      authRepository.createToken.mockResolvedValue(makeToken());
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
 
       // Act
       await service.requestPasswordReset({ email: 'test@example.com' });
@@ -292,28 +925,68 @@ describe('PasswordService', () => {
       expect(authRepository.touchUserIP).not.toHaveBeenCalled();
     });
 
-    it('should delete existing reset tokens before creating new one', async () => {
-      // Arrange
+    it('replaces the previous codes in one repository call, and sends the new code only after it is stored', async () => {
       const callOrder: string[] = [];
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
-      authRepository.deleteUserTokensByType.mockImplementation(() => {
-        callOrder.push('deleteTokens');
-        return Promise.resolve();
-      });
-      authRepository.createToken.mockImplementation(() => {
-        callOrder.push('createToken');
+      authRepository.replaceUserToken.mockImplementation(() => {
+        callOrder.push('replace');
         return Promise.resolve(makeToken());
       });
+      eventEmitter.emit.mockImplementation((event: string) => {
+        callOrder.push(event);
+        return true;
+      });
 
-      // Act
       await service.requestPasswordReset({ email: 'test@example.com' });
 
-      // Assert
-      expect(callOrder).toEqual(['deleteTokens', 'createToken']);
+      expect(callOrder).toEqual(['replace', 'password.reset_requested']);
+      expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
     });
   });
 
   describe('validateResetToken', () => {
+    it('reports a code as expired when it expires while the final lookup is pending', async () => {
+      jest.useFakeTimers({
+        doNotFake: ['setImmediate', 'nextTick'],
+        now: Date.now(),
+      });
+      const expiresAt = new Date(Date.now() + 1_000);
+      const row = { ...mockResetToken, expiresAt };
+      authRepository.findTokenByHashedToken
+        .mockResolvedValueOnce(row)
+        .mockImplementationOnce(() => {
+          jest.setSystemTime(expiresAt.getTime() + 1);
+          return Promise.resolve(row);
+        });
+
+      await expectHttpRejection(
+        service.validateResetToken('raw-reset-token', 'test@example.com', {
+          token: 'raw-reset-token',
+          email: 'test@example.com',
+        }),
+        UnauthorizedException,
+        401,
+        'Reset token has expired',
+      );
+      expect(authRepository.deleteToken).toHaveBeenCalledWith(row.id);
+    });
+
+    it('does not report a code as valid when it was replaced while its failure count was read', async () => {
+      authRepository.findTokenByHashedToken
+        .mockResolvedValueOnce(mockResetToken)
+        .mockResolvedValueOnce(null);
+
+      await expectHttpRejection(
+        service.validateResetToken('raw-reset-token', 'test@example.com', {
+          token: 'raw-reset-token',
+          email: 'test@example.com',
+        }),
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
+    });
+
     it('should return success for a valid token', async () => {
       // Arrange
       authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
@@ -327,7 +1000,9 @@ describe('PasswordService', () => {
 
       // Assert
       expect(result).toEqual({ message: 'Valid reset token' });
-      expect(tokenService.hashToken).toHaveBeenCalledWith('raw-reset-token');
+      expect(tokenService.hashResetCode).toHaveBeenCalledWith(
+        'raw-reset-token',
+      );
       expect(authRepository.findTokenByHashedToken).toHaveBeenCalledWith(
         'hashed-reset-token',
         TokenType.PASSWORD_RESET,
@@ -378,199 +1053,591 @@ describe('PasswordService', () => {
         }),
       ).rejects.toThrow(NotFoundException);
     });
+    const validate = (token: string, email: string) =>
+      service.validateResetToken(token, email, { token, email });
+
+    const stubActiveToken = (id = 'token-1', expiresAt?: Date) => {
+      authRepository.findTokensByUserEmail.mockResolvedValue([
+        liveResetCode({ id, ...(expiresAt && { expiresAt }) }),
+      ]);
+    };
+
+    const counterKeys = () => fakeRedis.liveKeys();
+
     it('rejects a live token with a wrong email exactly like an unknown token', async () => {
       authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
 
-      await expect(
-        service.validateResetToken('raw-reset-token', 'throwaway@example.com', {
-          token: 'raw-reset-token',
-          email: 'throwaway@example.com',
-        }),
-      ).rejects.toThrow(NotFoundException);
+      await expectHttpRejection(
+        validate('raw-reset-token', 'throwaway@example.com'),
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
     });
 
-    it('charges rotating-email guesses to the token owner and locks them out at the cap', async () => {
-      authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
-      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
+    it('invalidates the active token after 5 wrong guesses and answers with the unknown-token 404', async () => {
+      stubActiveToken();
+      authRepository.findTokenByHashedToken.mockResolvedValue(null);
+      for (let i = 0; i < 4; i++) {
+        await expect(validate(`g${i}`, 'test@example.com')).rejects.toThrow(
+          NotFoundException,
+        );
+      }
+      expect(authRepository.deleteToken).not.toHaveBeenCalled();
+
+      await expect(validate('g4', 'test@example.com')).rejects.toThrow(
+        new NotFoundException('Invalid reset token'),
+      );
+
+      expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
+      expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
+    });
+
+    it('refuses further guesses once the cap is hit, even with the correct code', async () => {
+      stubActiveToken();
+      authRepository.findTokenByHashedToken.mockResolvedValue(null);
       for (let i = 0; i < 5; i++) {
-        await expect(
-          service.validateResetToken('raw-reset-token', `t${i}@example.com`, {
-            token: 'raw-reset-token',
-            email: `t${i}@example.com`,
-          }),
-        ).rejects.toThrow(NotFoundException);
+        await expect(validate(`g${i}`, 'test@example.com')).rejects.toThrow(
+          NotFoundException,
+        );
+      }
+      authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
+
+      const err: unknown = await validate(
+        'raw-reset-token',
+        'test@example.com',
+      ).catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(NotFoundException);
+      expect((err as NotFoundException).getStatus()).toBe(404);
+      expect((err as NotFoundException).message).toBe('Invalid reset token');
+    });
+
+    it('charges mismatched-email guesses to the token owner, so rotating emails cannot evade the cap', async () => {
+      authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
+      for (let i = 0; i < 5; i++) {
+        await expectHttpRejection(
+          validate('raw-reset-token', `t${i}@example.com`),
+          NotFoundException,
+          404,
+          'Invalid reset token',
+        );
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
+    });
+
+    it('charges no reset code for an email with no active reset token, only the shared unowned-miss counter', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
+      authRepository.findTokenByHashedToken.mockResolvedValue(null);
+      for (let i = 0; i < 20; i++) {
+        await expect(validate(`g${i}`, 'nobody@example.com')).rejects.toThrow(
+          NotFoundException,
+        );
       }
 
-      await expect(
-        service.validateResetToken('raw-reset-token', 'test@example.com', {
-          token: 'raw-reset-token',
-          email: 'test@example.com',
-        }),
-      ).rejects.toMatchObject({ status: 429 });
+      expect(counterKeys()).toEqual(['password-reset:unowned-misses']);
+      expect(authRepository.deleteToken).not.toHaveBeenCalled();
+    });
+
+    it('charges the shared unowned-miss counter, not an expired code, when the account holds only expired reset codes', async () => {
+      stubActiveToken('token-old', new Date(Date.now() - 1000));
+      authRepository.findTokenByHashedToken.mockResolvedValue(null);
+
+      await expect(validate('g0', 'test@example.com')).rejects.toThrow(
+        new NotFoundException('Invalid reset token'),
+      );
+
+      expect(counterKeys()).toEqual(['password-reset:unowned-misses']);
+    });
+
+    it('looks up the codes to charge with the email exactly as submitted, as issuance does', async () => {
+      authRepository.findTokenByHashedToken.mockResolvedValue(null);
+
+      await expect(validate('g0', 'Test@Example.com')).rejects.toThrow(
+        NotFoundException,
+      );
+
+      expect(authRepository.findTokensByUserEmail).toHaveBeenCalledWith(
+        'Test@Example.com',
+        TokenType.PASSWORD_RESET,
+      );
+    });
+
+    it('lets the owner use a freshly issued code after an attacker burned the previous one', async () => {
+      let stored: { id: string; hash: string } | null = {
+        id: 'token-1',
+        hash: 'h:old-code',
+      };
+      tokenService.hashResetCode.mockImplementation((t) => `h:${t}`);
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
+      authRepository.findTokensByUserEmail.mockImplementation(() =>
+        Promise.resolve(stored ? [liveResetCode({ id: stored.id })] : []),
+      );
+      authRepository.findTokenByHashedToken.mockImplementation((hash) =>
+        Promise.resolve(
+          stored && stored.hash === hash
+            ? { ...mockResetToken, id: stored.id }
+            : null,
+        ),
+      );
+      authRepository.deleteToken.mockImplementation((id) => {
+        if (stored?.id === id) stored = null;
+        return Promise.resolve();
+      });
+      authRepository.deleteUserTokensByType.mockImplementation(() => {
+        stored = null;
+        return Promise.resolve();
+      });
+      authRepository.replaceUserToken.mockImplementation((data) => {
+        stored = { id: 'token-2', hash: data.token };
+        return Promise.resolve(makeToken({ id: 'token-2' }));
+      });
+      (generateResetCode as jest.Mock).mockReturnValueOnce({
+        token: 'new-code',
+        expiresAt: new Date(Date.now() + 86400000),
+      });
+      for (let i = 0; i < 10; i++) {
+        await expect(validate(`g${i}`, 'test@example.com')).rejects.toThrow(
+          NotFoundException,
+        );
+      }
+      expect(stored).toBeNull();
+
+      await service.requestPasswordReset({ email: 'test@example.com' });
+
+      expect(stored).toEqual({ id: 'token-2', hash: 'h:new-code' });
+      await expect(validate('new-code', 'test@example.com')).resolves.toEqual({
+        message: 'Valid reset token',
+      });
+    });
+
+    it('deletes the active token when the pre-lookup counter is already past the cap', async () => {
+      stubActiveToken();
+      authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
+      fakeRedis.seed('password-reset:token-failures:token-1', 5);
+
+      await expectHttpRejection(
+        validate('raw-reset-token', 'test@example.com'),
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
+
+      expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
     });
 
     it('does not clear the counter when validation fails', async () => {
+      stubActiveToken();
       authRepository.findTokenByHashedToken.mockResolvedValue(null);
-      await expect(
-        service.validateResetToken('x', 'test@example.com', {
-          token: 'x',
-          email: 'test@example.com',
-        }),
-      ).rejects.toThrow(NotFoundException);
-      expect(redis.values.size).toBe(1);
+      await expect(validate('x', 'test@example.com')).rejects.toThrow(
+        NotFoundException,
+      );
+      expect(counterKeys()).toHaveLength(1);
     });
 
-    it('clears the counter after a successful validation', async () => {
+    it('keeps the counter after a successful validation, since validating does not consume the code', async () => {
+      stubActiveToken();
       authRepository.findTokenByHashedToken.mockResolvedValue(null);
-      await expect(
-        service.validateResetToken('x', 'test@example.com', {
-          token: 'x',
-          email: 'test@example.com',
-        }),
-      ).rejects.toThrow(NotFoundException);
+      await expect(validate('x', 'test@example.com')).rejects.toThrow(
+        NotFoundException,
+      );
       authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
 
-      await service.validateResetToken('raw-reset-token', 'test@example.com', {
-        token: 'raw-reset-token',
-        email: 'test@example.com',
-      });
+      await validate('raw-reset-token', 'test@example.com');
 
-      expect(redis.values.size).toBe(0);
+      expect(fakeRedis.failures('password-reset:token-failures:token-1')).toBe(
+        1,
+      );
+      expect(fakeRedis.applied).not.toContain('del');
     });
 
-    it.each([
-      { label: '401', prior: 0, status: 401 },
-      { label: '429 for a miss counted past the cap', prior: 5, status: 429 },
-    ])(
-      'keeps the $label answer for an expired code when deleting it fails, and logs the failure by class only',
-      async ({ prior, status }) => {
-        const errorSpy = jest
-          .spyOn(Logger.prototype, 'error')
-          .mockImplementation(() => undefined);
-        authRepository.findTokenByHashedToken.mockResolvedValue({
-          ...mockResetToken,
-          expiresAt: new Date('2020-01-01'),
-        });
-        authRepository.deleteToken.mockRejectedValue(
-          new Error(`db down for ${mockUser.email}`),
-        );
-        redis.seed(
-          `password-reset:misses:${createHash('sha256').update(mockUser.email).digest('hex')}`,
-          prior,
-        );
-        const evalOnce = redis.eval;
-        jest
-          .spyOn(redis, 'eval')
-          .mockImplementationOnce(() => Promise.resolve(null))
-          .mockImplementation(evalOnce);
-
-        await expect(
-          service.validateResetToken('raw-reset-token', mockUser.email, {
-            token: 'raw-reset-token',
-            email: mockUser.email,
-          }),
-        ).rejects.toMatchObject({ status });
-
-        expect(errorSpy).toHaveBeenCalledWith(
-          'Failed to delete expired reset code (Error)',
-        );
-        expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(
-          mockUser.email,
-        );
-        errorSpy.mockRestore();
-      },
-    );
-
     it('treats an expired token with a wrong email as unknown and keeps the token', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
       authRepository.findTokenByHashedToken.mockResolvedValue({
         ...mockResetToken,
         expiresAt: new Date('2020-01-01'),
       });
 
       await expect(
-        service.validateResetToken('raw-reset-token', 'other@example.com', {
-          token: 'raw-reset-token',
-          email: 'other@example.com',
-        }),
+        validate('raw-reset-token', 'other@example.com'),
       ).rejects.toThrow(NotFoundException);
       expect(authRepository.deleteToken).not.toHaveBeenCalled();
     });
 
-    it('shares one counter across email casing and whitespace', async () => {
-      authRepository.findTokenByHashedToken.mockResolvedValue(null);
-      for (const e of ['a@example.com', 'A@Example.com', ' a@example.com ']) {
-        await expect(
-          service.validateResetToken('x', e, { token: 'x', email: e }),
-        ).rejects.toThrow(NotFoundException);
-      }
-      expect(redis.counts()).toEqual([3]);
-    });
-
-    it('charges a failed guess once when the owner email differs only in casing', async () => {
+    it('charges the live code once when an expired code is presented with the owner email in other casing', async () => {
+      stubActiveToken('token-live');
       authRepository.findTokenByHashedToken.mockResolvedValue({
         ...mockResetToken,
+        id: 'token-expired',
         expiresAt: new Date('2020-01-01'),
         user: { ...mockUser, email: 'Test@Example.com' },
       });
 
       await expect(
-        service.validateResetToken('raw-reset-token', 'test@example.com', {
-          token: 'raw-reset-token',
-          email: 'test@example.com',
-        }),
+        validate('raw-reset-token', 'test@example.com'),
       ).rejects.toThrow(UnauthorizedException);
-      expect(redis.counts()).toEqual([1]);
+      expect(counterKeys()).toEqual([
+        'password-reset:token-failures:token-live',
+      ]);
+      expect(
+        fakeRedis.failures('password-reset:token-failures:token-live'),
+      ).toBe(1);
     });
 
     it('sets a TTL on the counter in the same atomic operation as the first failure', async () => {
+      stubActiveToken();
       authRepository.findTokenByHashedToken.mockResolvedValue(null);
-      await expect(
-        service.validateResetToken('x', 'test@example.com', {
-          token: 'x',
-          email: 'test@example.com',
-        }),
-      ).rejects.toThrow(NotFoundException);
-      expect([...redis.ttls.values()]).toEqual([3_600_000]);
+      await expect(validate('x', 'test@example.com')).rejects.toThrow(
+        NotFoundException,
+      );
+      expect(fakeRedis.liveTtls()).toEqual([86_400_000]);
     });
 
-    it('does not tell the caller a fresh code unlocks them', async () => {
+    it('gives a counter with no TTL an expiry on the next attempt', async () => {
+      stubActiveToken();
       authRepository.findTokenByHashedToken.mockResolvedValue(null);
-      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
-      for (let i = 0; i < 5; i++) {
-        await expect(
-          service.validateResetToken('x', 'test@example.com', {
-            token: 'x',
-            email: 'test@example.com',
-          }),
-        ).rejects.toThrow(NotFoundException);
-      }
-      await expect(
-        service.validateResetToken('x', 'test@example.com', {
-          token: 'x',
-          email: 'test@example.com',
-        }),
-      ).rejects.toThrow(/try again later/i);
+      await expect(validate('a', 'test@example.com')).rejects.toThrow(
+        NotFoundException,
+      );
+      fakeRedis.seed('password-reset:token-failures:token-1', 1, null);
+
+      await expect(validate('b', 'test@example.com')).rejects.toThrow(
+        NotFoundException,
+      );
+
+      expect(fakeRedis.liveTtls()).toEqual([86_400_000]);
     });
 
-    it('locks out after 5 failed guesses, even for the correct token', async () => {
+    it('answers 503 when charging a later owned token fails, still burning the token whose charge reached the cap', async () => {
+      jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+      authRepository.findTokensByUserEmail.mockResolvedValue([
+        liveResetCode({ id: 'token-1' }),
+        liveResetCode({ id: 'token-2' }),
+      ]);
+      fakeRedis.seed('password-reset:token-failures:token-1', 4);
+      const evalOnce = FakeRedisClient.prototype.eval;
+      jest
+        .spyOn(fakeRedis, 'eval')
+        .mockImplementationOnce(function (this: FakeRedisClient, ...args) {
+          return evalOnce.apply(this, args);
+        })
+        .mockImplementationOnce(() =>
+          Promise.reject(new Error('Connection is closed.')),
+        );
+
       authRepository.findTokenByHashedToken.mockResolvedValue(null);
-      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
-      for (let i = 0; i < 5; i++) {
-        await expect(
-          service.validateResetToken(`guess-${i}`, 'test@example.com', {
-            token: `guess-${i}`,
-            email: 'test@example.com',
-          }),
-        ).rejects.toThrow(NotFoundException);
-      }
+
+      await expect(
+        validate('raw-reset-token', 'test@example.com'),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(fakeRedis.failures('password-reset:token-failures:token-1')).toBe(
+        5,
+      );
+      expect(authRepository.deleteToken.mock.calls).toEqual([['token-1']]);
+      jest.restoreAllMocks();
+    });
+
+    it('sends no failure-count clear while the client is reconnecting, so nothing is queued to replay', async () => {
+      jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
       authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
+      const evalOnce = FakeRedisClient.prototype.eval;
+      jest
+        .spyOn(fakeRedis, 'eval')
+        .mockImplementationOnce(function (this: FakeRedisClient, ...args) {
+          const read = evalOnce.apply(this, args);
+          fakeRedis.disconnect();
+          return read;
+        })
+        .mockImplementation(function (this: FakeRedisClient, ...args) {
+          return evalOnce.apply(this, args);
+        });
 
       await expect(
-        service.validateResetToken('raw-reset-token', 'test@example.com', {
+        service.resetPassword('raw-reset-token', 'test@example.com', 'x', {
           token: 'raw-reset-token',
           email: 'test@example.com',
+          newPassword: 'x',
         }),
-      ).rejects.toMatchObject({ status: 429 });
+      ).resolves.toEqual({ message: 'Password has been reset successfully' });
+      fakeRedis.reconnect();
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(fakeRedis.applied).not.toContain('del');
+    });
+
+    it.each(['disconnected', 'charge-down', 'charge-late'] as const)(
+      'answers an unknown code identically whether or not the email has reset codes while redis is %s',
+      async (outage) => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+        jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+        authRepository.findTokenByHashedToken.mockResolvedValue(null);
+        if (outage === 'disconnected') fakeRedis.disconnect();
+        if (outage === 'charge-down') fakeRedis.chargeReply = 'down';
+        if (outage === 'charge-late') fakeRedis.chargeReply = 'late';
+        const outcome = async (codes: ReturnType<typeof makeToken>[]) => {
+          authRepository.findTokensByUserEmail.mockResolvedValue(codes);
+          const pending = validate('wrong', 'test@example.com').catch(
+            (e: HttpException) => [e.getStatus(), e.getResponse()],
+          );
+          await jest.advanceTimersByTimeAsync(5000);
+          return pending;
+        };
+
+        const withCodes = await outcome([liveResetCode()]);
+        const withoutCodes = await outcome([]);
+
+        expect(withCodes).toEqual([503, expect.anything()]);
+        expect(withoutCodes).toEqual(withCodes);
+      },
+    );
+
+    it('charges no counter for an expired code owned by another account', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
+      authRepository.findTokenByHashedToken.mockResolvedValue({
+        ...mockResetToken,
+        id: 'foreign-old',
+        expiresAt: new Date('2020-01-01'),
+      });
+
+      await expectHttpRejection(
+        validate('raw-reset-token', 'other@example.com'),
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(
+        fakeRedis.failures('password-reset:token-failures:foreign-old'),
+      ).toBeUndefined();
+      expect(counterKeys()).toEqual(['password-reset:unowned-misses']);
+    });
+
+    it('keeps a code locked after a lost fifth charge until just before its original expiry, with no further request', async () => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+      jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+      const originalExpiry = new Date(Date.now() + 24 * 3_600_000);
+      stubActiveToken('token-1', originalExpiry);
+      authRepository.findTokenByHashedToken.mockResolvedValue(null);
+      for (let i = 0; i < 4; i++) {
+        await expect(validate(`g${i}`, 'test@example.com')).rejects.toThrow(
+          NotFoundException,
+        );
+      }
+      fakeRedis.chargeReply = 'late';
+
+      const guess = validate('wrong', 'test@example.com').catch(
+        (e: HttpException) => e.getStatus(),
+      );
+      await jest.advanceTimersByTimeAsync(5000);
+      expect(await guess).toBe(503);
+      expect(fakeRedis.failures('password-reset:token-failures:token-1')).toBe(
+        5,
+      );
+      expect(authRepository.deleteToken).not.toHaveBeenCalled();
+
+      fakeRedis.chargeReply = 'ok';
+      await jest.advanceTimersByTimeAsync(
+        originalExpiry.getTime() - 1000 - Date.now(),
+      );
+      expect(fakeRedis.failures('password-reset:token-failures:token-1')).toBe(
+        5,
+      );
+      authRepository.findTokenByHashedToken.mockResolvedValue({
+        ...mockResetToken,
+        expiresAt: originalExpiry,
+      });
+
+      await expectHttpRejection(
+        validate('raw-reset-token', 'test@example.com'),
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
+    });
+
+    it('rejects a code that expires while its failure count is being read, charging the shared unowned counter and deleting the code', async () => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+      const expiresAt = new Date(Date.now() + 1000);
+      stubActiveToken('token-1', expiresAt);
+      authRepository.findTokenByHashedToken.mockResolvedValue({
+        ...mockResetToken,
+        expiresAt,
+      });
+      const evalOnce = FakeRedisClient.prototype.eval;
+      jest
+        .spyOn(fakeRedis, 'eval')
+        .mockImplementationOnce(function (this: FakeRedisClient, ...args) {
+          return new Promise((resolve) => {
+            setTimeout(() => resolve(evalOnce.apply(this, args)), 1500);
+          });
+        })
+        .mockImplementation(function (this: FakeRedisClient, ...args) {
+          return evalOnce.apply(this, args);
+        });
+
+      const outcome = validate('raw-reset-token', 'test@example.com').catch(
+        (e: HttpException) => e,
+      );
+      for (
+        let i = 0;
+        i < 100 && jest.mocked(fakeRedis.eval).mock.calls.length === 0;
+        i++
+      ) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      if (jest.mocked(fakeRedis.eval).mock.calls.length === 0) {
+        throw new Error('Expected a failure-counter read');
+      }
+      await jest.advanceTimersByTimeAsync(1500);
+
+      expect(await outcome).toEqual(
+        new UnauthorizedException('Reset token has expired'),
+      );
+      expect(fakeRedis.failures('password-reset:token-failures:token-1')).toBe(
+        undefined,
+      );
+      expect(fakeRedis.failures('password-reset:unowned-misses')).toBe(1);
+      expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
+    });
+
+    it('keeps a cap reached by a concurrent wrong guess when the valid code is validated, so the code stays locked', async () => {
+      authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
+      authRepository.deleteToken.mockRejectedValue(new Error('db down'));
+      jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+      fakeRedis.seed('password-reset:token-failures:token-1', 4, 86_400_000);
+      const evalOnce = FakeRedisClient.prototype.eval;
+      jest
+        .spyOn(fakeRedis, 'eval')
+        .mockImplementationOnce(async function (
+          this: FakeRedisClient,
+          ...args
+        ) {
+          const read = await evalOnce.apply(this, args);
+          fakeRedis.seed(
+            'password-reset:token-failures:token-1',
+            5,
+            86_400_000,
+          );
+          return read;
+        })
+        .mockImplementation(function (this: FakeRedisClient, ...args) {
+          return evalOnce.apply(this, args);
+        });
+
+      await expect(
+        validate('raw-reset-token', 'test@example.com'),
+      ).resolves.toEqual({ message: 'Valid reset token' });
+
+      expect(fakeRedis.failures('password-reset:token-failures:token-1')).toBe(
+        5,
+      );
+      await expectHttpRejection(
+        validate('raw-reset-token', 'test@example.com'),
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
+    });
+
+    it('rejects a capped owned code without charging it again, and burns it', async () => {
+      authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
+      authRepository.findTokensByUserEmail.mockResolvedValue([mockResetToken]);
+      fakeRedis.seed('password-reset:token-failures:token-1', 5);
+
+      await expectHttpRejection(
+        validate('raw-reset-token', 'test@example.com'),
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
+
+      expect(fakeRedis.applied).not.toContain('charge');
+      expect(fakeRedis.failures('password-reset:token-failures:token-1')).toBe(
+        5,
+      );
+      expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
+    });
+
+    it('burns a live code presented with another email when its owner charge fails, answering the same 404', async () => {
+      const errorSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
+      const ownerKey = `password-reset:token-failures:${mockResetToken.id}`;
+      const evalOnce = FakeRedisClient.prototype.eval;
+      jest.spyOn(fakeRedis, 'eval').mockImplementation(function (
+        this: FakeRedisClient,
+        ...args
+      ) {
+        return args.includes(ownerKey)
+          ? Promise.reject(new Error('Connection is closed.'))
+          : evalOnce.apply(this, args);
+      });
+
+      await expectHttpRejection(
+        validate('raw-reset-token', 'other@example.com'),
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(fakeRedis.failures('password-reset:unowned-misses')).toBe(1);
+      expect(authRepository.deleteToken).toHaveBeenCalledWith(
+        mockResetToken.id,
+      );
+      expect(errorSpy).toHaveBeenCalledWith(
+        'Failed to charge reset token owner (Error)',
+      );
+    });
+
+    it('queues no foreign-token charge while the client is reconnecting', async () => {
+      const errorSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
+      fakeRedis.disconnect();
+
+      await expect(
+        validate('raw-reset-token', 'other@example.com'),
+      ).rejects.toThrow(ServiceUnavailableException);
+      fakeRedis.reconnect();
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(fakeRedis.applied).toEqual([]);
+      expect(errorSpy).toHaveBeenCalledWith(
+        'Failed to charge reset token owner (RedisNotReadyError)',
+      );
+    });
+
+    it('counts every wrong guess in a concurrent burst and burns the code', async () => {
+      stubActiveToken();
+      authRepository.findTokenByHashedToken.mockResolvedValue(null);
+
+      const results = await Promise.allSettled(
+        Array.from({ length: 20 }, (_, i) =>
+          validate(`guess-${i}`, 'test@example.com'),
+        ),
+      );
+
+      expect(
+        results.every(
+          (r) =>
+            r.status === 'rejected' && r.reason instanceof NotFoundException,
+        ),
+      ).toBe(true);
+      expect(fakeRedis.failures('password-reset:token-failures:token-1')).toBe(
+        20,
+      );
+      expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
     });
   });
 
@@ -601,7 +1668,10 @@ describe('PasswordService', () => {
       expect(authRepository.updateUser).toHaveBeenCalledWith('user-1', {
         passwordHash: expect.any(String),
       });
-      expect(resetTx.consumeToken).toHaveBeenCalledWith('token-1');
+      expect(resetTx.consumeToken).toHaveBeenCalledWith(
+        'token-1',
+        'test@example.com',
+      );
       expect(authRepository.deleteAllUserSessions).toHaveBeenCalledWith(
         'user-1',
       );
@@ -791,18 +1861,62 @@ describe('PasswordService', () => {
       authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
       resetTx.consumeToken.mockResolvedValue(false);
 
-      await expect(
+      await expectHttpRejection(
         service.resetPassword('raw-reset-token', 'test@example.com', 'x', {
           token: 'raw-reset-token',
           email: 'test@example.com',
           newPassword: 'x',
         }),
-      ).rejects.toThrow(new NotFoundException('Invalid reset token'));
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
       expect(authRepository.updateUser).not.toHaveBeenCalled();
       expect(authRepository.deleteAllUserSessions).not.toHaveBeenCalled();
     });
 
     describe('email binding', () => {
+      it('claims the code for the email the requester supplied, trimmed and lowercased', async () => {
+        authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
+
+        await service.resetPassword(
+          'raw-reset-token',
+          ' Test@Example.com ',
+          'NewPass1#',
+          {
+            token: 'raw-reset-token',
+            email: ' Test@Example.com ',
+            newPassword: 'NewPass1#',
+          },
+        );
+
+        expect(resetTx.consumeToken).toHaveBeenCalledWith(
+          'token-1',
+          'test@example.com',
+        );
+      });
+
+      it('leaves the password and sessions untouched when the owner moved to another email before the claim', async () => {
+        authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
+        resetTx.consumeToken.mockImplementation((_id, expectedEmail) =>
+          Promise.resolve(expectedEmail === 'moved@example.com'),
+        );
+
+        await expectHttpRejection(
+          service.resetPassword('raw-reset-token', 'test@example.com', 'x', {
+            token: 'raw-reset-token',
+            email: 'test@example.com',
+            newPassword: 'x',
+          }),
+          NotFoundException,
+          404,
+          'Invalid reset token',
+        );
+
+        expect(authRepository.updateUser).not.toHaveBeenCalled();
+        expect(authRepository.deleteAllUserSessions).not.toHaveBeenCalled();
+      });
+
       it('rejects a valid token presented with a different email and leaves the account untouched', async () => {
         authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
 
@@ -857,274 +1971,96 @@ describe('PasswordService', () => {
           newPassword: 'NewPass1#',
         });
 
-      it('locks out after 5 failed guesses, even for the correct token, and keeps that code for after the lockout', async () => {
+      const stubActiveToken = () => {
+        authRepository.findTokensByUserEmail.mockResolvedValue([
+          liveResetCode(),
+        ]);
+      };
+
+      it('invalidates the token after 5 wrong guesses and never resets with the correct code afterwards', async () => {
+        stubActiveToken();
         authRepository.findTokenByHashedToken.mockResolvedValue(null);
-        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
         for (let i = 0; i < 5; i++) {
           await expect(attempt(`guess-${i}`)).rejects.toThrow(
             NotFoundException,
           );
         }
-
-        authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
-        const sixth = attempt('raw-reset-token');
-
-        await expect(sixth).rejects.toMatchObject({ status: 429 });
-        await expect(sixth).rejects.toBeInstanceOf(HttpException);
-        await new Promise((resolve) => setImmediate(resolve));
-        expect(authRepository.updateUser).not.toHaveBeenCalled();
-        expect(authRepository.deleteToken).not.toHaveBeenCalled();
-        expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
-      });
-
-      it('charges a mismatched-email guess against the token owner, so rotating emails cannot evade the cap', async () => {
-        authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
-        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
-        for (let i = 0; i < 5; i++) {
-          await expect(
-            service.resetPassword(
-              'raw-reset-token',
-              `rotating-${i}@example.com`,
-              'NewPass1#',
-              {
-                token: 'raw-reset-token',
-                email: `rotating-${i}@example.com`,
-                newPassword: 'NewPass1#',
-              },
-            ),
-          ).rejects.toThrow(NotFoundException);
-        }
-
-        await expect(attempt('raw-reset-token')).rejects.toMatchObject({
-          status: 429,
-        });
-        expect(authRepository.updateUser).not.toHaveBeenCalled();
-      });
-
-      it('revokes only the presented code once mismatched emails exceed the owner cap', async () => {
-        authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
-        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
-        for (let i = 0; i < 5; i++) {
-          await expect(
-            service.resetPassword('raw-reset-token', `r${i}@example.com`, 'x', {
-              token: 'raw-reset-token',
-              email: `r${i}@example.com`,
-              newPassword: 'x',
-            }),
-          ).rejects.toThrow(NotFoundException);
-        }
-        expect(authRepository.deleteToken).not.toHaveBeenCalled();
-
-        await expect(
-          service.resetPassword('raw-reset-token', 'r5@example.com', 'x', {
-            token: 'raw-reset-token',
-            email: 'r5@example.com',
-            newPassword: 'x',
-          }),
-        ).rejects.toThrow(NotFoundException);
-        await new Promise((resolve) => setImmediate(resolve));
         expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
-        expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
+
+        authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
+        await expect(attempt('raw-reset-token')).rejects.toThrow(
+          new NotFoundException('Invalid reset token'),
+        );
+        expect(authRepository.updateUser).not.toHaveBeenCalled();
       });
 
-      it('answers a mismatched email over the owner cap exactly like an unknown token', async () => {
-        const unknownToken = async () => {
-          authRepository.findTokenByHashedToken.mockResolvedValueOnce(null);
-          return service
-            .resetPassword('raw-reset-token', 'probe@example.com', 'x', {
-              token: 'raw-reset-token',
-              email: 'probe@example.com',
-              newPassword: 'x',
-            })
-            .catch((error: HttpException) => error);
-        };
-        const expected = await unknownToken();
-        redis.reset();
+      it('charges a mismatched-email guess to the token owner', async () => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
         authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
-        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
         for (let i = 0; i < 5; i++) {
-          await service
-            .resetPassword('raw-reset-token', `r${i}@example.com`, 'x', {
-              token: 'raw-reset-token',
-              email: `r${i}@example.com`,
-              newPassword: 'x',
-            })
-            .catch(() => undefined);
-          await new Promise((resolve) => setImmediate(resolve));
+          await expect(
+            attempt('raw-reset-token', `rotating-${i}@example.com`),
+          ).rejects.toThrow(NotFoundException);
         }
+        await new Promise((resolve) => setImmediate(resolve));
 
-        const overCap = await service
-          .resetPassword('raw-reset-token', 'probe@example.com', 'x', {
-            token: 'raw-reset-token',
-            email: 'probe@example.com',
-            newPassword: 'x',
-          })
-          .catch((error: HttpException) => error);
-
-        expect(overCap).toBeInstanceOf(NotFoundException);
-        expect((overCap as HttpException).getStatus()).toBe(
-          (expected as HttpException).getStatus(),
-        );
-        expect((overCap as HttpException).getResponse()).toEqual(
-          (expected as HttpException).getResponse(),
-        );
+        expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
+        expect(authRepository.updateUser).not.toHaveBeenCalled();
       });
 
-      it('sends the caller charge before the owner charge, so a slow owner command cannot delay the caller verdict', async () => {
+      it('sends the caller charge before the token owner charge, so a slow owner command cannot delay the caller verdict', async () => {
         authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
-        const keyOf = (email: string) =>
-          `password-reset:misses:${createHash('sha256').update(email).digest('hex')}`;
+        authRepository.findTokensByUserEmail.mockResolvedValue([
+          liveResetCode({ id: 'token-2' }),
+        ]);
         const sent: string[] = [];
-        const evalOnce = redis.eval;
-        jest.spyOn(redis, 'eval').mockImplementation((...args) => {
+        const evalOnce = FakeRedisClient.prototype.eval;
+        jest.spyOn(fakeRedis, 'eval').mockImplementation(function (
+          this: FakeRedisClient,
+          ...args
+        ) {
           sent.push(args[2]);
-          return evalOnce(...args);
+          return evalOnce.apply(this, args);
         });
 
-        await expect(
-          service.resetPassword('raw-reset-token', 'other@example.com', 'x', {
-            token: 'raw-reset-token',
-            email: 'other@example.com',
-            newPassword: 'x',
-          }),
-        ).rejects.toThrow(NotFoundException);
+        await expectHttpRejection(
+          attempt('raw-reset-token', 'other@example.com'),
+          NotFoundException,
+          404,
+          'Invalid reset token',
+        );
         await new Promise((resolve) => setImmediate(resolve));
 
         expect(sent).toEqual([
-          keyOf('other@example.com'),
-          keyOf('other@example.com'),
-          keyOf(mockUser.email),
+          'password-reset:token-failures:token-2',
+          'password-reset:token-failures:token-1',
         ]);
       });
 
-      const keyOf = (email: string) =>
-        `password-reset:misses:${createHash('sha256').update(email).digest('hex')}`;
-      const guessForeign = () =>
-        service
-          .resetPassword('raw-reset-token', 'other@example.com', 'x', {
-            token: 'raw-reset-token',
-            email: 'other@example.com',
-            newPassword: 'x',
-          })
-          .catch((error: HttpException) => error.getStatus());
-
-      it('revokes a foreign code when its charge pushes the caller over the cap, charging the owner once', async () => {
-        authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
-        redis.seed(keyOf('other@example.com'), 4);
-        const evalOnce = redis.eval;
-        jest
-          .spyOn(redis, 'eval')
-          .mockImplementationOnce(async (...args) => {
-            const read = await evalOnce(...args);
-            redis.seed(keyOf('other@example.com'), 5);
-            return read;
-          })
-          .mockImplementation(evalOnce);
-
-        expect(await guessForeign()).toBe(429);
-        await new Promise((resolve) => setImmediate(resolve));
-
-        expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
-        expect(redis.failures(keyOf(mockUser.email))).toBe(1);
-      });
-
-      it('revokes a foreign code in a concurrent burst that crosses the caller cap', async () => {
-        authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
-        redis.seed(keyOf('other@example.com'), 4);
-
-        const statuses = await Promise.all(
-          Array.from({ length: 3 }, () => guessForeign()),
-        );
-        await new Promise((resolve) => setImmediate(resolve));
-
-        expect(statuses.sort()).toEqual([404, 429, 429]);
-        expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
-      });
-
-      it('keeps an under-cap foreign guess at 404 without revoking the code', async () => {
-        authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
-
-        expect(await guessForeign()).toBe(404);
-        await new Promise((resolve) => setImmediate(resolve));
-
-        expect(authRepository.deleteToken).not.toHaveBeenCalled();
-        expect(redis.failures(keyOf(mockUser.email))).toBe(1);
-      });
-
-      it('revokes the foreign code even when charging its owner fails', async () => {
-        authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
-        const errorSpy = jest
-          .spyOn(Logger.prototype, 'error')
-          .mockImplementation(() => undefined);
-        let calls = 0;
-        jest.spyOn(redis, 'eval').mockImplementation(() => {
-          calls++;
-          if (calls === 1) return Promise.resolve('4');
-          if (calls === 2) return Promise.resolve(6);
-          return Promise.reject(new Error('owner charge failed'));
-        });
-
-        expect(await guessForeign()).toBe(429);
-        await new Promise((resolve) => setImmediate(resolve));
-
-        expect(authRepository.deleteToken).toHaveBeenCalledWith('token-1');
-        expect(errorSpy).toHaveBeenCalledWith(
-          'Failed to charge reset token owner (Error)',
-        );
-      });
-
-      it('logs a failed owner-token delete after an over-cap owner charge without the owner email', async () => {
-        authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
-        authRepository.deleteToken.mockRejectedValue(
-          new Error(`db unavailable for ${mockUser.email}`),
-        );
-        const errorSpy = jest
-          .spyOn(Logger.prototype, 'error')
-          .mockImplementation(() => undefined);
-        redis.seed(
-          `password-reset:misses:${createHash('sha256').update(mockUser.email).digest('hex')}`,
-          5,
-        );
-
-        await expect(
-          service.resetPassword('raw-reset-token', 'other@example.com', 'x', {
-            token: 'raw-reset-token',
-            email: 'other@example.com',
-            newPassword: 'x',
-          }),
-        ).rejects.toThrow(NotFoundException);
-        await new Promise((resolve) => setImmediate(resolve));
-
-        expect(errorSpy).toHaveBeenCalledWith(
-          'Failed to charge reset token owner (Error)',
-        );
-        expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(
-          mockUser.email,
-        );
-        errorSpy.mockRestore();
-      });
-
-      it('answers a mismatched email without waiting on the owner charge, which gives up after the deadline', async () => {
+      it('answers a mismatched email without waiting on the token owner charge, which gives up after the deadline', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
         const errorSpy = jest
           .spyOn(Logger.prototype, 'error')
           .mockImplementation(() => undefined);
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
         authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
-        const evalOnce = redis.eval;
-        jest
-          .spyOn(redis, 'eval')
-          .mockImplementationOnce(evalOnce)
-          .mockImplementationOnce(evalOnce)
-          .mockImplementationOnce(() => new Promise(() => undefined))
-          .mockImplementation(evalOnce);
+        const ownerKey = `password-reset:token-failures:${mockResetToken.id}`;
+        const evalOnce = FakeRedisClient.prototype.eval;
+        jest.spyOn(fakeRedis, 'eval').mockImplementation(function (
+          this: FakeRedisClient,
+          ...args
+        ) {
+          return args.includes(ownerKey)
+            ? new Promise(() => undefined)
+            : evalOnce.apply(this, args);
+        });
 
-        await expect(
-          service.resetPassword('raw-reset-token', 'other@example.com', 'x', {
-            token: 'raw-reset-token',
-            email: 'other@example.com',
-            newPassword: 'x',
-          }),
-        ).rejects.toThrow(NotFoundException);
+        await expectHttpRejection(
+          attempt('raw-reset-token', 'other@example.com'),
+          NotFoundException,
+          404,
+          'Invalid reset token',
+        );
         expect(errorSpy).not.toHaveBeenCalled();
 
         await jest.advanceTimersByTimeAsync(2000);
@@ -1136,106 +2072,138 @@ describe('PasswordService', () => {
         jest.useRealTimers();
       });
 
-      it('gives a legacy counter with no TTL an expiry on the next attempt', async () => {
-        authRepository.findTokenByHashedToken.mockResolvedValue(null);
-        await expect(attempt('a')).rejects.toThrow(NotFoundException);
-        const [key] = [...redis.values.keys()];
-        redis.seed(key, 5, null);
+      it('logs a failed token owner charge without the email or token', async () => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
+        authRepository.findTokenByHashedToken.mockResolvedValue(mockResetToken);
+        authRepository.deleteToken.mockRejectedValue(
+          Object.assign(new Error(`db down for ${mockUser.email}`), {
+            code: 'P1001',
+          }),
+        );
+        fakeRedis.seed('password-reset:token-failures:token-1', 4);
+        const errorSpy = jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
 
-        await expect(attempt('b')).rejects.toMatchObject({ status: 429 });
+        await expect(
+          attempt('raw-reset-token', 'other@example.com'),
+        ).rejects.toThrow(NotFoundException);
+        await new Promise((resolve) => setImmediate(resolve));
 
-        expect(redis.ttls.get(key)).toBe(3_600_000);
+        expect(errorSpy).toHaveBeenCalledWith(
+          'Failed to charge reset token owner (P1001)',
+        );
+        const logged = JSON.stringify(errorSpy.mock.calls);
+        expect(logged).not.toContain(mockUser.email);
+        expect(logged).not.toContain('raw-reset-token');
+        errorSpy.mockRestore();
       });
 
-      it('lets the owner try again once the attempt window has passed', async () => {
-        jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
-        try {
-          authRepository.findTokenByHashedToken.mockResolvedValue(null);
-          for (let i = 0; i < 5; i++) {
-            await expect(attempt(`guess-${i}`)).rejects.toThrow(
-              NotFoundException,
-            );
-          }
-          await expect(attempt('guess-5')).rejects.toMatchObject({
-            status: 429,
-          });
-
-          jest.advanceTimersByTime(3_600_000);
-
-          await expect(attempt('guess-6')).rejects.toThrow(NotFoundException);
-        } finally {
-          jest.useRealTimers();
-        }
-      });
-
-      it('budgets wrong guesses per email: other emails never spend the owner budget, and the owner email stops at five', async () => {
-        authRepository.findTokenByHashedToken.mockResolvedValue(null);
-        for (let i = 0; i < 20; i++) {
-          await expect(
-            attempt(`guess-${i}`, `rotated-${i}@example.com`),
-          ).rejects.toThrow(NotFoundException);
-        }
-        for (let i = 0; i < 5; i++) {
-          await expect(attempt(`owner-guess-${i}`)).rejects.toThrow(
-            NotFoundException,
-          );
-        }
-
-        await expect(attempt('owner-guess-5')).rejects.toMatchObject({
-          status: 429,
-        });
-      });
-
-      it('lets concurrent guesses through at most 5 times', async () => {
-        authRepository.findTokenByHashedToken.mockResolvedValue(null);
-        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
-
-        const results = await Promise.allSettled(
-          Array.from({ length: 20 }, (_, i) => attempt(`guess-${i}`)),
+      const mixedBurst = async (
+        order: 'reset-claims-first' | 'misses-burn-first',
+      ) => {
+        let live = true;
+        const events: string[] = [];
+        authRepository.findTokensByUserEmail.mockImplementation(() =>
+          Promise.resolve(live ? [liveResetCode()] : []),
         );
-
-        const lookedUp = results.filter(
-          (r) =>
-            r.status === 'rejected' && r.reason instanceof NotFoundException,
-        );
-        expect(lookedUp).toHaveLength(5);
-        const lockedOut = results.filter(
-          (r) => r.status === 'rejected' && r.reason?.getStatus?.() === 429,
-        );
-        expect(lockedOut).toHaveLength(15);
-        expect(redis.counts()).toEqual([20]);
-      });
-
-      it('bounds a burst that passed the read-only cap check: one more wrong guess gets a verdict, every miss is counted, and the valid code in the burst still resets', async () => {
-        redis.seed(
-          `password-reset:misses:${createHash('sha256').update(mockUser.email).digest('hex')}`,
-          4,
-        );
+        fakeRedis.seed('password-reset:token-failures:token-1', 4);
+        tokenService.hashResetCode.mockImplementation((code) => `h:${code}`);
         authRepository.findTokenByHashedToken.mockImplementation((hash) =>
-          Promise.resolve(hash === 'h:raw-reset-token' ? mockResetToken : null),
+          Promise.resolve(
+            live && hash === 'h:raw-reset-token' ? mockResetToken : null,
+          ),
         );
-        tokenService.hashToken.mockImplementation((code) => `h:${code}`);
         authRepository.updateUser.mockResolvedValue(makeUser());
 
-        const results = await Promise.allSettled([
-          ...Array.from({ length: 20 }, (_, i) => attempt(`guess-${i}`)),
-          attempt('raw-reset-token'),
-        ]);
+        let validCodeRead!: () => void;
+        const readByValidCode = new Promise<void>((resolve) => {
+          validCodeRead = resolve;
+        });
+        let tokenClaimed!: () => void;
+        const claimedByReset = new Promise<void>((resolve) => {
+          tokenClaimed = resolve;
+        });
+        let tokenDeleted!: () => void;
+        const deletedByMisses = new Promise<void>((resolve) => {
+          tokenDeleted = resolve;
+        });
+        authRepository.deleteToken.mockImplementation(() => {
+          if (live) events.push('burned');
+          live = false;
+          tokenDeleted();
+          return Promise.resolve();
+        });
+        resetTx.consumeToken.mockImplementation(async () => {
+          if (order === 'misses-burn-first') await deletedByMisses;
+          const claimed = live;
+          if (claimed) events.push('claimed');
+          live = false;
+          tokenClaimed();
+          return claimed;
+        });
+        const evalOnce = FakeRedisClient.prototype.eval;
+        jest.spyOn(fakeRedis, 'eval').mockImplementation(async function (
+          this: FakeRedisClient,
+          ...args
+        ) {
+          if (args[0] === READ_MISSES) {
+            const read = await evalOnce.apply(this, args);
+            validCodeRead();
+            return read;
+          }
+          await (order === 'reset-claims-first'
+            ? claimedByReset
+            : readByValidCode);
+          return evalOnce.apply(this, args);
+        });
 
-        const statuses = results.map((r) =>
-          r.status === 'fulfilled'
-            ? 200
-            : (r.reason as HttpException).getStatus(),
-        );
-        expect(statuses.filter((s) => s === 404)).toHaveLength(1);
-        expect(statuses.filter((s) => s === 429)).toHaveLength(19);
-        expect(statuses[20]).toBe(200);
+        const results = await Promise.allSettled([
+          attempt('raw-reset-token'),
+          ...Array.from({ length: 20 }, (_, i) => attempt(`guess-${i}`)),
+        ]);
+        await new Promise((resolve) => setImmediate(resolve));
+        return { results, events };
+      };
+
+      const missesAllInvalid = (results: PromiseSettledResult<unknown>[]) =>
+        results
+          .slice(1)
+          .every(
+            (r) =>
+              r.status === 'rejected' && r.reason instanceof NotFoundException,
+          );
+
+      it('resets with the valid code of a mixed burst when it claims the code before the misses land, and counts every miss', async () => {
+        const { results, events } = await mixedBurst('reset-claims-first');
+
+        expect(results[0].status).toBe('fulfilled');
+        expect(missesAllInvalid(results)).toBe(true);
         expect(authRepository.updateUser).toHaveBeenCalledTimes(1);
+        expect(fakeRedis.applied.filter((op) => op === 'charge')).toHaveLength(
+          20,
+        );
+        expect(events).toEqual(['claimed']);
+      });
+
+      it('rejects the valid code of a mixed burst when the misses burn it before the reset claims it, and counts every miss', async () => {
+        const { results, events } = await mixedBurst('misses-burn-first');
+
+        expect(results[0]).toEqual({
+          status: 'rejected',
+          reason: new NotFoundException('Invalid reset token'),
+        });
+        expect(missesAllInvalid(results)).toBe(true);
+        expect(authRepository.updateUser).not.toHaveBeenCalled();
+        expect(fakeRedis.applied.filter((op) => op === 'charge')).toHaveLength(
+          20,
+        );
+        expect(events).toEqual(['burned']);
       });
 
       it('clears the counter after a successful reset', async () => {
+        stubActiveToken();
         authRepository.findTokenByHashedToken.mockResolvedValue(null);
-        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
         for (let i = 0; i < 4; i++) {
           await expect(attempt(`guess-${i}`)).rejects.toThrow(
             NotFoundException,
@@ -1246,7 +2214,7 @@ describe('PasswordService', () => {
 
         await attempt('raw-reset-token');
 
-        expect(redis.values.size).toBe(0);
+        expect(fakeRedis.liveKeys()).toEqual([]);
       });
     });
   });
@@ -1290,15 +2258,23 @@ describe('PasswordService', () => {
       slow: 'slow',
       late: 'late',
     };
-    const ONE_COMMAND = (prefix: string): FakeReply => {
+    const oneCommand = (prefix: string): FakeReply => {
       if (!world.redis.startsWith(`${prefix}-`)) return 'ok';
       const mode = world.redis.slice(prefix.length + 1);
       return mode === 'error' ? 'garbage' : (mode as FakeReply);
     };
-    const readFails = (w: World) =>
-      ['down', 'error', 'slow', 'late', 'offline'].includes(w.redis);
-    const chargeLost = (w: World) =>
-      ['charge-down', 'charge-error', 'charge-slow'].includes(w.redis);
+    const readOk = (w: World) =>
+      !['down', 'error', 'slow', 'late', 'offline'].includes(w.redis);
+    const chargeOutcome = (w: World): 'ok' | 'late' | 'lost' =>
+      ['up', 'clear-down', 'clear-slow'].includes(w.redis)
+        ? 'ok'
+        : ['late', 'charge-late'].includes(w.redis)
+          ? 'late'
+          : 'lost';
+    const backgroundLands = (w: World) =>
+      ['up', 'late', 'charge-late', 'clear-down', 'clear-slow'].includes(
+        w.redis,
+      );
     const clearFails = (w: World) => w.redis.startsWith('clear-');
     const timed = (w: World) =>
       ['slow', 'late', 'charge-slow', 'charge-late', 'clear-slow'].includes(
@@ -1321,40 +2297,45 @@ describe('PasswordService', () => {
       'foreign-expired': 'b-old',
     };
     const DB_DOWN = 'db unavailable for a@example.com and b@example.com';
-    const counterKey = (email: string) =>
-      `password-reset:misses:${createHash('sha256').update(email).digest('hex')}`;
+    const failuresKey = (code: string) =>
+      `password-reset:token-failures:id-${code}`;
 
     let tokens: Map<string, TokenWithUser>;
     let repoCalls: string[];
     let committed: string[];
     let world: World;
 
-    const seedToken = (
-      code: string,
-      owner: typeof ownerA,
-      expiresInMs: number,
-    ) =>
+    const seedToken = (code: string, owner: typeof ownerA) =>
       tokens.set(code, {
         ...makeToken({
           id: `id-${code}`,
           userId: owner.id,
           token: `h:${code}`,
           type: TokenType.PASSWORD_RESET,
-          expiresAt: new Date(NOW + expiresInMs),
+          expiresAt: new Date(
+            NOW +
+              (code.endsWith('old') ? -3600_000 : 0) +
+              (code.endsWith('live') ? 3600_000 : 0),
+          ),
         }),
         user: owner,
       });
 
-    const seedAll = () => {
+    const ownCode = (presented: Presented) =>
+      presented === 'own-expired'
+        ? 'a-old'
+        : presented === 'own-at-expiry'
+          ? 'a-now'
+          : 'a-live';
+    const foreignCode = (presented: Presented) =>
+      presented === 'foreign-expired' ? 'b-old' : 'b-live';
+
+    const seedWorld = (presented: Presented) => {
       tokens = new Map();
       committed = [];
-      seedToken('a-live', ownerA, 3600_000);
-      seedToken('a-now', ownerA, 0);
-      seedToken('a-old', ownerA, -3600_000);
-      seedToken('b-live', ownerB, 3600_000);
-      seedToken('b-old', ownerB, -3600_000);
+      seedToken(ownCode(presented), ownerA);
+      seedToken(presented === 'foreign-expired' ? 'b-old' : 'b-live', ownerB);
     };
-
     const flush = async () => {
       for (let i = 0; i < 10; i++) {
         await new Promise((resolve) => setImmediate(resolve));
@@ -1363,18 +2344,18 @@ describe('PasswordService', () => {
 
     const applyWorld = (w: World) => {
       world = w;
-      redis.online = w.redis !== 'offline';
+      fakeRedis.online = w.redis !== 'offline';
       const whole = WHOLE_LINK[w.redis];
-      redis.readReply = whole ?? 'ok';
-      redis.chargeReply = whole ?? ONE_COMMAND('charge');
-      redis.writeReply = whole ?? ONE_COMMAND('clear');
+      fakeRedis.readReply = whole ?? 'ok';
+      fakeRedis.chargeReply = whole ?? oneCommand('charge');
+      fakeRedis.writeReply = whole ?? oneCommand('clear');
     };
 
     beforeEach(() => {
+      tokens = new Map();
       repoCalls = [];
+      committed = [];
       world = HEALTHY;
-      seedAll();
-
       const users = [ownerA, ownerB];
       const record =
         <A extends unknown[], R>(name: string, fn: (...args: A) => R) =>
@@ -1395,10 +2376,21 @@ describe('PasswordService', () => {
       (bcrypt.hash as jest.Mock).mockImplementation(
         record('bcrypt.hash', () => Promise.resolve('hashed-password')),
       );
-      tokenService.hashToken.mockImplementation((code: string) => `h:${code}`);
+      tokenService.hashResetCode.mockImplementation(
+        (code: string) => `h:${code}`,
+      );
       authRepository.findUserByEmailIgnoringCase.mockImplementation(
         record('findUserByEmail', (email: string) =>
           Promise.resolve(users.find((u) => u.email === email) ?? null),
+        ),
+      );
+      authRepository.findTokensByUserEmail.mockImplementation(
+        record('findTokensByUserEmail', (email: string) =>
+          Promise.resolve(
+            [...tokens.values()].filter(
+              (t) => t.user.email.toLowerCase() === email.trim().toLowerCase(),
+            ),
+          ),
         ),
       );
       authRepository.findTokenByHashedToken.mockImplementation(
@@ -1414,12 +2406,6 @@ describe('PasswordService', () => {
         record('deleteToken', (id: string) => {
           if (world.db === 'cleanup-fails') return dbDown();
           removeWhere((t) => t.id === id);
-          return Promise.resolve();
-        }),
-      );
-      authRepository.deleteUserTokensByType.mockImplementation(
-        record('deleteUserTokensByType', (userId: string) => {
-          removeWhere((t) => t.userId === userId);
           return Promise.resolve();
         }),
       );
@@ -1482,17 +2468,18 @@ describe('PasswordService', () => {
       presented: Presented,
       state: CapState,
       w: World = HEALTHY,
+      foreignPrior = 0,
     ) => {
       jest.useFakeTimers({ now: NOW, doNotFake: ['setImmediate', 'nextTick'] });
       try {
         applyWorld(w);
-        seedAll();
-        redis.reset();
-        redis.seed(counterKey('a@example.com'), priorFailures[state]);
-        const callerKey = counterKey(email.trim().toLowerCase());
-        if (callerKey !== counterKey('a@example.com')) {
-          redis.seed(callerKey, priorFailures[state]);
+        seedWorld(presented);
+        fakeRedis.reset();
+        fakeRedis.seed(failuresKey(ownCode(presented)), priorFailures[state]);
+        if (foreignPrior > 0) {
+          fakeRedis.seed(failuresKey(foreignCode(presented)), foreignPrior);
         }
+        repoCalls = [];
         let preResponseCalls: string[] = [];
         const settled = call(entry, codeFor[presented], email).then(
           (body): { status: number; body: unknown } => {
@@ -1515,18 +2502,19 @@ describe('PasswordService', () => {
           await jest.advanceTimersByTimeAsync(5000);
         }
         const outcome = await settled;
-        if (w.redis === 'offline') redis.reconnect();
+        if (w.redis === 'offline') fakeRedis.reconnect();
         await flush();
         if (timed(w)) await jest.advanceTimersByTimeAsync(5000);
         await flush();
         const after = {
           ...outcome,
           preResponseCalls,
-          applied: [...redis.applied],
+          applied: [...fakeRedis.applied],
           remaining: [...tokens.keys()].sort(),
-          counter: redis.failures(callerKey),
-          counterA: redis.failures(counterKey('a@example.com')),
-          counterB: redis.failures(counterKey('b@example.com')),
+          ownFailures: fakeRedis.failures(failuresKey(ownCode(presented))),
+          foreignFailures: fakeRedis.failures(
+            failuresKey(foreignCode(presented)),
+          ),
           committed: [...committed],
         };
         applyWorld(HEALTHY);
@@ -1546,14 +2534,9 @@ describe('PasswordService', () => {
     const EXPIRED = new UnauthorizedException(
       'Reset token has expired',
     ).getResponse();
-    const LOCKED = new HttpException(
-      'Too many failed reset attempts. Try again later.',
-      429,
-    ).getResponse();
     const UNAVAILABLE = new ServiceUnavailableException(
       'Password reset is temporarily unavailable. Try again later.',
     ).getResponse();
-    const ALL = ['a-live', 'a-now', 'a-old', 'b-live', 'b-old'];
     const LOG_LEVELS = ['log', 'error', 'warn', 'debug', 'verbose'] as const;
     const SECRETS = [
       'a@example.com',
@@ -1562,122 +2545,150 @@ describe('PasswordService', () => {
       'ghost@example.com',
       ...Object.values(codeFor),
     ];
-    const without = (...codes: string[]) =>
-      ALL.filter((c) => !codes.includes(c));
 
     type Expected = {
       status: number;
       body: unknown;
       remaining: string[];
-      counter: number | undefined;
-      counterA: number | undefined;
-      counterB: number | undefined;
+      ownFailures: number | undefined;
+      foreignFailures: number | undefined;
       committed: string[];
       followUp: number;
     };
 
     const outcomeFor = (
       entry: Entry,
+      emailOwnsA: boolean,
       presented: Presented,
       state: CapState,
       w: World,
-    ): Omit<Expected, 'followUp' | 'counterA'> => {
+    ): Omit<Expected, 'followUp'> => {
+      const own = ownCode(presented);
+      const foreign = foreignCode(presented);
+      const all = [own, foreign].sort();
       if (w.db === 'cleanup-fails') {
-        const healthyDb = outcomeFor(entry, presented, state, {
+        const healthyDb = outcomeFor(entry, emailOwnsA, presented, state, {
           ...w,
           db: 'ok',
         });
-        const consumed = healthyDb.committed.length > 0 ? ['a-live'] : [];
-        return { ...healthyDb, remaining: without(...consumed) };
+        return {
+          ...healthyDb,
+          remaining: healthyDb.committed.length > 0 ? [foreign] : all,
+        };
       }
       const prior = priorFailures[state];
-      const code = codeFor[presented];
-      const foreign = presented.startsWith('foreign');
-      const raced = w.db === 'raced' ? [code] : [];
-      const ownerCharged = foreign && !chargeLost(w) ? 1 : undefined;
-      const answer = (
+      const isForeign = presented.startsWith('foreign');
+      const presentedCode =
+        presented === 'unknown' ? undefined : isForeign ? foreign : own;
+      const raced = w.db === 'raced';
+      const foreignBurned =
+        presented === 'foreign-live' &&
+        w.db !== 'lookup-fails' &&
+        chargeOutcome(w) !== 'ok';
+      const left = (codes: string[]) =>
+        codes.filter(
+          (c) =>
+            !(raced && c === presentedCode) &&
+            !(foreignBurned && c === foreign),
+        );
+      const foreignFailures =
+        presented === 'foreign-live' &&
+        w.db !== 'lookup-fails' &&
+        backgroundLands(w)
+          ? 1
+          : undefined;
+      const result = (
         status: number,
         body: unknown,
         remaining: string[],
-        counter: number | undefined,
-        counterB: number | undefined = undefined,
+        ownFailures: number | undefined,
         committed: string[] = [],
-      ) => ({ status, body, remaining, counter, counterB, committed });
-      const cleared = clearFails(w) ? prior : undefined;
-
-      if (readFails(w)) return answer(503, UNAVAILABLE, ALL, prior);
-      if (state === 'over') {
-        const revoked = foreign && w.db !== 'lookup-fails';
-        return answer(
-          429,
-          LOCKED,
-          revoked ? without(code) : without(...raced),
-          prior,
-          revoked ? ownerCharged : undefined,
-        );
-      }
-      if (w.db === 'lookup-fails') {
-        return answer(500, DB_DOWN, ALL, prior);
-      }
-      if (presented === 'own-live') {
-        if (entry === 'validate') {
-          return answer(
-            200,
-            { message: 'Valid reset token' },
-            without(...raced),
-            cleared,
+      ) => ({
+        status,
+        body,
+        remaining,
+        ownFailures,
+        foreignFailures,
+        committed,
+      });
+      const missed = (status: number, body: unknown, ownListed: boolean) => {
+        const chargesOwn = emailOwnsA && ownListed;
+        const charge = chargeOutcome(w);
+        if (charge !== 'ok') {
+          return result(
+            503,
+            UNAVAILABLE,
+            left(all),
+            charge === 'late' && chargesOwn ? prior + 1 : prior,
           );
         }
-        if (w.db === 'raced')
-          return answer(404, NOT_FOUND, without('a-live'), prior);
-        if (w.db === 'write-fails' || w.db === 'sessions-fail') {
-          return answer(500, DB_DOWN, ALL, prior);
+        if (!chargesOwn) {
+          return result(status, body, left(all), prior);
         }
-        return answer(
-          200,
-          { message: 'Password has been reset successfully' },
-          without('a-live'),
-          cleared,
-          undefined,
-          ['updateUser', 'deleteAllUserSessions'],
+        const failures = prior + 1;
+        return result(
+          status,
+          body,
+          failures >= 5 ? left(all).filter((c) => c !== own) : left(all),
+          failures,
+        );
+      };
+
+      if (w.db === 'lookup-fails') {
+        return {
+          ...result(500, DB_DOWN, all, prior),
+          foreignFailures: undefined,
+        };
+      }
+      if (!emailOwnsA || isForeign || presented === 'unknown') {
+        return missed(404, NOT_FOUND, true);
+      }
+      if (presented !== 'own-live') {
+        const expired = missed(401, EXPIRED, false);
+        return expired.status === 401
+          ? { ...expired, remaining: [foreign] }
+          : expired;
+      }
+      if (!readOk(w)) return result(503, UNAVAILABLE, left(all), prior);
+      if (prior >= 5) {
+        return result(
+          404,
+          NOT_FOUND,
+          left(all).filter((c) => c !== own),
+          prior,
         );
       }
-      const expired =
-        presented === 'own-at-expiry' || presented === 'own-expired';
-      if (chargeLost(w) || w.redis === 'charge-late') {
-        return answer(
-          503,
-          UNAVAILABLE,
-          without(...raced),
-          w.redis === 'charge-late' ? prior + 1 : prior,
-          ownerCharged,
-        );
+      if (entry === 'validate') {
+        return raced
+          ? result(404, NOT_FOUND, left(all), prior)
+          : result(200, { message: 'Valid reset token' }, left(all), prior);
       }
-      return answer(
-        expired ? 401 : 404,
-        expired ? EXPIRED : NOT_FOUND,
-        expired ? without(code) : without(...raced),
-        prior + 1,
-        ownerCharged,
+      if (raced) return result(404, NOT_FOUND, [foreign], prior);
+      if (w.db === 'write-fails' || w.db === 'sessions-fail') {
+        return result(500, DB_DOWN, all, prior);
+      }
+      return result(
+        200,
+        { message: 'Password has been reset successfully' },
+        [foreign],
+        clearFails(w) ? prior : undefined,
+        ['updateUser', 'deleteAllUserSessions'],
       );
     };
 
     const expectedFor = (
       entry: Entry,
+      emailOwnsA: boolean,
       presented: Presented,
       state: CapState,
       w: World,
-      ownsA: boolean,
     ): Expected => {
-      const outcome = outcomeFor(entry, presented, state, w);
-      const ownerCounter = ownsA ? outcome.counter : priorFailures[state];
+      const outcome = outcomeFor(entry, emailOwnsA, presented, state, w);
       const followUp =
-        (ownerCounter ?? 0) >= 5
-          ? 429
-          : outcome.remaining.includes('a-live')
-            ? 200
-            : 404;
-      return { ...outcome, counterA: ownerCounter, followUp };
+        outcome.remaining.includes('a-live') && (outcome.ownFailures ?? 0) < 5
+          ? 200
+          : 404;
+      return { ...outcome, followUp };
     };
 
     const emails = [
@@ -1708,6 +2719,8 @@ describe('PasswordService', () => {
       'foreign-live',
       'foreign-expired',
     ];
+    const entries: Entry[] = ['validate', 'reset'];
+    const states: CapState[] = ['first', 'last', 'over'];
     const dbModes: DbMode[] = [
       'ok',
       'lookup-fails',
@@ -1736,11 +2749,11 @@ describe('PasswordService', () => {
     const describeWorld = ({ redis: mode, db }: World) =>
       `redis ${mode}, db ${db}`;
     const rows = worlds.flatMap((w) =>
-      (['validate', 'reset'] as Entry[]).flatMap((entry) =>
+      entries.flatMap((entry) =>
         emails
           .filter(({ casing }) => !casing || w.redis === 'up')
           .flatMap(({ label, email, ownsA }) =>
-            (['first', 'last', 'over'] as CapState[]).flatMap((state) =>
+            states.flatMap((state) =>
               presentedCases
                 .filter((p) => ownsA || !p.startsWith('own'))
                 .map((presented) => ({
@@ -1751,7 +2764,7 @@ describe('PasswordService', () => {
                   state,
                   world: w,
                   worldLabel: describeWorld(w),
-                  expected: expectedFor(entry, presented, state, w, ownsA),
+                  expected: expectedFor(entry, ownsA, presented, state, w),
                 })),
             ),
           ),
@@ -1775,24 +2788,20 @@ describe('PasswordService', () => {
             result.remaining.includes('a-live') ? 200 : 404,
           );
         }
-        if (result.status === 404 || result.status === 401) {
-          expect(result.counter).toBeLessThanOrEqual(5);
-        }
         for (const secret of SECRETS) expect(logged).not.toContain(secret);
         expect({
           status: result.status,
           body: result.body,
           remaining: result.remaining,
-          counter: result.counter,
-          counterA: result.counterA,
-          counterB: result.counterB,
+          ownFailures: result.ownFailures,
+          foreignFailures: result.foreignFailures,
           committed: result.committed,
           followUp: result.followUp,
         }).toEqual(expected);
       },
     );
 
-    it('keeps a wrong guess whose charge reply is lost: Redis counted it once, the caller gets 503, and the fifth such miss locks the owner like any other', async () => {
+    it('keeps a wrong guess whose charge reply is lost: Redis counted it once, the caller gets 503, and the fifth such miss locks the code like any other', async () => {
       const result = await run('validate', 'a@example.com', 'unknown', 'last', {
         redis: 'charge-late',
         db: 'ok',
@@ -1800,8 +2809,8 @@ describe('PasswordService', () => {
 
       expect(result.status).toBe(503);
       expect(result.applied.filter((op) => op === 'charge')).toHaveLength(1);
-      expect(result.counter).toBe(5);
-      expect(result.followUp).toBe(429);
+      expect(result.ownFailures).toBe(5);
+      expect(result.followUp).toBe(404);
     });
 
     it('never writes the counter for a valid code, so a lost reply cannot lock out a valid code', async () => {
@@ -1812,7 +2821,7 @@ describe('PasswordService', () => {
 
       expect(result.status).toBe(500);
       expect(result.applied).toEqual(['read']);
-      expect(result.counter).toBe(4);
+      expect(result.ownFailures).toBe(4);
       expect(result.followUp).toBe(200);
     });
 
@@ -1837,77 +2846,10 @@ describe('PasswordService', () => {
       expect(result.followUp).toBe(200);
     });
 
-    it('sends no counter clear while the client is reconnecting, so a stale delete cannot erase a newer count', async () => {
-      jest.useFakeTimers({ now: NOW, doNotFake: ['setImmediate', 'nextTick'] });
-      try {
-        jest
-          .spyOn(Logger.prototype, 'error')
-          .mockImplementation(() => undefined);
-        const evalOnce = redis.eval;
-        jest
-          .spyOn(redis, 'eval')
-          .mockImplementationOnce((...args) => {
-            const read = evalOnce(...args);
-            redis.disconnect();
-            return read;
-          })
-          .mockImplementation(evalOnce);
-
-        const pending = statusOf(
-          call('reset', codeFor['own-live'], 'a@example.com'),
-        );
-        await flush();
-        await jest.advanceTimersByTimeAsync(5000);
-        const status = await pending;
-        redis.seed(counterKey('a@example.com'), 3);
-        redis.reconnect();
-        await flush();
-
-        expect(status).toBe(200);
-        expect(committed).toEqual(['updateUser', 'deleteAllUserSessions']);
-        expect(redis.applied).not.toContain('del');
-        expect(redis.failures(counterKey('a@example.com'))).toBe(3);
-      } finally {
-        jest.useRealTimers();
-      }
-    });
-
-    it('keeps the background owner charge for a foreign code when the link drops before the caller is charged', async () => {
-      jest.useFakeTimers({ now: NOW, doNotFake: ['setImmediate', 'nextTick'] });
-      try {
-        const evalOnce = redis.eval;
-        jest
-          .spyOn(redis, 'eval')
-          .mockImplementationOnce((...args) => {
-            const read = evalOnce(...args);
-            redis.disconnect();
-            return read;
-          })
-          .mockImplementation(evalOnce);
-
-        const status = await statusOf(
-          call('validate', codeFor['foreign-live'], 'a@example.com'),
-        );
-        redis.reconnect();
-        await flush();
-
-        expect(status).toBe(503);
-        expect(redis.failures(counterKey('a@example.com'))).toBeUndefined();
-        expect(redis.failures(counterKey('b@example.com'))).toBe(1);
-      } finally {
-        jest.useRealTimers();
-      }
-    });
-
     it.each(
-      (['validate', 'reset'] as Entry[]).flatMap((entry) =>
+      entries.flatMap((entry) =>
         emails.flatMap(({ label, email }) =>
-          (['first', 'last', 'over'] as CapState[]).map((state) => ({
-            entry,
-            label,
-            email,
-            state,
-          })),
+          states.map((state) => ({ entry, label, email, state })),
         ),
       ),
     )(
@@ -1919,7 +2861,6 @@ describe('PasswordService', () => {
           'foreign-live',
           'foreign-expired',
         ] as Presented[]) {
-          repoCalls = [];
           const { status, body, preResponseCalls } = await run(
             entry,
             email,
@@ -1948,61 +2889,32 @@ describe('PasswordService', () => {
       ]);
     });
 
-    it('revokes a foreign code presented over the cap even when charging its owner fails', async () => {
-      const evalOnce = redis.eval;
-      jest
-        .spyOn(redis, 'eval')
-        .mockImplementationOnce(evalOnce)
-        .mockImplementationOnce(() =>
-          Promise.reject(new Error('Connection is closed.')),
-        )
-        .mockImplementation(evalOnce);
-      const errorSpy = jest
-        .spyOn(Logger.prototype, 'error')
-        .mockImplementation(() => undefined);
+    it('logs a failed token owner charge by error class only', async () => {
+      const spies = LOG_LEVELS.map((level) =>
+        jest.spyOn(Logger.prototype, level).mockImplementation(() => undefined),
+      );
+      const deleteToken = authRepository.deleteToken.getMockImplementation()!;
+      authRepository.deleteToken.mockImplementation((id: string) =>
+        id.startsWith('id-b')
+          ? Promise.reject(
+              new Error('db unavailable for b@example.com, code b-live'),
+            )
+          : deleteToken(id),
+      );
 
-      const result = await run(
-        'reset',
+      await run(
+        'validate',
         'a@example.com',
         'foreign-live',
-        'over',
+        'first',
+        HEALTHY,
+        4,
       );
 
-      expect(result.status).toBe(429);
-      expect(result.remaining).toEqual(without('b-live'));
-      expect(errorSpy).toHaveBeenCalledWith(
-        'Failed to charge reset token owner (Error)',
-      );
-      errorSpy.mockRestore();
-    });
-
-    it('logs a failed revocation over the cap without changing the 429', async () => {
-      authRepository.deleteToken.mockRejectedValue(
-        Object.assign(new Error('db unavailable for b@example.com'), {
-          code: 'P1001',
-        }),
-      );
-      const errorSpy = jest
-        .spyOn(Logger.prototype, 'error')
-        .mockImplementation(() => undefined);
-
-      const result = await run(
-        'reset',
-        'a@example.com',
-        'foreign-live',
-        'over',
-      );
-
-      expect(result.status).toBe(429);
-      expect(result.body).toEqual(LOCKED);
-      expect(result.counterB).toBe(1);
-      expect(errorSpy).toHaveBeenCalledWith(
-        'Failed to revoke presented reset code (P1001)',
-      );
-      expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(
-        'b@example.com',
-      );
-      errorSpy.mockRestore();
+      const logged = JSON.stringify(spies.map((spy) => spy.mock.calls));
+      spies.forEach((spy) => spy.mockRestore());
+      expect(logged).toContain('Failed to charge reset token owner (Error)');
+      for (const secret of SECRETS) expect(logged).not.toContain(secret);
     });
   });
 

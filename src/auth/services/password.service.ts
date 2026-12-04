@@ -5,16 +5,24 @@ import {
   UnauthorizedException,
   BadRequestException,
   Inject,
-  HttpException,
-  HttpStatus,
+  OnModuleDestroy,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
+import { Prisma } from '@prisma/client';
 import { RedisService } from '@/redis/redis.service';
 import { TokenService } from './token.service';
-import { ResetAttemptCounter } from './reset-attempt-counter';
+import {
+  IssuanceAdmission,
+  IssuanceBudget,
+  ResetAttemptCounter,
+} from './reset-attempt-counter';
+import {
+  ResetRedisConnection,
+  resetRedisOptions,
+} from './reset-redis-connection';
 import { isTokenExpired } from './token-expiry';
-import { generateToken } from '@/shared/utils/generate-token';
+import { generateResetCode } from '@/shared/utils/generate-token';
 import {
   TokenType,
   RequestResetDto,
@@ -28,19 +36,29 @@ import { AppEvents, UserPasswordChangedEvent } from '@/shared/events';
 import {
   AUTH_REPOSITORY,
   IAuthRepository,
-  TokenWithUser,
+  TokenOwnerEmailChangedError,
 } from '../repositories';
 
 const RESET_MAX_FAILED_ATTEMPTS = 5;
-const RESET_ATTEMPT_WINDOW_MS = 60 * 60 * 1000;
+const RESET_MAX_ISSUANCES = 5;
+const RESET_COUNTER_WINDOW_MS = 60 * 60 * 1000;
+const RESET_CODE_LIFETIME_HOURS = 24;
+const RESET_CODE_LIFETIME_MS = RESET_CODE_LIFETIME_HOURS * 60 * 60 * 1000;
+const RESET_CODE_MAX_COLLISION_RETRIES = 5;
 const RESET_REDIS_TIMEOUT_MS = 2000;
+export const RESET_REDIS_MAX_IN_FLIGHT = 32;
+export const RESET_REDIS_TRIP_AFTER_TIMEOUTS = 3;
+export const RESET_REDIS_COOLDOWN_MS = 1000;
+export const RESET_UNOWNED_MISS_KEY = 'password-reset:unowned-misses';
 
 const normalizeEmail = (email: string) => email.toLowerCase().trim();
 
 @Injectable()
-export class PasswordService {
+export class PasswordService implements OnModuleDestroy {
   private readonly logger = new Logger(PasswordService.name);
-  private readonly attempts: ResetAttemptCounter;
+  private readonly resetRedis: ResetRedisConnection;
+  private readonly tokenFailures: ResetAttemptCounter;
+  private readonly issuances: IssuanceBudget;
 
   constructor(
     @Inject(AUTH_REPOSITORY)
@@ -49,69 +67,60 @@ export class PasswordService {
     private readonly tokenService: TokenService,
     private readonly redis: RedisService,
   ) {
-    this.attempts = new ResetAttemptCounter(
-      redis.client,
-      RESET_ATTEMPT_WINDOW_MS,
-      RESET_REDIS_TIMEOUT_MS,
+    this.resetRedis = new ResetRedisConnection(
+      () =>
+        redis.client.duplicate(
+          resetRedisOptions(
+            RESET_REDIS_TIMEOUT_MS,
+            redis.client.options?.connectionName,
+          ),
+        ),
+      {
+        timeoutMs: RESET_REDIS_TIMEOUT_MS,
+        maxInFlight: RESET_REDIS_MAX_IN_FLIGHT,
+        tripAfterTimeouts: RESET_REDIS_TRIP_AFTER_TIMEOUTS,
+        cooldownMs: RESET_REDIS_COOLDOWN_MS,
+      },
+    );
+    this.tokenFailures = new ResetAttemptCounter(
+      this.resetRedis,
+      RESET_CODE_LIFETIME_MS,
+    );
+    this.issuances = new IssuanceBudget(
+      this.resetRedis,
+      RESET_COUNTER_WINDOW_MS,
+      RESET_MAX_ISSUANCES,
     );
   }
 
-  private resetMissesKey(email: string): string {
+  async onModuleDestroy(): Promise<void> {
+    await this.resetRedis.close();
+  }
+
+  private tokenFailuresKey(tokenId: string): string {
+    return `password-reset:token-failures:${tokenId}`;
+  }
+
+  private issuanceKey(email: string): string {
     const digest = createHash('sha256')
       .update(normalizeEmail(email))
       .digest('hex');
-    return `password-reset:misses:${digest}`;
+    return `password-reset:issued:${digest}`;
   }
 
-  private unavailable() {
+  private unavailable(
+    context: string,
+    error: unknown,
+  ): ServiceUnavailableException {
+    this.logFailure(context, error);
     return new ServiceUnavailableException(
       'Password reset is temporarily unavailable. Try again later.',
     );
   }
 
-  private tooManyAttempts() {
-    return new HttpException(
-      'Too many failed reset attempts. Try again later.',
-      HttpStatus.TOO_MANY_REQUESTS,
-    );
-  }
-
-  private async assertUnderCap(token: string, email: string) {
-    let misses: number;
+  private async clearTokenFailures(tokenId: string) {
     try {
-      misses = await this.attempts.misses(this.resetMissesKey(email));
-    } catch (error) {
-      this.logFailure('Failed to read reset attempts', error);
-      throw this.unavailable();
-    }
-    if (misses >= RESET_MAX_FAILED_ATTEMPTS) {
-      this.inBackground(
-        this.revokeForeignCode(token, email),
-        'Failed to resolve presented reset code',
-      );
-      throw this.tooManyAttempts();
-    }
-  }
-
-  private async chargedVerdict(
-    email: string,
-    verdict: HttpException,
-  ): Promise<HttpException> {
-    let misses: number;
-    try {
-      misses = await this.attempts.chargeMiss(this.resetMissesKey(email));
-    } catch (error) {
-      this.logFailure('Failed to count reset attempt', error);
-      throw this.unavailable();
-    }
-    return misses > RESET_MAX_FAILED_ATTEMPTS
-      ? this.tooManyAttempts()
-      : verdict;
-  }
-
-  private async clearResetAttempts(email: string) {
-    try {
-      await this.attempts.clear(this.resetMissesKey(email));
+      await this.tokenFailures.clear(this.tokenFailuresKey(tokenId));
     } catch (error) {
       this.logFailure('Failed to clear reset attempts', error);
     }
@@ -128,96 +137,162 @@ export class PasswordService {
     this.logger.error(`${context} (${kind})`);
   }
 
-  private async chargeTokenOwner(resetToken: TokenWithUser) {
-    const misses = await this.attempts.recordMiss(
-      this.resetMissesKey(resetToken.user.email),
+  private async chargeForeignToken(tokenId: string) {
+    let failures: number;
+    try {
+      failures = await this.tokenFailures.chargeMiss(
+        this.tokenFailuresKey(tokenId),
+      );
+    } catch (error) {
+      await this.deleteQuietly(tokenId, 'Failed to burn reset code');
+      throw error;
+    }
+    if (failures >= RESET_MAX_FAILED_ATTEMPTS) {
+      await this.authRepository.deleteToken(tokenId);
+    }
+  }
+
+  private async chargeOwnedTokens(email: string) {
+    const ownedTokens = (
+      await this.authRepository.findTokensByUserEmail(
+        email,
+        TokenType.PASSWORD_RESET,
+      )
+    ).filter((owned) => !isTokenExpired(owned));
+    const chargedKeys =
+      ownedTokens.length > 0
+        ? ownedTokens.map((owned) => this.tokenFailuresKey(owned.id))
+        : [RESET_UNOWNED_MISS_KEY];
+    const charges = await Promise.allSettled(
+      chargedKeys.map((key) => this.tokenFailures.chargeMiss(key)),
     );
-    if (misses > RESET_MAX_FAILED_ATTEMPTS) {
-      await this.authRepository.deleteToken(resetToken.id);
+    for (const [i, owned] of ownedTokens.entries()) {
+      const charge = charges[i];
+      if (
+        charge.status === 'fulfilled' &&
+        charge.value >= RESET_MAX_FAILED_ATTEMPTS
+      ) {
+        await this.deleteQuietly(owned.id, 'Failed to burn reset code');
+      }
+    }
+    const failed = charges.find((charge) => charge.status === 'rejected');
+    if (failed) {
+      throw this.unavailable('Failed to count reset attempt', failed.reason);
     }
   }
 
-  private async revokeForeignCode(token: string, email: string) {
-    const presented = await this.findPresentedCode(token);
-    if (!presented || this.isOwnedBy(presented, email)) return;
-    await this.chargeOwnerAndRevoke(presented);
-  }
-
-  private async chargeOwnerAndRevoke(presented: TokenWithUser) {
-    const [charge, revoke] = await Promise.allSettled([
-      this.attempts.recordMiss(this.resetMissesKey(presented.user.email)),
-      this.authRepository.deleteToken(presented.id),
-    ]);
-    if (charge.status === 'rejected') {
-      this.logFailure('Failed to charge reset token owner', charge.reason);
-    }
-    if (revoke.status === 'rejected') {
-      this.logFailure('Failed to revoke presented reset code', revoke.reason);
+  private async deleteQuietly(tokenId: string, context: string) {
+    try {
+      await this.authRepository.deleteToken(tokenId);
+    } catch (error) {
+      this.logFailure(context, error);
     }
   }
 
-  private inBackground(task: Promise<void>, context: string) {
-    task.catch((error: unknown) => this.logFailure(context, error));
-  }
-
-  private isOwnedBy(resetToken: TokenWithUser, email: string) {
-    return normalizeEmail(resetToken.user.email) === normalizeEmail(email);
-  }
-
-  private findPresentedCode(token: string) {
-    return this.authRepository.findTokenByHashedToken(
-      this.tokenService.hashToken(token),
-      TokenType.PASSWORD_RESET,
-    );
+  private async failuresOf(tokenId: string) {
+    try {
+      return await this.tokenFailures.misses(this.tokenFailuresKey(tokenId));
+    } catch (error) {
+      throw this.unavailable('Failed to read reset attempts', error);
+    }
   }
 
   private async findOwnedLiveCode(token: string, email: string) {
-    const resetToken = await this.findPresentedCode(token);
+    const resetToken = await this.authRepository.findTokenByHashedToken(
+      this.tokenService.hashResetCode(token),
+      TokenType.PASSWORD_RESET,
+    );
+    const ownsResetToken =
+      resetToken &&
+      normalizeEmail(resetToken.user.email) === normalizeEmail(email);
 
-    if (!resetToken) {
-      throw await this.chargedVerdict(
-        email,
-        new NotFoundException('Invalid reset token'),
-      );
+    if (ownsResetToken) {
+      const failures = isTokenExpired(resetToken)
+        ? 0
+        : await this.failuresOf(resetToken.id);
+      if (isTokenExpired(resetToken)) {
+        return this.rejectExpired(resetToken.id, email);
+      }
+      if (failures < RESET_MAX_FAILED_ATTEMPTS) {
+        return resetToken;
+      }
+      await this.deleteQuietly(resetToken.id, 'Failed to burn reset code');
+      throw new NotFoundException('Invalid reset token');
     }
 
-    if (!this.isOwnedBy(resetToken, email)) {
-      let verdict: HttpException | undefined;
-      try {
-        verdict = await this.chargedVerdict(
-          email,
-          new NotFoundException('Invalid reset token'),
+    try {
+      await this.chargeOwnedTokens(email);
+    } finally {
+      if (resetToken && !ownsResetToken && !isTokenExpired(resetToken)) {
+        this.chargeForeignToken(resetToken.id).catch((error: unknown) =>
+          this.logFailure('Failed to charge reset token owner', error),
         );
-        throw verdict;
-      } finally {
-        if (verdict?.getStatus() === 429) {
-          this.inBackground(
-            this.chargeOwnerAndRevoke(resetToken),
-            'Failed to revoke presented reset code',
-          );
-        } else {
-          this.inBackground(
-            this.chargeTokenOwner(resetToken),
-            'Failed to charge reset token owner',
-          );
+      }
+    }
+    throw new NotFoundException('Invalid reset token');
+  }
+
+  private async rejectExpired(tokenId: string, email: string): Promise<never> {
+    await this.chargeOwnedTokens(email);
+    await this.deleteQuietly(tokenId, 'Failed to delete expired reset code');
+    throw new UnauthorizedException('Reset token has expired');
+  }
+
+  private async releaseIssuance(
+    email: string,
+    admission: IssuanceAdmission,
+  ): Promise<void> {
+    try {
+      await this.issuances.release(this.issuanceKey(email), admission.window);
+    } catch (error) {
+      this.logFailure('Failed to release reset issuance', error);
+    }
+  }
+
+  private async issueResetCode(
+    userId: string,
+    deliveryEmail: string,
+  ): Promise<string> {
+    for (let attempt = 1; ; attempt++) {
+      const { token, expiresAt } = generateResetCode(RESET_CODE_LIFETIME_HOURS);
+      const id = randomUUID();
+      try {
+        await this.authRepository.replaceUserToken({
+          id,
+          userId,
+          token: this.tokenService.hashResetCode(token),
+          expiresAt,
+          type: TokenType.PASSWORD_RESET,
+          expectedEmail: deliveryEmail,
+        });
+        return token;
+      } catch (error) {
+        if (!(error instanceof Prisma.PrismaClientKnownRequestError)) {
+          if (await this.storedCodeOwnedBy(id, userId, error)) return token;
+          throw error;
+        }
+        if (
+          error.code !== 'P2002' ||
+          attempt >= RESET_CODE_MAX_COLLISION_RETRIES
+        ) {
+          throw error;
         }
       }
     }
+  }
 
-    if (isTokenExpired(resetToken)) {
-      const verdict = await this.chargedVerdict(
-        email,
-        new UnauthorizedException('Reset token has expired'),
-      );
-      try {
-        await this.authRepository.deleteToken(resetToken.id);
-      } catch (error) {
-        this.logFailure('Failed to delete expired reset code', error);
-      }
-      throw verdict;
+  private async storedCodeOwnedBy(
+    id: string,
+    userId: string,
+    storeError: unknown,
+  ): Promise<boolean> {
+    let stored: Awaited<ReturnType<IAuthRepository['findTokenById']>>;
+    try {
+      stored = await this.authRepository.findTokenById(id);
+    } catch {
+      throw storeError;
     }
-
-    return resetToken;
+    return stored?.userId === userId;
   }
 
   /**
@@ -230,9 +305,27 @@ export class PasswordService {
     userAgent?: string,
   ): Promise<{ message: string }> {
     const { email } = data;
-    const user = await this.authRepository.findUserByEmailIgnoringCase(email);
+    let admission: IssuanceAdmission;
+    try {
+      admission = await this.issuances.admit(this.issuanceKey(email));
+    } catch (error) {
+      throw this.unavailable('Failed to count reset attempt', error);
+    }
+    if (!admission.admitted) {
+      return { message: 'Password reset token sent' };
+    }
+
+    let user: Awaited<
+      ReturnType<IAuthRepository['findUserByEmailIgnoringCase']>
+    >;
+    try {
+      user = await this.authRepository.findUserByEmailIgnoringCase(email);
+    } catch (error) {
+      await this.releaseIssuance(email, admission);
+      throw error;
+    }
     if (!user) {
-      throw new NotFoundException('User not found');
+      return { message: 'Password reset token sent' };
     }
 
     // Security: alert the user when a reset is requested from an unfamiliar IP.
@@ -263,20 +356,19 @@ export class PasswordService {
       }
     }
 
-    // Delete any existing reset tokens
-    await this.authRepository.deleteUserTokensByType(
-      user.id,
-      TokenType.PASSWORD_RESET,
-    );
-
-    // Generate new reset token (24 hour expiry)
-    const { token, expiresAt } = generateToken(24);
-    await this.authRepository.createToken({
-      userId: user.id,
-      token: this.tokenService.hashToken(token),
-      expiresAt,
-      type: TokenType.PASSWORD_RESET,
-    });
+    let token: string;
+    try {
+      token = await this.issueResetCode(user.id, user.email);
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError ||
+        error instanceof TokenOwnerEmailChangedError
+      ) {
+        await this.releaseIssuance(email, admission);
+      }
+      this.logFailure('Failed to store reset code', error);
+      return { message: 'Password reset token sent' };
+    }
 
     // Emit event for password reset notification (handled by PasswordEventListener)
     this.eventEmitter.emit('password.reset_requested', {
@@ -299,10 +391,17 @@ export class PasswordService {
     email: string,
     data: ValidateResetTokenDto, // eslint-disable-line @typescript-eslint/no-unused-vars
   ): Promise<{ message: string }> {
-    await this.assertUnderCap(token, email);
-    await this.findOwnedLiveCode(token, email);
-
-    await this.clearResetAttempts(email);
+    const resetToken = await this.findOwnedLiveCode(token, email);
+    const current = await this.authRepository.findTokenByHashedToken(
+      this.tokenService.hashResetCode(token),
+      TokenType.PASSWORD_RESET,
+    );
+    if (current?.id !== resetToken.id) {
+      throw new NotFoundException('Invalid reset token');
+    }
+    if (isTokenExpired(current)) {
+      await this.rejectExpired(current.id, email);
+    }
 
     return { message: 'Valid reset token' };
   }
@@ -319,18 +418,17 @@ export class PasswordService {
     ip?: string,
     userAgent?: string,
   ): Promise<{ message: string }> {
-    await this.assertUnderCap(token, email);
     const resetToken = await this.findOwnedLiveCode(token, email);
     const hashedPassword = await bcrypt.hash(newPassword, 10);
     await this.authRepository.transaction(async (tx) => {
-      if (!(await tx.consumeToken(resetToken.id))) {
+      if (!(await tx.consumeToken(resetToken.id, normalizeEmail(email)))) {
         throw new NotFoundException('Invalid reset token');
       }
       await tx.updateUser(resetToken.userId, { passwordHash: hashedPassword });
       await tx.deleteAllUserSessions(resetToken.userId);
     });
 
-    await this.clearResetAttempts(email);
+    await this.clearTokenFailures(resetToken.id);
 
     // The reset succeeded with a token delivered to the account's email, so the
     // requester has proven control of the account. Only now is it safe to trust

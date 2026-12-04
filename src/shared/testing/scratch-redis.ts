@@ -37,7 +37,7 @@ export function scratchRedisEndpoint(url: string): ScratchRedisEndpoint {
     parsed.search === '' &&
     parsed.hash === '' &&
     LOOPBACK_HOSTS.has(host) &&
-    /^[1-9]\d*$/.test(database);
+    /^(?:[1-9]|1[0-5])$/.test(database);
   if (!parsed || !isScratch) return refuse();
   return {
     host,
