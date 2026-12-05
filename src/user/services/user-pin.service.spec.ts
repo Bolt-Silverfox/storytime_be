@@ -270,9 +270,8 @@ describe('UserPinService', () => {
     });
 
     it('expires the code one hour of elapsed time after issue across a DST change', async () => {
-      const originalTz = process.env.TZ;
-      process.env.TZ = 'America/New_York';
       const issuedAt = new Date('2026-11-01T05:30:00.000Z');
+      expect(issuedAt.getTimezoneOffset()).toBe(240);
       jest.useFakeTimers({ now: issuedAt, doNotFake: ['nextTick'] });
       mockUserRepository.findUserById.mockResolvedValue(mockUser);
       mockUserRepository.issuePinResetToken.mockResolvedValue('issued');
@@ -284,7 +283,6 @@ describe('UserPinService', () => {
         await service.requestPinResetOtp('user-123');
       } finally {
         jest.useRealTimers();
-        process.env.TZ = originalTz;
       }
 
       const [{ expiresAt }] = mockUserRepository.issuePinResetToken.mock
