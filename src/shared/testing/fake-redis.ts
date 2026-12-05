@@ -2,6 +2,7 @@ import {
   ADMIT_ISSUANCE,
   COUNT_MISS,
   READ_MISSES,
+  REFUND_MISS,
   RELEASE_ISSUANCE,
 } from '@/auth/services/reset-attempt-counter';
 
@@ -22,6 +23,7 @@ export class FakeRedisClient {
   online = true;
   readReply: FakeReply = 'ok';
   chargeReply: FakeReply = 'ok';
+  chargeReplyFor: ((key: string) => FakeReply | undefined) | null = null;
   writeReply: FakeReply = 'ok';
   selectReply: FakeSelectReply = 'ok';
   options: { db?: number } = {};
@@ -143,7 +145,7 @@ export class FakeRedisClient {
     if (script === COUNT_MISS) {
       return this.send(
         'charge',
-        this.chargeReply,
+        this.chargeReplyFor?.(key) ?? this.chargeReply,
         () => {
           this.evictIfExpired(key);
           const misses = Number(this.values.get(key) ?? 0) + 1;
@@ -153,6 +155,15 @@ export class FakeRedisClient {
         },
         () => null,
       );
+    }
+    if (script === REFUND_MISS) {
+      return this.send('refund', this.writeReply, () => {
+        this.evictIfExpired(key);
+        const misses = Number(this.values.get(key) ?? 0);
+        if (misses <= 0) return 0;
+        this.values.set(key, String(misses - 1));
+        return misses - 1;
+      });
     }
     if (script === ADMIT_ISSUANCE) {
       const [, capacity, proposed] = args;

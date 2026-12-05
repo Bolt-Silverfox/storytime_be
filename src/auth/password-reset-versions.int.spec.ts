@@ -320,6 +320,94 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
     });
   });
 
+  describe('guess budget per account', () => {
+    const accountMisses = async (email: string) =>
+      Number(
+        (await redis.get(
+          `password-reset:account-misses:${createHash('sha256')
+            .update(email)
+            .digest('hex')}`,
+        )) ?? 0,
+      );
+
+    it('refuses a fresh code once 10 wrong guesses were spent across earlier codes and both versions', async () => {
+      const email = await newUser();
+      const first = await requestCode('v1', email);
+      for (let i = 0; i < 5; i++) {
+        expect((await validate('v1', email, wrongCode(first))).status).toBe(
+          404,
+        );
+      }
+      const second = await requestCode('v2', email);
+      for (let i = 0; i < 5; i++) {
+        expect((await validate('v2', email, wrongCode(second))).status).toBe(
+          404,
+        );
+      }
+      const third = await requestCode('v1', email);
+
+      const refused = await validate('v1', email, third);
+      expect(refused.status).toBe(404);
+      expect(refused.body).toMatchObject({
+        success: false,
+        message: 'Invalid reset token',
+      });
+      expect((await reset('v1', email, third)).status).toBe(404);
+      expect(await passwordChanged(email)).toBe(false);
+    });
+
+    it('counts every guess of a concurrent burst and then refuses the right code', async () => {
+      const email = await newUser();
+      const code = await requestCode('v2', email);
+
+      const burst = await Promise.all(
+        Array.from({ length: 15 }, (_, i) =>
+          validate('v2', email, String(10_000_000 + i)),
+        ),
+      );
+
+      expect(burst.map((res) => res.status)).toEqual(Array(15).fill(404));
+      expect(await accountMisses(email)).toBe(15);
+      expect((await validate('v2', email, code)).status).toBe(404);
+      expect((await reset('v2', email, code)).status).toBe(404);
+      expect(await passwordChanged(email)).toBe(false);
+    });
+
+    it('refuses the right code after a burst that mixes it with wrong guesses spends the budget', async () => {
+      const email = await newUser();
+      const code = await requestCode('v1', email);
+      for (let i = 0; i < 4; i++) {
+        await validate('v1', email, String(100_000 + i));
+      }
+
+      const burst = await Promise.all([
+        ...Array.from({ length: 10 }, (_, i) =>
+          validate('v1', email, String(200_000 + i)),
+        ),
+        validate('v1', email, code),
+      ]);
+
+      const rightAccepted = burst[10].status === 201;
+      expect(burst.slice(0, 10).map((res) => res.status)).toEqual(
+        Array(10).fill(404),
+      );
+      expect(await accountMisses(email)).toBe(rightAccepted ? 14 : 15);
+      expect((await validate('v1', email, code)).status).toBe(404);
+    });
+
+    it('lets the owner reset after a few typos and starts the next reset with a full budget', async () => {
+      const email = await newUser();
+      const code = await requestCode('v1', email);
+      for (let i = 0; i < 3; i++) {
+        await validate('v1', email, wrongCode(code));
+      }
+
+      expect((await validate('v1', email, code)).status).toBe(201);
+      expect((await reset('v1', email, code)).status).toBe(200);
+      expect(await accountMisses(email)).toBe(0);
+    });
+  });
+
   describe('across versions', () => {
     it('rejects a v2 code on v1 and counts it as a wrong guess', async () => {
       const email = await newUser();

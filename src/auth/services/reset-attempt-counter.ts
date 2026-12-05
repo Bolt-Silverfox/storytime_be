@@ -17,6 +17,14 @@ end
 return misses
 `;
 
+export const REFUND_MISS = `
+local misses = tonumber(redis.call('GET', KEYS[1]) or '0')
+if misses > 0 then
+  return redis.call('DECR', KEYS[1])
+end
+return 0
+`;
+
 export const ADMIT_ISSUANCE = `
 local window = redis.call('HGET', KEYS[1], 'window')
 if not window then
@@ -102,6 +110,10 @@ export class ResetAttemptCounter {
       client.eval(COUNT_MISS, 1, key, String(this.windowMs)),
     );
     return this.toCount(misses);
+  }
+
+  async refund(key: string): Promise<void> {
+    await this.redis.run((client) => client.eval(REFUND_MISS, 1, key));
   }
 
   async clear(key: string): Promise<void> {

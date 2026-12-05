@@ -15,8 +15,8 @@ import { THROTTLE_LIMITS } from '@/shared/config/throttle.config';
 import { API_V2_ROUTE_BASE } from '@/shared/config/api-prefix';
 import {
   RequestResetDto,
-  ResetPasswordDto,
-  ValidateResetTokenDto,
+  ResetPasswordV2Dto,
+  ValidateResetTokenV2Dto,
 } from './dto/auth.dto';
 import { PasswordService } from './services/password.service';
 
@@ -68,11 +68,11 @@ export class PasswordResetV2Controller {
     description:
       'The code is bound to the email it was sent to and stops working after 5 wrong guesses. Codes from /api/v1 are not accepted.',
   })
-  @ApiBody({ type: ValidateResetTokenDto })
+  @ApiBody({ type: ValidateResetTokenV2Dto })
   @ApiResponse({ status: 200, description: 'Valid reset token' })
   @ApiResponse({ status: 404, description: 'Invalid reset token' })
   @ApiResponse({ status: 401, description: 'Reset token has expired' })
-  async validateResetToken(@Body() body: ValidateResetTokenDto) {
+  async validateResetToken(@Body() body: ValidateResetTokenV2Dto) {
     return this.passwordService.validateResetToken(
       body.token,
       body.email,
@@ -90,14 +90,14 @@ export class PasswordResetV2Controller {
     description:
       'Consumes the code and signs out every session of the account. Codes from /api/v1 are not accepted.',
   })
-  @ApiBody({ type: ResetPasswordDto })
+  @ApiBody({ type: ResetPasswordV2Dto })
   @ApiResponse({
     status: 200,
     description: 'Password has been reset successfully',
   })
   @ApiResponse({ status: 404, description: 'Invalid reset token' })
   @ApiResponse({ status: 401, description: 'Reset token has expired' })
-  async resetPassword(@Body() body: ResetPasswordDto, @Req() req: Request) {
+  async resetPassword(@Body() body: ResetPasswordV2Dto, @Req() req: Request) {
     return this.passwordService.resetPassword(
       body.token,
       body.email,

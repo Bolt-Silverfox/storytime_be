@@ -42,6 +42,8 @@ import {
 
 const RESET_MAX_FAILED_ATTEMPTS = 5;
 const RESET_MAX_ISSUANCES = 5;
+const RESET_MAX_ACCOUNT_ATTEMPTS = 10;
+const RESET_ACCOUNT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const RESET_COUNTER_WINDOW_MS = 60 * 60 * 1000;
 const RESET_CODE_LIFETIME_HOURS = 24;
 const RESET_CODE_LIFETIME_MS = RESET_CODE_LIFETIME_HOURS * 60 * 60 * 1000;
@@ -53,6 +55,8 @@ export const RESET_REDIS_COOLDOWN_MS = 1000;
 export const RESET_UNOWNED_MISS_KEY = 'password-reset:unowned-misses';
 
 const normalizeEmail = (email: string) => email.toLowerCase().trim();
+const emailDigest = (email: string) =>
+  createHash('sha256').update(normalizeEmail(email)).digest('hex');
 
 @Injectable()
 export class PasswordService implements OnModuleDestroy {
@@ -60,6 +64,7 @@ export class PasswordService implements OnModuleDestroy {
   private readonly resetRedis: ResetRedisConnection;
   private readonly tokenFailures: ResetAttemptCounter;
   private readonly issuances: IssuanceBudget;
+  private readonly accountAttempts: ResetAttemptCounter;
 
   constructor(
     @Inject(AUTH_REPOSITORY)
@@ -87,6 +92,10 @@ export class PasswordService implements OnModuleDestroy {
       this.resetRedis,
       RESET_CODE_LIFETIME_MS,
     );
+    this.accountAttempts = new ResetAttemptCounter(
+      this.resetRedis,
+      RESET_ACCOUNT_WINDOW_MS,
+    );
     this.issuances = new IssuanceBudget(
       this.resetRedis,
       RESET_COUNTER_WINDOW_MS,
@@ -103,10 +112,41 @@ export class PasswordService implements OnModuleDestroy {
   }
 
   private issuanceKey(email: string): string {
-    const digest = createHash('sha256')
-      .update(normalizeEmail(email))
-      .digest('hex');
-    return `password-reset:issued:${digest}`;
+    return `password-reset:issued:${emailDigest(email)}`;
+  }
+
+  private accountAttemptsKey(email: string): string {
+    return `password-reset:account-misses:${emailDigest(email)}`;
+  }
+
+  private async chargeAccountAttempt(email: string) {
+    let attempts: number;
+    try {
+      attempts = await this.accountAttempts.chargeMiss(
+        this.accountAttemptsKey(email),
+      );
+    } catch (error) {
+      throw this.unavailable('Failed to count reset attempt', error);
+    }
+    if (attempts > RESET_MAX_ACCOUNT_ATTEMPTS) {
+      throw new NotFoundException('Invalid reset token');
+    }
+  }
+
+  private async refundAccountAttempt(email: string) {
+    try {
+      await this.accountAttempts.refund(this.accountAttemptsKey(email));
+    } catch (error) {
+      this.logFailure('Failed to refund reset attempt', error);
+    }
+  }
+
+  private async clearAccountAttempts(email: string) {
+    try {
+      await this.accountAttempts.clear(this.accountAttemptsKey(email));
+    } catch (error) {
+      this.logFailure('Failed to clear reset attempts', error);
+    }
   }
 
   private unavailable(
@@ -215,6 +255,7 @@ export class PasswordService implements OnModuleDestroy {
     email: string,
     version: ResetCodeVersion,
   ) {
+    await this.chargeAccountAttempt(email);
     const resetToken = await this.findResetCode(token, version);
     const ownsResetToken =
       resetToken &&
@@ -419,6 +460,7 @@ export class PasswordService implements OnModuleDestroy {
     if (isTokenExpired(current)) {
       await this.rejectExpired(current.id, email);
     }
+    await this.refundAccountAttempt(email);
 
     return { message: 'Valid reset token' };
   }
@@ -447,6 +489,7 @@ export class PasswordService implements OnModuleDestroy {
     });
 
     await this.clearTokenFailures(resetToken.id);
+    await this.clearAccountAttempts(email);
 
     // The reset succeeded with a token delivered to the account's email, so the
     // requester has proven control of the account. Only now is it safe to trust

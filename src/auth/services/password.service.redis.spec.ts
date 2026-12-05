@@ -1,7 +1,7 @@
 import { HttpException, OnModuleDestroy } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { createServer, connect, Server, Socket } from 'net';
-import { randomBytes, randomUUID } from 'crypto';
+import { createHash, randomBytes, randomUUID } from 'crypto';
 import { Redis, RedisOptions } from 'ioredis';
 import { PasswordService, RESET_REDIS_MAX_IN_FLIGHT } from './password.service';
 import { TokenService } from './token.service';
@@ -14,7 +14,7 @@ import {
 import { makeToken, makeUser } from '@/shared/testing/prisma-fixtures';
 import { TokenType } from '../dto/auth.dto';
 import { RespCommandReader } from '@/shared/testing/resp-command-reader';
-import { IssuanceBudget } from './reset-attempt-counter';
+import { IssuanceBudget, ResetAttemptCounter } from './reset-attempt-counter';
 import {
   ResetRedisConnection,
   resetRedisOptions,
@@ -93,6 +93,11 @@ d('PasswordService reset attempts against a real Redis', () => {
     );
 
   const counterKey = () => `password-reset:token-failures:${tokenId}`;
+  const accountCounterKey = `password-reset:account-misses:${createHash(
+    'sha256',
+  )
+    .update(email)
+    .digest('hex')}`;
   const spareCounterKey = () =>
     `password-reset:token-failures:${tokenId}-spare`;
   const waitFor = async (condition: () => boolean | Promise<boolean>) => {
@@ -277,7 +282,13 @@ d('PasswordService reset attempts against a real Redis', () => {
     if (!sentinelWritten) return;
     await (
       await scratchAdmin()
-    ).del(counterKey(), spareCounterKey(), pendingAdminKey(), probeAdminKey());
+    ).del(
+      counterKey(),
+      spareCounterKey(),
+      accountCounterKey,
+      pendingAdminKey(),
+      probeAdminKey(),
+    );
   });
 
   const replyProxy = async (
@@ -460,6 +471,7 @@ d('PasswordService reset attempts against a real Redis', () => {
         'on',
         `>${secret}`,
         `~${counterKey()}`,
+        `~${accountCounterKey}`,
         '+eval',
         '+get',
         '+incr',
@@ -516,6 +528,42 @@ d('PasswordService reset attempts against a real Redis', () => {
       databaseZero.disconnect();
       await (await scratchAdmin()).call('ACL', 'DELUSER', noSelectUser);
     }
+  });
+
+  describe('attempt refund on the real Redis', () => {
+    let connection: ResetRedisConnection;
+    let counter: ResetAttemptCounter;
+
+    beforeEach(() => {
+      connection = new ResetRedisConnection(
+        () =>
+          new Redis({ ...endpoint, ...resetRedisOptions(2000, clientName) }),
+        {
+          timeoutMs: 2000,
+          maxInFlight: 4,
+          tripAfterTimeouts: 3,
+          cooldownMs: 1000,
+        },
+      );
+      counter = new ResetAttemptCounter(connection, 86_400_000);
+    });
+    afterEach(() => connection.close());
+
+    it('takes back one charged attempt and keeps the window TTL', async () => {
+      await counter.chargeMiss(counterKey());
+      await counter.chargeMiss(counterKey());
+
+      await counter.refund(counterKey());
+
+      expect(await admin.get(counterKey())).toBe('1');
+      expect(await admin.pttl(counterKey())).toBeGreaterThan(86_000_000);
+    });
+
+    it('creates no counter when the window it would refund has already expired', async () => {
+      await counter.refund(counterKey());
+
+      expect(await admin.exists(counterKey())).toBe(0);
+    });
   });
 
   describe('issuance budget on the real Redis', () => {
@@ -626,14 +674,14 @@ d('PasswordService reset attempts against a real Redis', () => {
     expect(await admin.ttl(key)).toBeLessThanOrEqual(86_400);
   });
 
-  it('counts every one of twenty concurrent wrong guesses against the code and burns it', async () => {
+  it('counts all twenty concurrent wrong guesses against the account, lets only ten reach the code, and burns it', async () => {
     const statuses = await Promise.all(
       Array.from({ length: 20 }, () => guessWrong()),
     );
 
     expect(statuses.every((s) => s === 404)).toBe(true);
-    const key = counterKey();
-    expect(await admin.get(key)).toBe('20');
+    expect(await admin.get(accountCounterKey)).toBe('20');
+    expect(await admin.get(counterKey())).toBe('10');
     expect(tokens.size).toBe(0);
   });
 

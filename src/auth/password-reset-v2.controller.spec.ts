@@ -195,6 +195,36 @@ describe('password reset routes by API version', () => {
     });
   });
 
+  describe('swagger examples', () => {
+    let doc: ReturnType<typeof SwaggerModule.createDocument>;
+    beforeAll(async () => {
+      const { app } = await makeApp();
+      doc = SwaggerModule.createDocument(app, new DocumentBuilder().build());
+      await app.close();
+    });
+
+    const tokenExample = (version: string, route: string) => {
+      const body = doc.paths[`/api/${version}/auth/${route}`].post
+        ?.requestBody as { content: Record<string, { schema: object }> };
+      const ref = (
+        body.content['application/json'].schema as { $ref: string }
+      ).$ref.split('/')[3];
+      const schema = doc.components!.schemas![ref] as {
+        properties: { token: { example: string } };
+      };
+      return schema.properties.token.example;
+    };
+
+    it.each([
+      ['v1', 'validate-reset-token', '123456'],
+      ['v1', 'reset-password', '123456'],
+      ['v2', 'validate-reset-token', '12345678'],
+      ['v2', 'reset-password', '12345678'],
+    ])('documents a %s %s code like %s', (version, route, example) => {
+      expect(tokenExample(version, route)).toBe(example);
+    });
+  });
+
   describe('throttling', () => {
     const bodies: Record<string, object> = {
       'request-password-reset': { email },
