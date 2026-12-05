@@ -17,7 +17,7 @@ module.exports = {
   collectCoverageFrom: ['**/*.(t|j)s'],
   coverageDirectory: './coverage',
   testEnvironment: 'node',
-  globalSetup: '<rootDir>/test/jest-global-setup.js',
+  globalSetup: '<rootDir>/test/jest-global-setup.ts',
   // @nestjs/jwt 12, @nestjs/event-emitter 12 and @nestjs/schedule 12 ship
   // ESM only (no `require` condition, no CJS build). Jest's CJS runtime
   // cannot require them, so they must be transformed rather than passed
