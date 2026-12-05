@@ -13,7 +13,6 @@ import { makeToken, makeUser } from '@/shared/testing/prisma-fixtures';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { TokenType } from '../dto/auth.dto';
 import {
-  ResourceNotFoundException,
   InvalidTokenException,
   TokenExpiredException,
 } from '@/shared/exceptions';
@@ -129,6 +128,7 @@ describe('EmailVerificationService', () => {
 
       // Act
       const result = await service.sendEmailVerification('test@example.com');
+      await new Promise(setImmediate);
 
       // Assert
       expect(result).toEqual({ message: 'Verification email sent' });
@@ -156,17 +156,50 @@ describe('EmailVerificationService', () => {
       );
     });
 
-    it('should throw ResourceNotFoundException when user is not found', async () => {
-      // Arrange
-      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
+    it('answers an unknown email exactly as it answers a known one', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValueOnce(
+        mockUser,
+      );
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
+      const known = await service.sendEmailVerification('test@example.com');
 
-      // Act & Assert
-      await expect(
-        service.sendEmailVerification('nonexistent@example.com'),
-      ).rejects.toThrow(ResourceNotFoundException);
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValueOnce(null);
+      const unknown = await service.sendEmailVerification(
+        'nonexistent@example.com',
+      );
+
+      expect(unknown).toEqual(known);
     });
 
-    it('answers like an unknown email, and sends nothing, when the account moved to another email before the code was stored', async () => {
+    it('does nothing beyond the lookup for an unknown email', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
+
+      await service.sendEmailVerification('nonexistent@example.com');
+      await new Promise(setImmediate);
+
+      expect(authRepository.findUserByEmailIgnoringCase).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(authRepository.replaceUserToken).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('answers a known email before the token is written', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
+      authRepository.replaceUserToken.mockReturnValue(
+        new Promise(() => undefined),
+      );
+
+      await expect(
+        service.sendEmailVerification('test@example.com'),
+      ).resolves.toEqual({ message: 'Verification email sent' });
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('answers like an unknown email, and sends and logs nothing, when the account moved to another email before the code was stored', async () => {
+      const errorSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
       authRepository.replaceUserToken.mockRejectedValue(
         new TokenOwnerEmailChangedError(),
@@ -174,21 +207,33 @@ describe('EmailVerificationService', () => {
 
       await expect(
         service.sendEmailVerification('test@example.com'),
-      ).rejects.toBeInstanceOf(ResourceNotFoundException);
+      ).resolves.toEqual({ message: 'Verification email sent' });
+      await new Promise(setImmediate);
 
       expect(eventEmitter.emit).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
     });
 
-    it('keeps the previous verification token when its replacement cannot be stored, and sends nothing', async () => {
+    it('keeps the previous verification token when its replacement cannot be stored, sends nothing, and logs the failure without the email', async () => {
+      const errorSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
-      authRepository.replaceUserToken.mockRejectedValue(new Error('db down'));
+      authRepository.replaceUserToken.mockRejectedValue(
+        new Error('db down for test@example.com'),
+      );
 
       await expect(
         service.sendEmailVerification('test@example.com'),
-      ).rejects.toThrow('db down');
+      ).resolves.toEqual({ message: 'Verification email sent' });
+      await new Promise(setImmediate);
 
       expect(authRepository.deleteUserTokensByType).not.toHaveBeenCalled();
       expect(eventEmitter.emit).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(
+        'test@example.com',
+      );
     });
   });
 

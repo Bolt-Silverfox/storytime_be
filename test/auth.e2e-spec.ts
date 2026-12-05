@@ -241,12 +241,22 @@ describe('Authentication (e2e)', () => {
   };
 
   const registerUser = async (email: string) => {
+    const events = app.get(EventEmitter2);
+    const verificationSent = new Promise<void>((resolve) => {
+      const onSent = (payload: { email: string }) => {
+        if (payload.email !== email) return;
+        events.off('email.verification_requested', onSent);
+        resolve();
+      };
+      events.on('email.verification_requested', onSent);
+    });
     const res = await request(server).post('/api/v1/auth/register').send({
       email,
       password: testUser.password,
       fullName: testUser.fullName,
     });
     expect(res.status).toBe(200);
+    await verificationSent;
     return res;
   };
 
@@ -612,6 +622,19 @@ describe('Authentication (e2e)', () => {
 
       // May succeed or fail based on email service config
       expect([200, 404, 500]).toContain(res.status);
+    });
+
+    it('answers an unknown email exactly as it answers a registered one', async () => {
+      const known = await request(server)
+        .post('/api/v1/auth/send-verification')
+        .send({ email: testUser.email });
+      const unknown = await request(server)
+        .post('/api/v1/auth/send-verification')
+        .send({ email: 'never-registered@example.com' });
+
+      expect(known.status).toBe(200);
+      expect(unknown.status).toBe(known.status);
+      expect(unknown.body).toEqual(known.body);
     });
 
     it('should reject with invalid email format', async () => {
