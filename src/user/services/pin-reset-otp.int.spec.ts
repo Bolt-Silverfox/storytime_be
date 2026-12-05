@@ -368,6 +368,12 @@ describeDb.each([
 
     expect(sentOtps.get(first.email)).toBe('123456');
     expect(sentOtps.get(second.email)).toBe('123456');
+    await expect(
+      flows.validatePinResetOtp(first.id, '123456'),
+    ).resolves.toMatchObject({ success: true });
+    await expect(
+      flows.validatePinResetOtp(second.id, '123456'),
+    ).resolves.toMatchObject({ success: true });
   });
 });
 
