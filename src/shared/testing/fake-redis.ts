@@ -197,7 +197,12 @@ export class FakeRedisClient {
         this.chargeReplyFor?.(key) ?? this.chargeReply,
         () => {
           this.evictIfExpired(key);
-          this.leasesOf(key).delete(attempt);
+          const leases = this.leasesOf(key);
+          leases.delete(attempt);
+          if (leases.size === 0 && !this.values.has(key)) {
+            this.ttls.delete(key);
+            this.deadlines.delete(key);
+          }
           const misses = Number(this.values.get(key) ?? 0) + 1;
           this.values.set(key, String(misses));
           heal();
