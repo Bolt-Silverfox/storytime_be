@@ -153,28 +153,52 @@ export class PasswordService implements OnModuleDestroy {
         error instanceof NotFoundException ||
         error instanceof UnauthorizedException
       ) {
+        let live: boolean;
         try {
-          await this.accountAttempts.confirmMiss(
+          live = await this.accountAttempts.confirmMiss(
             this.accountAttemptsKey(email),
             attempt,
           );
         } catch (confirmError) {
           throw this.unavailable('Failed to count reset attempt', confirmError);
         }
+        if (!live) throw this.lapsed();
       }
       throw error;
     }
   }
 
   private async releaseAccountAttempt(email: string, attempt: string) {
+    let live: boolean;
     try {
-      await this.accountAttempts.release(
+      live = await this.accountAttempts.release(
         this.accountAttemptsKey(email),
         attempt,
       );
     } catch (error) {
       throw this.unavailable('Failed to release reset attempt', error);
     }
+    if (!live) throw this.lapsed();
+  }
+
+  private async ensureAttemptLive(email: string, attempt: string) {
+    let live: boolean;
+    try {
+      live = await this.accountAttempts.isLive(
+        this.accountAttemptsKey(email),
+        attempt,
+      );
+    } catch (error) {
+      throw this.unavailable('Failed to check reset attempt', error);
+    }
+    if (!live) throw this.lapsed();
+  }
+
+  private lapsed(): ServiceUnavailableException {
+    this.logger.warn('Reset attempt outlasted its lease');
+    return new ServiceUnavailableException(
+      'Password reset is temporarily unavailable. Try again later.',
+    );
   }
 
   private async clearAccountAttempts(email: string) {
@@ -523,6 +547,7 @@ export class PasswordService implements OnModuleDestroy {
     const resetToken = await this.settleAttempt(email, attempt, async () => {
       const owned = await this.findOwnedLiveCode(token, email, version);
       const hashedPassword = await bcrypt.hash(newPassword, 10);
+      await this.ensureAttemptLive(email, attempt);
       await this.authRepository.transaction(async (tx) => {
         if (!(await tx.consumeToken(owned.id, normalizeEmail(email)))) {
           throw new NotFoundException('Invalid reset token');

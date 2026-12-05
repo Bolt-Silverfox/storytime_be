@@ -42,6 +42,7 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
   let app: INestApplication;
   let prisma: PrismaClient;
   let redis: Redis;
+  let repository: PrismaAuthRepository;
   const issued: { email: string; resetToken: string }[] = [];
   let seq = 0;
 
@@ -101,6 +102,7 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
       (event: { email: string; resetToken: string }) => issued.push(event),
     );
 
+    repository = new PrismaAuthRepository(prisma as unknown as PrismaService);
     const moduleRef = await Test.createTestingModule({
       controllers: [AuthController, PasswordResetV2Controller],
       providers: [
@@ -109,9 +111,7 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
         { provide: JwtService, useValue: {} },
         {
           provide: AUTH_REPOSITORY,
-          useValue: new PrismaAuthRepository(
-            prisma as unknown as PrismaService,
-          ),
+          useValue: repository,
         },
         { provide: RedisService, useValue: { client: redis } },
         { provide: EventEmitter2, useValue: events },
@@ -321,6 +321,8 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
   });
 
   describe('guess budget per account', () => {
+    afterEach(() => jest.restoreAllMocks());
+
     const accountMisses = async (email: string) =>
       Number(
         (await redis.hget(
@@ -360,6 +362,7 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
     it('counts every guess of a concurrent burst and then refuses the right code', async () => {
       const email = await newUser();
       const code = await requestCode('v2', email);
+      const lookups = jest.spyOn(repository, 'findTokenByHashedToken');
 
       const burst = await Promise.all(
         Array.from({ length: 15 }, () =>
@@ -368,6 +371,7 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
       );
 
       expect(burst.map((res) => res.status)).toEqual(Array(15).fill(404));
+      expect(lookups).toHaveBeenCalledTimes(10);
       expect(await accountMisses(email)).toBe(15);
       expect((await validate('v2', email, code)).status).toBe(404);
       expect((await reset('v2', email, code)).status).toBe(404);
@@ -381,6 +385,8 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
         await validate('v1', email, wrongCode(code));
       }
 
+      const lookups = jest.spyOn(repository, 'findTokenByHashedToken');
+
       const burst = await Promise.all([
         ...Array.from({ length: 10 }, () =>
           validate('v1', email, wrongCode(code)),
@@ -388,11 +394,12 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
         validate('v1', email, code),
       ]);
 
-      const rightAccepted = burst[10].status === 201;
       expect(burst.slice(0, 10).map((res) => res.status)).toEqual(
         Array(10).fill(404),
       );
-      expect(await accountMisses(email)).toBe(rightAccepted ? 14 : 15);
+      expect(lookups).toHaveBeenCalledTimes(12);
+      const rightAnswered = burst[10].status === 201 ? 1 : 0;
+      expect((await accountMisses(email)) + rightAnswered).toBe(15);
       expect((await validate('v1', email, code)).status).toBe(404);
     });
 

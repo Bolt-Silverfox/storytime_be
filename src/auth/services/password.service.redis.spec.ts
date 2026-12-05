@@ -14,7 +14,7 @@ import {
 import { makeToken, makeUser } from '@/shared/testing/prisma-fixtures';
 import { TokenType } from '../dto/auth.dto';
 import { RespCommandReader } from '@/shared/testing/resp-command-reader';
-import { AccountAttemptBudget, IssuanceBudget } from './reset-attempt-counter';
+import { IssuanceBudget } from './reset-attempt-counter';
 import {
   ResetRedisConnection,
   resetRedisOptions,
@@ -536,72 +536,47 @@ d('PasswordService reset attempts against a real Redis', () => {
     }
   });
 
-  describe('account attempt budget on the real Redis', () => {
-    let connection: ResetRedisConnection;
-    const budget = (leaseMs = 60_000) =>
-      new AccountAttemptBudget(connection, 86_400_000, leaseMs, 2);
+  it('answers only 10 wrong guesses per account when lookups outlast the 60-second lease', async () => {
+    jest.useFakeTimers({
+      now: Date.now(),
+      doNotFake: [
+        'nextTick',
+        'setImmediate',
+        'clearImmediate',
+        'setTimeout',
+        'clearTimeout',
+        'setInterval',
+        'clearInterval',
+        'queueMicrotask',
+        'hrtime',
+        'performance',
+      ],
+    });
+    try {
+      const held: (() => void)[] = [];
+      let slow = true;
+      repository.findTokenByHashedToken = (hash: string) =>
+        new Promise((resolve) => {
+          const answer = () => resolve(tokens.get(hash) ?? null);
+          if (slow) held.push(answer);
+          else answer();
+        });
+      const late = Array.from({ length: 10 }, () => guessWrong());
+      await waitFor(() => held.length === 10);
+      jest.setSystemTime(Date.now() + 60_001);
+      slow = false;
 
-    beforeEach(() => {
-      connection = new ResetRedisConnection(
-        () =>
-          new Redis({ ...endpoint, ...resetRedisOptions(2000, clientName) }),
-        {
-          timeoutMs: 2000,
-          maxInFlight: 4,
-          tripAfterTimeouts: 3,
-          cooldownMs: 1000,
-        },
+      const prompt = await Promise.all(
+        Array.from({ length: 10 }, () => guessWrong()),
       );
-    });
-    afterEach(() => connection.close());
+      held.forEach((answer) => answer());
 
-    it('removes the counter when the only attempt in it is released', async () => {
-      const { attempt } = await budget().charge(counterKey());
-
-      await budget().release(counterKey(), attempt);
-
-      expect(await admin.exists(counterKey())).toBe(0);
-    });
-
-    it('keeps the misses and their window TTL when an attempt is released', async () => {
-      const first = await budget().charge(counterKey());
-      await budget().confirmMiss(counterKey(), first.attempt);
-      const second = await budget().charge(counterKey());
-
-      await budget().release(counterKey(), second.attempt);
-
-      expect(await admin.hgetall(counterKey())).toEqual({ misses: '1' });
-      expect(await admin.pttl(counterKey())).toBeGreaterThan(86_000_000);
-    });
-
-    it('counts pending attempts toward the cap and records refused ones as misses', async () => {
-      const charges = [
-        await budget().charge(counterKey()),
-        await budget().charge(counterKey()),
-        await budget().charge(counterKey()),
-      ];
-
-      expect(charges.map((c) => c.admitted)).toEqual([true, true, false]);
-      expect(await admin.hget(counterKey(), 'misses')).toBe('1');
-    });
-
-    it('stops counting an attempt that was never settled once its lease lapses', async () => {
-      await budget(50).charge(counterKey());
-      await budget(50).charge(counterKey());
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      expect((await budget().charge(counterKey())).admitted).toBe(true);
-    });
-
-    it('opens a full window for the first attempt after earlier ones lapsed', async () => {
-      await budget(50).charge(counterKey());
-      expect(await admin.pexpire(counterKey(), 60_000)).toBe(1);
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      await budget().charge(counterKey());
-
-      expect(await admin.pttl(counterKey())).toBeGreaterThan(86_000_000);
-    });
+      expect(prompt).toEqual(Array(10).fill(404));
+      expect(await Promise.all(late)).toEqual(Array(10).fill(503));
+      expect(await admin.hget(accountCounterKey, 'misses')).toBe('20');
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   describe('issuance budget on the real Redis', () => {

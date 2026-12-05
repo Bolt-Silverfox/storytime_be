@@ -18,8 +18,7 @@ return misses
 `;
 
 export const CHARGE_ATTEMPT = `
-local clock = redis.call('TIME')
-local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+local now = tonumber(ARGV[5])
 local live = 0
 local fields = redis.call('HGETALL', KEYS[1])
 for i = 1, #fields, 2 do
@@ -45,16 +44,37 @@ return attempts
 `;
 
 export const CONFIRM_MISS = `
-redis.call('HDEL', KEYS[1], 'pending:' .. ARGV[2])
-local misses = redis.call('HINCRBY', KEYS[1], 'misses', 1)
+local field = 'pending:' .. ARGV[2]
+local deadline = tonumber(redis.call('HGET', KEYS[1], field) or '0')
+redis.call('HDEL', KEYS[1], field)
+redis.call('HINCRBY', KEYS[1], 'misses', 1)
 if redis.call('PTTL', KEYS[1]) < 0 then
   redis.call('PEXPIRE', KEYS[1], ARGV[1])
 end
-return misses
+if deadline > tonumber(ARGV[3]) then
+  return 1
+end
+return 0
 `;
 
 export const RELEASE_ATTEMPT = `
-return redis.call('HDEL', KEYS[1], 'pending:' .. ARGV[1])
+local field = 'pending:' .. ARGV[1]
+local deadline = tonumber(redis.call('HGET', KEYS[1], field) or '0')
+redis.call('HDEL', KEYS[1], field)
+if deadline > tonumber(ARGV[2]) then
+  return 1
+end
+return 0
+`;
+
+export const CHECK_ATTEMPT = `
+local field = 'pending:' .. ARGV[1]
+local deadline = tonumber(redis.call('HGET', KEYS[1], field) or '0')
+if deadline > tonumber(ARGV[2]) then
+  return 1
+end
+redis.call('HDEL', KEYS[1], field)
+return 0
 `;
 
 export const ADMIT_ISSUANCE = `
@@ -157,6 +177,7 @@ export class AccountAttemptBudget {
     private readonly windowMs: number,
     private readonly leaseMs: number,
     private readonly capacity: number,
+    private readonly now: () => number = () => Date.now(),
   ) {}
 
   async charge(key: string): Promise<AttemptCharge> {
@@ -170,26 +191,53 @@ export class AccountAttemptBudget {
         String(this.leaseMs),
         String(this.capacity),
         attempt,
+        String(this.now()),
       ),
     );
     return { admitted: toCount(attempts) <= this.capacity, attempt };
   }
 
-  async confirmMiss(key: string, attempt: string): Promise<void> {
-    await this.redis.run((client) =>
-      client.eval(CONFIRM_MISS, 1, key, String(this.windowMs), attempt),
+  async confirmMiss(key: string, attempt: string): Promise<boolean> {
+    return toLive(
+      await this.redis.run((client) =>
+        client.eval(
+          CONFIRM_MISS,
+          1,
+          key,
+          String(this.windowMs),
+          attempt,
+          String(this.now()),
+        ),
+      ),
     );
   }
 
-  async release(key: string, attempt: string): Promise<void> {
-    await this.redis.run((client) =>
-      client.eval(RELEASE_ATTEMPT, 1, key, attempt),
+  async release(key: string, attempt: string): Promise<boolean> {
+    return toLive(
+      await this.redis.run((client) =>
+        client.eval(RELEASE_ATTEMPT, 1, key, attempt, String(this.now())),
+      ),
+    );
+  }
+
+  async isLive(key: string, attempt: string): Promise<boolean> {
+    return toLive(
+      await this.redis.run((client) =>
+        client.eval(CHECK_ATTEMPT, 1, key, attempt, String(this.now())),
+      ),
     );
   }
 
   async clear(key: string): Promise<void> {
     await this.redis.run((client) => client.del(key));
   }
+}
+
+function toLive(reply: unknown): boolean {
+  if (reply !== 0 && reply !== 1) {
+    throw new Error('Reset attempt lease unreadable');
+  }
+  return reply === 1;
 }
 
 function toCount(value: unknown): number {
