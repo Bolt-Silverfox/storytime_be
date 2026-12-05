@@ -742,7 +742,10 @@ describe('PasswordService', () => {
             email: mockUser.email,
           }),
         ).resolves.toBeDefined();
-        expect(tokenService.hashResetCode).toHaveBeenLastCalledWith(lastCode);
+        expect(tokenService.hashResetCode).toHaveBeenLastCalledWith(
+          lastCode,
+          'v2',
+        );
       });
 
       it('does not count a denied request, so a slot refunded by a failed fifth replacement admits exactly one more', async () => {
@@ -1002,6 +1005,7 @@ describe('PasswordService', () => {
       expect(result).toEqual({ message: 'Valid reset token' });
       expect(tokenService.hashResetCode).toHaveBeenCalledWith(
         'raw-reset-token',
+        'v2',
       );
       expect(authRepository.findTokenByHashedToken).toHaveBeenCalledWith(
         'hashed-reset-token',
@@ -2915,6 +2919,179 @@ describe('PasswordService', () => {
       spies.forEach((spy) => spy.mockRestore());
       expect(logged).toContain('Failed to charge reset token owner (Error)');
       for (const secret of SECRETS) expect(logged).not.toContain(secret);
+    });
+  });
+
+  describe('API versions', () => {
+    const email = 'test@example.com';
+    let stored: Map<string, TokenWithUser>;
+
+    const store = (hash: string, id: string) => {
+      const token: TokenWithUser = {
+        ...liveResetCode({ id, token: hash, userId: mockUser.id }),
+        user: mockUser,
+      };
+      stored.set(hash, token);
+      return token;
+    };
+
+    beforeEach(() => {
+      stored = new Map();
+      tokenService.hashResetCode.mockImplementation(
+        (code: string, version: string) => `keyed-${version}:${code}`,
+      );
+      tokenService.hashToken.mockImplementation((code) => `unkeyed:${code}`);
+      authRepository.findTokenByHashedToken.mockImplementation((hash) =>
+        Promise.resolve(stored.get(hash) ?? null),
+      );
+      authRepository.findTokensByUserEmail.mockImplementation(() =>
+        Promise.resolve([...stored.values()]),
+      );
+      authRepository.deleteToken.mockImplementation((id) => {
+        for (const [hash, token] of stored) {
+          if (token.id === id) stored.delete(hash);
+        }
+        return Promise.resolve();
+      });
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(mockUser);
+      authRepository.replaceUserToken.mockResolvedValue(makeToken());
+    });
+
+    it.each([
+      ['v1', 6],
+      ['v2', 8],
+    ] as const)(
+      'issues a %s code of %i digits stored under that version digest',
+      async (version, digits) => {
+        await service.requestPasswordReset(
+          { email },
+          undefined,
+          undefined,
+          version,
+        );
+
+        expect(generateResetCode).toHaveBeenCalledWith(24, digits);
+        expect(authRepository.replaceUserToken).toHaveBeenCalledWith(
+          expect.objectContaining({
+            token: `keyed-${version}:raw-reset-token`,
+          }),
+        );
+      },
+    );
+
+    it('issues 8-digit codes when no version is named', async () => {
+      await service.requestPasswordReset({ email });
+
+      expect(generateResetCode).toHaveBeenCalledWith(24, 8);
+    });
+
+    it.each([
+      ['v1', 'v2'],
+      ['v2', 'v1'],
+    ] as const)(
+      'rejects a %s code on %s and counts the try against the cap',
+      async (issuedOn, triedOn) => {
+        store(`keyed-${issuedOn}:12345678`, 'token-x');
+
+        await expectHttpRejection(
+          service.validateResetToken(
+            '12345678',
+            email,
+            { token: '12345678', email },
+            triedOn,
+          ),
+          NotFoundException,
+          404,
+          'Invalid reset token',
+        );
+        for (let i = 0; i < 4; i++) {
+          await service
+            .validateResetToken(`0000000${i}`, email, {} as never, issuedOn)
+            .catch(() => undefined);
+        }
+
+        await expectHttpRejection(
+          service.validateResetToken(
+            '12345678',
+            email,
+            { token: '12345678', email },
+            issuedOn,
+          ),
+          NotFoundException,
+          404,
+          'Invalid reset token',
+        );
+        expect(stored.size).toBe(0);
+      },
+    );
+
+    it('resets with a code v1.6.0 stored under the unkeyed hash on v1', async () => {
+      const legacy = store('unkeyed:048213', 'legacy-1');
+
+      await expect(
+        service.validateResetToken('048213', email, {} as never, 'v1'),
+      ).resolves.toEqual({ message: 'Valid reset token' });
+      await expect(
+        service.resetPassword(
+          '048213',
+          email,
+          'NewPass1#',
+          {} as never,
+          undefined,
+          undefined,
+          'v1',
+        ),
+      ).resolves.toEqual({ message: 'Password has been reset successfully' });
+      expect(resetTx.consumeToken).toHaveBeenCalledWith(legacy.id, email);
+    });
+
+    it('prefers the keyed v1 code over an unkeyed match', async () => {
+      store('unkeyed:048213', 'legacy-1');
+      const keyed = store('keyed-v1:048213', 'keyed-1');
+
+      await service.resetPassword(
+        '048213',
+        email,
+        'NewPass1#',
+        {} as never,
+        undefined,
+        undefined,
+        'v1',
+      );
+
+      expect(resetTx.consumeToken).toHaveBeenCalledWith(keyed.id, email);
+    });
+
+    it.each([[undefined], ['v2' as const]])(
+      'never looks up the unkeyed hash on v2 (version %s)',
+      async (version) => {
+        store('unkeyed:048213', 'legacy-1');
+
+        await expectHttpRejection(
+          service.validateResetToken('048213', email, {} as never, version),
+          NotFoundException,
+          404,
+          'Invalid reset token',
+        );
+        expect(tokenService.hashToken).not.toHaveBeenCalled();
+      },
+    );
+
+    it('burns a v1.6.0 code after 5 wrong guesses on v1', async () => {
+      store('unkeyed:048213', 'legacy-1');
+      for (let i = 0; i < 5; i++) {
+        await service
+          .validateResetToken(`00000${i}`, email, {} as never, 'v1')
+          .catch(() => undefined);
+      }
+
+      await expectHttpRejection(
+        service.validateResetToken('048213', email, {} as never, 'v1'),
+        NotFoundException,
+        404,
+        'Invalid reset token',
+      );
+      expect(authRepository.deleteToken).toHaveBeenCalledWith('legacy-1');
     });
   });
 

@@ -15,9 +15,31 @@ describe('generateResetCode', () => {
   });
 
   it('draws uniformly from all 8-digit values via the CSPRNG', () => {
-    generateResetCode();
+    generateResetCode(24, 8);
 
     expect(randomInt).toHaveBeenCalledWith(0, 100_000_000);
+  });
+
+  it('draws uniformly from all 6-digit values when asked for 6 digits', () => {
+    generateResetCode(24, 6);
+
+    expect(randomInt).toHaveBeenCalledWith(0, 1_000_000);
+  });
+
+  it.each([
+    [0, '000000'],
+    [42, '000042'],
+    [999_999, '999999'],
+  ])('renders %i as the 6-digit string %s', (value, expected) => {
+    randomInt.mockReturnValueOnce(value);
+
+    expect(generateResetCode(24, 6).token).toBe(expected);
+  });
+
+  it('always yields exactly 6 digits when asked for 6', () => {
+    for (let i = 0; i < 200; i++) {
+      expect(generateResetCode(24, 6).token).toMatch(/^\d{6}$/);
+    }
   });
 
   it.each([
@@ -27,19 +49,19 @@ describe('generateResetCode', () => {
   ])('renders %i as the zero-padded string %s', (value, expected) => {
     randomInt.mockReturnValueOnce(value);
 
-    expect(generateResetCode().token).toBe(expected);
+    expect(generateResetCode(24, 8).token).toBe(expected);
   });
 
   it('always yields exactly 8 digits', () => {
     for (let i = 0; i < 200; i++) {
-      expect(generateResetCode().token).toMatch(/^\d{8}$/);
+      expect(generateResetCode(24, 8).token).toMatch(/^\d{8}$/);
     }
   });
 
   it('expires after the requested number of hours', () => {
     const before = Date.now();
 
-    const { expiresAt } = generateResetCode(24);
+    const { expiresAt } = generateResetCode(24, 8);
 
     const hours = (expiresAt.getTime() - before) / 3_600_000;
     expect(hours).toBeGreaterThan(23.99);
@@ -64,7 +86,7 @@ describe('token expiry across a daylight-saving change', () => {
         springsForward:
           new Date(${issuedAt}).getTimezoneOffset() -
           dayLater.getTimezoneOffset(),
-        generateResetCode: generateResetCode(24).expiresAt.getTime(),
+        generateResetCode: generateResetCode(24, 8).expiresAt.getTime(),
         generateToken: generateToken(24).expiresAt.getTime(),
       }));
     `;

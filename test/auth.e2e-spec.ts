@@ -37,6 +37,7 @@ import { createHash } from 'crypto';
 import * as bcrypt from 'bcryptjs';
 import { TokenType } from '../src/auth/dto/auth.dto';
 import { resetCodeDigest } from '../src/auth/services/reset-code-digest';
+import { applyApiPrefix } from '../src/shared/config/api-prefix';
 import { OAuth2Client } from 'google-auth-library';
 
 const E2E_JWT_SECRET = 'test-jwt-secret-key-for-e2e-tests';
@@ -212,7 +213,7 @@ describe('Authentication (e2e)', () => {
       }),
     );
 
-    app.setGlobalPrefix('api/v1');
+    applyApiPrefix(app);
     await app.init();
     server = app.getHttpServer() as Server;
   });
@@ -227,7 +228,7 @@ describe('Authentication (e2e)', () => {
     const user = mockState.users.get(email)!;
     const token =
       type === TokenType.PASSWORD_RESET
-        ? resetCodeDigest(E2E_JWT_SECRET, raw)
+        ? resetCodeDigest(E2E_JWT_SECRET, raw, 'v1')
         : createHash('sha256').update(raw).digest('hex');
     mockState.tokens.set(token, {
       id: `token-${raw}`,
@@ -686,7 +687,7 @@ describe('Authentication (e2e)', () => {
       expect(issued).toHaveLength(1);
       expect(issued[0]).not.toBe('87654321');
       expect(
-        mockState.tokens.get(resetCodeDigest(E2E_JWT_SECRET, issued[0])),
+        mockState.tokens.get(resetCodeDigest(E2E_JWT_SECRET, issued[0], 'v1')),
       ).toEqual(
         expect.objectContaining({
           userId: user.id,
@@ -698,7 +699,7 @@ describe('Authentication (e2e)', () => {
         .send({ token: issued[0], email });
       expectSuccessResponse(replacement, 201);
       expect(
-        mockState.tokens.has(resetCodeDigest(E2E_JWT_SECRET, '87654321')),
+        mockState.tokens.has(resetCodeDigest(E2E_JWT_SECRET, '87654321', 'v1')),
       ).toBe(false);
       const stale = await request(server)
         .post('/api/v1/auth/validate-reset-token')
@@ -793,7 +794,7 @@ describe('Authentication (e2e)', () => {
       expectSuccessResponse(res, 200);
       expect(user.passwordHash).not.toBe(oldHash);
       expect(
-        mockState.tokens.has(resetCodeDigest(E2E_JWT_SECRET, '12345678')),
+        mockState.tokens.has(resetCodeDigest(E2E_JWT_SECRET, '12345678', 'v1')),
       ).toBe(false);
       await expect(
         bcrypt.compare('NewPassword1#', user.passwordHash as string),
@@ -827,7 +828,7 @@ describe('Authentication (e2e)', () => {
       await registerUser(bystander);
       seedToken(email, '34567890', TokenType.PASSWORD_RESET);
       seedToken(bystander, '45678912', TokenType.PASSWORD_RESET);
-      const seeded = resetCodeDigest(E2E_JWT_SECRET, '34567890');
+      const seeded = resetCodeDigest(E2E_JWT_SECRET, '34567890', 'v1');
       const before = await request(server)
         .post('/api/v1/auth/validate-reset-token')
         .send({ token: '34567890', email });
@@ -849,6 +850,55 @@ describe('Authentication (e2e)', () => {
         .post('/api/v1/auth/validate-reset-token')
         .send({ token: '45678912', email: bystander });
       expectSuccessResponse(untouched, 201);
+    });
+
+    it('issues a 6-digit code on v1 and an 8-digit code on v2, each redeemable only on the version that issued it', async () => {
+      const email = 'e2e-versions@example.com';
+      await registerUser(email);
+      const issued: string[] = [];
+      const capture = ({ resetToken }: { resetToken: string }) =>
+        issued.push(resetToken);
+      const events = app.get(EventEmitter2);
+      events.on('password.reset_requested', capture);
+      try {
+        await request(server)
+          .post('/api/v1/auth/request-password-reset')
+          .send({ email });
+        expect(issued[0]).toMatch(/^\d{6}$/);
+        const v1OnV2 = await request(server)
+          .post('/api/v2/auth/reset-password')
+          .send({ token: issued[0], email, newPassword: 'NewPassword1#' });
+        expect(v1OnV2.status).toBe(404);
+        expectSuccessResponse(
+          await request(server)
+            .post('/api/v1/auth/reset-password')
+            .send({ token: issued[0], email, newPassword: 'NewPassword1#' }),
+          200,
+        );
+
+        await request(server)
+          .post('/api/v2/auth/request-password-reset')
+          .send({ email });
+        expect(issued[1]).toMatch(/^\d{8}$/);
+        const v2OnV1 = await request(server)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: issued[1], email, newPassword: 'OtherPassword1#' });
+        expect(v2OnV1.status).toBe(404);
+        expectSuccessResponse(
+          await request(server)
+            .post('/api/v2/auth/validate-reset-token')
+            .send({ token: issued[1], email }),
+          200,
+        );
+        expectSuccessResponse(
+          await request(server)
+            .post('/api/v2/auth/reset-password')
+            .send({ token: issued[1], email, newPassword: 'OtherPassword1#' }),
+          200,
+        );
+      } finally {
+        events.off('password.reset_requested', capture);
+      }
     });
 
     it('should reject reset with weak password', async () => {

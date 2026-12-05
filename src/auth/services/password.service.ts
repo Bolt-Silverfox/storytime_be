@@ -22,6 +22,7 @@ import {
   resetRedisOptions,
 } from './reset-redis-connection';
 import { isTokenExpired } from './token-expiry';
+import { RESET_CODE_DIGITS, ResetCodeVersion } from './reset-code-digest';
 import { generateResetCode } from '@/shared/utils/generate-token';
 import {
   TokenType,
@@ -197,11 +198,24 @@ export class PasswordService implements OnModuleDestroy {
     }
   }
 
-  private async findOwnedLiveCode(token: string, email: string) {
-    const resetToken = await this.authRepository.findTokenByHashedToken(
-      this.tokenService.hashResetCode(token),
+  private async findResetCode(token: string, version: ResetCodeVersion) {
+    const keyed = await this.authRepository.findTokenByHashedToken(
+      this.tokenService.hashResetCode(token, version),
       TokenType.PASSWORD_RESET,
     );
+    if (keyed || version !== 'v1') return keyed;
+    return this.authRepository.findTokenByHashedToken(
+      this.tokenService.hashToken(token),
+      TokenType.PASSWORD_RESET,
+    );
+  }
+
+  private async findOwnedLiveCode(
+    token: string,
+    email: string,
+    version: ResetCodeVersion,
+  ) {
+    const resetToken = await this.findResetCode(token, version);
     const ownsResetToken =
       resetToken &&
       normalizeEmail(resetToken.user.email) === normalizeEmail(email);
@@ -252,15 +266,19 @@ export class PasswordService implements OnModuleDestroy {
   private async issueResetCode(
     userId: string,
     deliveryEmail: string,
+    version: ResetCodeVersion,
   ): Promise<string> {
     for (let attempt = 1; ; attempt++) {
-      const { token, expiresAt } = generateResetCode(RESET_CODE_LIFETIME_HOURS);
+      const { token, expiresAt } = generateResetCode(
+        RESET_CODE_LIFETIME_HOURS,
+        RESET_CODE_DIGITS[version],
+      );
       const id = randomUUID();
       try {
         await this.authRepository.replaceUserToken({
           id,
           userId,
-          token: this.tokenService.hashResetCode(token),
+          token: this.tokenService.hashResetCode(token, version),
           expiresAt,
           type: TokenType.PASSWORD_RESET,
           expectedEmail: deliveryEmail,
@@ -303,6 +321,7 @@ export class PasswordService implements OnModuleDestroy {
     data: RequestResetDto,
     ip?: string,
     userAgent?: string,
+    version: ResetCodeVersion = 'v2',
   ): Promise<{ message: string }> {
     const { email } = data;
     let admission: IssuanceAdmission;
@@ -358,7 +377,7 @@ export class PasswordService implements OnModuleDestroy {
 
     let token: string;
     try {
-      token = await this.issueResetCode(user.id, user.email);
+      token = await this.issueResetCode(user.id, user.email, version);
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError ||
@@ -389,13 +408,11 @@ export class PasswordService implements OnModuleDestroy {
   async validateResetToken(
     token: string,
     email: string,
-    data: ValidateResetTokenDto, // eslint-disable-line @typescript-eslint/no-unused-vars
+    data: ValidateResetTokenDto,
+    version: ResetCodeVersion = 'v2',
   ): Promise<{ message: string }> {
-    const resetToken = await this.findOwnedLiveCode(token, email);
-    const current = await this.authRepository.findTokenByHashedToken(
-      this.tokenService.hashResetCode(token),
-      TokenType.PASSWORD_RESET,
-    );
+    const resetToken = await this.findOwnedLiveCode(token, email, version);
+    const current = await this.findResetCode(token, version);
     if (current?.id !== resetToken.id) {
       throw new NotFoundException('Invalid reset token');
     }
@@ -417,8 +434,9 @@ export class PasswordService implements OnModuleDestroy {
     data: ResetPasswordDto,
     ip?: string,
     userAgent?: string,
+    version: ResetCodeVersion = 'v2',
   ): Promise<{ message: string }> {
-    const resetToken = await this.findOwnedLiveCode(token, email);
+    const resetToken = await this.findOwnedLiveCode(token, email, version);
     const hashedPassword = await bcrypt.hash(newPassword, 10);
     await this.authRepository.transaction(async (tx) => {
       if (!(await tx.consumeToken(resetToken.id, normalizeEmail(email)))) {

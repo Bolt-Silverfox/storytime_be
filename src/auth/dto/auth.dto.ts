@@ -381,9 +381,9 @@ export class RequestResetDto {
 
 export class ValidateResetTokenDto {
   @ApiProperty({
-    example: '12345678',
+    example: '123456',
     description:
-      'Reset code from the email. Codes have 8 digits. A code issued before this release is no longer accepted: request a new one.',
+      'Reset code from the email: 6 digits on /api/v1, 8 digits on /api/v2. A code only works on the API version that issued it.',
   })
   @IsNotEmpty()
   token: string;
@@ -397,9 +397,9 @@ export class ValidateResetTokenDto {
 
 export class ResetPasswordDto {
   @ApiProperty({
-    example: '12345678',
+    example: '123456',
     description:
-      'Reset code from the email. Codes have 8 digits. A code issued before this release is no longer accepted: request a new one.',
+      'Reset code from the email: 6 digits on /api/v1, 8 digits on /api/v2. A code only works on the API version that issued it.',
   })
   @IsNotEmpty()
   token: string;
