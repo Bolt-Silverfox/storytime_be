@@ -202,17 +202,23 @@ describe('password reset routes by API version', () => {
       'reset-password': { email, token: '123456', newPassword },
     };
 
+    const admittedStatus: Record<string, number> = {
+      'v1 validate-reset-token': 201,
+    };
+
     const statuses = async (
       app: INestApplication,
       route: string,
       versions: string[],
     ) => {
-      const seen: (number | 'ok')[] = [];
+      const seen: (number | 'admitted')[] = [];
       for (const version of versions) {
         const res = await request(app.getHttpServer() as Server)
           .post(`/api/${version}/auth/${route}`)
           .send(bodies[route]);
-        seen.push(res.status === 429 ? 429 : 'ok');
+        const admitted =
+          res.status === (admittedStatus[`${version} ${route}`] ?? 200);
+        seen.push(admitted ? 'admitted' : res.status);
       }
       return seen;
     };
@@ -225,7 +231,7 @@ describe('password reset routes by API version', () => {
           try {
             expect(
               await statuses(app, route, Array(5).fill(version) as string[]),
-            ).toEqual(['ok', 'ok', 'ok', 429, 429]);
+            ).toEqual(['admitted', 'admitted', 'admitted', 429, 429]);
           } finally {
             await app.close();
           }
@@ -240,7 +246,7 @@ describe('password reset routes by API version', () => {
         try {
           expect(
             await statuses(app, route, ['v1', 'v2', 'v1', 'v2', 'v1']),
-          ).toEqual(['ok', 'ok', 'ok', 429, 429]);
+          ).toEqual(['admitted', 'admitted', 'admitted', 429, 429]);
         } finally {
           await app.close();
         }
