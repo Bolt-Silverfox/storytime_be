@@ -1596,7 +1596,7 @@ describe('PasswordService', () => {
         'Invalid reset token',
       );
 
-      expect(fakeRedis.applied).toEqual(['charge', 'read']);
+      expect(fakeRedis.applied).toEqual(['charge', 'read', 'confirm']);
       expect(fakeRedis.failures(accountKey('test@example.com'))).toBe(1);
       expect(fakeRedis.failures('password-reset:token-failures:token-1')).toBe(
         5,
@@ -2074,6 +2074,7 @@ describe('PasswordService', () => {
           accountKey('other@example.com'),
           'password-reset:token-failures:token-2',
           'password-reset:token-failures:token-1',
+          accountKey('other@example.com'),
         ]);
       });
 
@@ -2716,8 +2717,9 @@ describe('PasswordService', () => {
         );
       }
       if (entry === 'validate') {
-        return raced
-          ? result(404, NOT_FOUND, left(all), prior)
+        if (raced) return result(404, NOT_FOUND, left(all), prior);
+        return clearFails(w)
+          ? result(503, UNAVAILABLE, left(all), prior)
           : result(200, { message: 'Valid reset token' }, left(all), prior);
       }
       if (raced) return result(404, NOT_FOUND, [foreign], prior);
@@ -3187,6 +3189,119 @@ describe('PasswordService', () => {
 
       expect(fakeRedis.failures(accountKey(email))).toBe(10);
     });
+
+    describe('when the budget cannot be settled after the code was checked', () => {
+      const start = new Date('2026-12-01T00:00:00Z').getTime();
+      const spendNine = async () => {
+        issue();
+        await sequentialWrong(4, 'v1');
+        issue();
+        await sequentialWrong(4, 'v1');
+        issue();
+        await sequentialWrong(1, 'v1');
+      };
+      const issueLive = () => {
+        const code = issue();
+        stored.get(`keyed-v1:${code}`)!.expiresAt = new Date(
+          Date.now() + 86_400_000,
+        );
+        return code;
+      };
+      const resetWith = (code: string) =>
+        service.resetPassword(
+          code,
+          email,
+          'NewPass1#',
+          {} as never,
+          undefined,
+          undefined,
+          'v1',
+        );
+
+      beforeEach(() => {
+        jest.useFakeTimers({
+          now: start,
+          doNotFake: ['setImmediate', 'nextTick'],
+        });
+      });
+
+      it('answers 503 for the right code it cannot release, and frees that charge within a minute', async () => {
+        await spendNine();
+        const code = issueLive();
+        fakeRedis.writeReply = 'down';
+
+        await expectHttpRejection(
+          service.validateResetToken(code, email, {} as never, 'v1'),
+          ServiceUnavailableException,
+          503,
+          'Password reset is temporarily unavailable. Try again later.',
+        );
+        fakeRedis.writeReply = 'ok';
+        jest.setSystemTime(start + 60_001);
+
+        await expect(resetWith(code)).resolves.toEqual({
+          message: 'Password has been reset successfully',
+        });
+      });
+
+      it('answers 503 for a wrong code whose miss it cannot record, as it does for a right code', async () => {
+        issue();
+        let charged = false;
+        fakeRedis.chargeReplyFor = (key) => {
+          if (key !== accountKey(email)) return undefined;
+          if (charged) return 'down';
+          charged = true;
+          return 'ok';
+        };
+
+        await expectHttpRejection(
+          service.validateResetToken('000000', email, {} as never, 'v1'),
+          ServiceUnavailableException,
+          503,
+          'Password reset is temporarily unavailable. Try again later.',
+        );
+      });
+
+      it('leaves the next code its attempt when the budget cannot be cleared after a reset', async () => {
+        await spendNine();
+        const code = issueLive();
+        fakeRedis.writeReply = 'down';
+
+        await expect(resetWith(code)).resolves.toEqual({
+          message: 'Password has been reset successfully',
+        });
+        fakeRedis.writeReply = 'ok';
+        jest.setSystemTime(start + 60_001);
+        const next = issueLive();
+
+        await expect(
+          service.validateResetToken(next, email, {} as never, 'v1'),
+        ).resolves.toEqual({ message: 'Valid reset token' });
+      });
+
+      it('drops the counter when a first right code is released, so a later miss opens a full 24-hour window', async () => {
+        const code = issueLive();
+        await expect(
+          service.validateResetToken(code, email, {} as never, 'v1'),
+        ).resolves.toEqual({ message: 'Valid reset token' });
+        expect(fakeRedis.failures(accountKey(email))).toBeUndefined();
+
+        jest.setSystemTime(start + 23 * 3_600_000);
+        issueLive();
+        await sequentialWrong(5, 'v1');
+        issueLive();
+        await sequentialWrong(5, 'v1');
+        jest.setSystemTime(start + 24 * 3_600_000 + 1);
+        const next = issueLive();
+
+        await expectHttpRejection(
+          service.validateResetToken(next, email, {} as never, 'v1'),
+          NotFoundException,
+          404,
+          'Invalid reset token',
+        );
+      });
+    });
   });
 
   describe('API versions', () => {
@@ -3327,6 +3442,38 @@ describe('PasswordService', () => {
       );
 
       expect(resetTx.consumeToken).toHaveBeenCalledWith(keyed.id, email);
+    });
+
+    it('accepts a v1.6.0 code when another account holds the same digits as a keyed v1 code', async () => {
+      const other = makeUser({ id: 'user-2', email: 'other@example.com' });
+      stored.set('keyed-v1:048213', {
+        ...liveResetCode({
+          id: 'keyed-other',
+          token: 'keyed-v1:048213',
+          userId: other.id,
+        }),
+        user: other,
+      });
+      const legacy = store('unkeyed:048213', 'legacy-1');
+
+      await expect(
+        service.validateResetToken('048213', email, {} as never, 'v1'),
+      ).resolves.toEqual({ message: 'Valid reset token' });
+      await expect(
+        service.resetPassword(
+          '048213',
+          email,
+          'NewPass1#',
+          {} as never,
+          undefined,
+          undefined,
+          'v1',
+        ),
+      ).resolves.toEqual({ message: 'Password has been reset successfully' });
+      expect(resetTx.consumeToken).toHaveBeenCalledWith(legacy.id, email);
+      expect(
+        fakeRedis.failures('password-reset:token-failures:keyed-other'),
+      ).toBeUndefined();
     });
 
     it.each([[undefined], ['v2' as const]])(

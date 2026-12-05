@@ -14,7 +14,7 @@ import {
 import { makeToken, makeUser } from '@/shared/testing/prisma-fixtures';
 import { TokenType } from '../dto/auth.dto';
 import { RespCommandReader } from '@/shared/testing/resp-command-reader';
-import { IssuanceBudget, ResetAttemptCounter } from './reset-attempt-counter';
+import { AccountAttemptBudget, IssuanceBudget } from './reset-attempt-counter';
 import {
   ResetRedisConnection,
   resetRedisOptions,
@@ -475,6 +475,12 @@ d('PasswordService reset attempts against a real Redis', () => {
         '+eval',
         '+get',
         '+incr',
+        '+time',
+        '+hgetall',
+        '+hget',
+        '+hset',
+        '+hincrby',
+        '+hdel',
         '+pttl',
         '+pexpire',
         '+info',
@@ -530,9 +536,10 @@ d('PasswordService reset attempts against a real Redis', () => {
     }
   });
 
-  describe('attempt refund on the real Redis', () => {
+  describe('account attempt budget on the real Redis', () => {
     let connection: ResetRedisConnection;
-    let counter: ResetAttemptCounter;
+    const budget = (leaseMs = 60_000) =>
+      new AccountAttemptBudget(connection, 86_400_000, leaseMs, 2);
 
     beforeEach(() => {
       connection = new ResetRedisConnection(
@@ -545,24 +552,55 @@ d('PasswordService reset attempts against a real Redis', () => {
           cooldownMs: 1000,
         },
       );
-      counter = new ResetAttemptCounter(connection, 86_400_000);
     });
     afterEach(() => connection.close());
 
-    it('takes back one charged attempt and keeps the window TTL', async () => {
-      await counter.chargeMiss(counterKey());
-      await counter.chargeMiss(counterKey());
+    it('removes the counter when the only attempt in it is released', async () => {
+      const { attempt } = await budget().charge(counterKey());
 
-      await counter.refund(counterKey());
+      await budget().release(counterKey(), attempt);
 
-      expect(await admin.get(counterKey())).toBe('1');
+      expect(await admin.exists(counterKey())).toBe(0);
+    });
+
+    it('keeps the misses and their window TTL when an attempt is released', async () => {
+      const first = await budget().charge(counterKey());
+      await budget().confirmMiss(counterKey(), first.attempt);
+      const second = await budget().charge(counterKey());
+
+      await budget().release(counterKey(), second.attempt);
+
+      expect(await admin.hgetall(counterKey())).toEqual({ misses: '1' });
       expect(await admin.pttl(counterKey())).toBeGreaterThan(86_000_000);
     });
 
-    it('creates no counter when the window it would refund has already expired', async () => {
-      await counter.refund(counterKey());
+    it('counts pending attempts toward the cap and records refused ones as misses', async () => {
+      const charges = [
+        await budget().charge(counterKey()),
+        await budget().charge(counterKey()),
+        await budget().charge(counterKey()),
+      ];
 
-      expect(await admin.exists(counterKey())).toBe(0);
+      expect(charges.map((c) => c.admitted)).toEqual([true, true, false]);
+      expect(await admin.hget(counterKey(), 'misses')).toBe('1');
+    });
+
+    it('stops counting an attempt that was never settled once its lease lapses', async () => {
+      await budget(50).charge(counterKey());
+      await budget(50).charge(counterKey());
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      expect((await budget().charge(counterKey())).admitted).toBe(true);
+    });
+
+    it('opens a full window for the first attempt after earlier ones lapsed', async () => {
+      await budget(50).charge(counterKey());
+      expect(await admin.pexpire(counterKey(), 60_000)).toBe(1);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      await budget().charge(counterKey());
+
+      expect(await admin.pttl(counterKey())).toBeGreaterThan(86_000_000);
     });
   });
 
@@ -680,7 +718,7 @@ d('PasswordService reset attempts against a real Redis', () => {
     );
 
     expect(statuses.every((s) => s === 404)).toBe(true);
-    expect(await admin.get(accountCounterKey)).toBe('20');
+    expect(await admin.hget(accountCounterKey, 'misses')).toBe('20');
     expect(await admin.get(counterKey())).toBe('10');
     expect(tokens.size).toBe(0);
   });

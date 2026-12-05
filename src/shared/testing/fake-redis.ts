@@ -1,8 +1,10 @@
 import {
   ADMIT_ISSUANCE,
+  CHARGE_ATTEMPT,
+  CONFIRM_MISS,
   COUNT_MISS,
   READ_MISSES,
-  REFUND_MISS,
+  RELEASE_ATTEMPT,
   RELEASE_ISSUANCE,
 } from '@/auth/services/reset-attempt-counter';
 
@@ -32,6 +34,7 @@ export class FakeRedisClient {
   selectedDb = 0;
   private readonly deadlines = new Map<string, number>();
   private readonly windows = new Map<string, string>();
+  private readonly pending = new Map<string, Map<string, number>>();
   private readonly connections: FakeRedisClient[] = [this];
   private offlineQueue: Queued[] = [];
 
@@ -51,6 +54,7 @@ export class FakeRedisClient {
     this.ttls.clear();
     this.deadlines.clear();
     this.windows.clear();
+    this.pending.clear();
     this.applied.length = 0;
   }
 
@@ -61,8 +65,13 @@ export class FakeRedisClient {
   }
 
   liveKeys(): string[] {
-    [...this.values.keys()].forEach((key) => this.evictIfExpired(key));
-    return [...this.values.keys()];
+    [...this.pending.keys(), ...this.values.keys()].forEach((key) =>
+      this.evictIfExpired(key),
+    );
+    const leased = [...this.pending.entries()]
+      .filter(([key, leases]) => leases.size > 0 || this.values.has(key))
+      .map(([key]) => key);
+    return [...new Set([...leased, ...this.values.keys()])];
   }
 
   liveTtls(): number[] {
@@ -156,13 +165,55 @@ export class FakeRedisClient {
         () => null,
       );
     }
-    if (script === REFUND_MISS) {
+    if (script === CHARGE_ATTEMPT) {
+      const [, leaseMs, capacity, attempt] = args;
+      return this.send(
+        'charge',
+        this.chargeReplyFor?.(key) ?? this.chargeReply,
+        () => {
+          this.evictIfExpired(key);
+          const leases = this.leasesOf(key);
+          for (const [id, deadline] of leases) {
+            if (deadline <= Date.now()) leases.delete(id);
+          }
+          const misses = Number(this.values.get(key) ?? 0);
+          const fresh = misses + leases.size === 0;
+          const attempts = misses + leases.size + 1;
+          if (attempts > Number(capacity)) {
+            this.values.set(key, String(misses + 1));
+          } else {
+            leases.set(attempt, Date.now() + Number(leaseMs));
+          }
+          if (fresh) this.expire(key, Number(windowMs));
+          else heal();
+          return attempts;
+        },
+        () => null,
+      );
+    }
+    if (script === CONFIRM_MISS) {
+      const [, attempt] = args;
+      return this.send(
+        'confirm',
+        this.chargeReplyFor?.(key) ?? this.chargeReply,
+        () => {
+          this.evictIfExpired(key);
+          this.leasesOf(key).delete(attempt);
+          const misses = Number(this.values.get(key) ?? 0) + 1;
+          this.values.set(key, String(misses));
+          heal();
+          return misses;
+        },
+      );
+    }
+    if (script === RELEASE_ATTEMPT) {
+      const [attempt] = args;
       return this.send('refund', this.writeReply, () => {
         this.evictIfExpired(key);
-        const misses = Number(this.values.get(key) ?? 0);
-        if (misses <= 0) return 0;
-        this.values.set(key, String(misses - 1));
-        return misses - 1;
+        const leases = this.leasesOf(key);
+        const released = leases.delete(attempt) ? 1 : 0;
+        if (leases.size === 0 && !this.values.has(key)) this.forget(key);
+        return released;
       });
     }
     if (script === ADMIT_ISSUANCE) {
@@ -240,8 +291,18 @@ export class FakeRedisClient {
     queued.forEach((command) => command.fail(closed()));
   }
 
+  private leasesOf(key: string): Map<string, number> {
+    let leases = this.pending.get(key);
+    if (!leases) {
+      leases = new Map();
+      this.pending.set(key, leases);
+    }
+    return leases;
+  }
+
   private forget(key: string) {
     this.values.delete(key);
+    this.pending.delete(key);
     this.windows.delete(key);
     this.ttls.delete(key);
     this.deadlines.delete(key);

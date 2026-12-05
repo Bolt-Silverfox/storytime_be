@@ -323,10 +323,11 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
   describe('guess budget per account', () => {
     const accountMisses = async (email: string) =>
       Number(
-        (await redis.get(
+        (await redis.hget(
           `password-reset:account-misses:${createHash('sha256')
             .update(email)
             .digest('hex')}`,
+          'misses',
         )) ?? 0,
       );
 
@@ -361,8 +362,8 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
       const code = await requestCode('v2', email);
 
       const burst = await Promise.all(
-        Array.from({ length: 15 }, (_, i) =>
-          validate('v2', email, String(10_000_000 + i)),
+        Array.from({ length: 15 }, () =>
+          validate('v2', email, wrongCode(code)),
         ),
       );
 
@@ -377,12 +378,12 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
       const email = await newUser();
       const code = await requestCode('v1', email);
       for (let i = 0; i < 4; i++) {
-        await validate('v1', email, String(100_000 + i));
+        await validate('v1', email, wrongCode(code));
       }
 
       const burst = await Promise.all([
-        ...Array.from({ length: 10 }, (_, i) =>
-          validate('v1', email, String(200_000 + i)),
+        ...Array.from({ length: 10 }, () =>
+          validate('v1', email, wrongCode(code)),
         ),
         validate('v1', email, code),
       ]);
