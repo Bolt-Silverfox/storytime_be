@@ -176,16 +176,15 @@ export class FakeRedisClient {
           for (const [id, deadline] of leases) {
             if (deadline <= Date.now()) leases.delete(id);
           }
+          if (leases.size === 0 && !this.values.has(key)) this.forget(key);
           const misses = Number(this.values.get(key) ?? 0);
-          const fresh = misses + leases.size === 0;
           const attempts = misses + leases.size + 1;
           if (attempts > Number(capacity)) {
             this.values.set(key, String(misses + 1));
           } else {
-            leases.set(attempt, Date.now() + Number(leaseMs));
+            this.leasesOf(key).set(attempt, Date.now() + Number(leaseMs));
           }
-          if (fresh) this.expire(key, Number(windowMs));
-          else heal();
+          heal();
           return attempts;
         },
         () => null,
