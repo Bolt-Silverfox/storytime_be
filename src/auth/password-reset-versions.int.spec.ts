@@ -359,7 +359,7 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
       expect(await passwordChanged(email)).toBe(false);
     });
 
-    it('counts every guess of a concurrent burst and then refuses the right code', async () => {
+    it('lets only 10 guesses of a concurrent burst reach the code and then refuses the right code', async () => {
       const email = await newUser();
       const code = await requestCode('v2', email);
       const lookups = jest.spyOn(repository, 'findTokenByHashedToken');
@@ -372,7 +372,7 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
 
       expect(burst.map((res) => res.status)).toEqual(Array(15).fill(404));
       expect(lookups).toHaveBeenCalledTimes(10);
-      expect(await accountMisses(email)).toBe(15);
+      expect(await accountMisses(email)).toBe(10);
       expect((await validate('v2', email, code)).status).toBe(404);
       expect((await reset('v2', email, code)).status).toBe(404);
       expect(await passwordChanged(email)).toBe(false);
@@ -399,7 +399,7 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
       );
       expect(lookups).toHaveBeenCalledTimes(12);
       const rightAnswered = burst[10].status === 201 ? 1 : 0;
-      expect((await accountMisses(email)) + rightAnswered).toBe(15);
+      expect((await accountMisses(email)) + rightAnswered).toBe(10);
       expect((await validate('v1', email, code)).status).toBe(404);
     });
 

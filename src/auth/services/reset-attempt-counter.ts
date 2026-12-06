@@ -32,9 +32,7 @@ for i = 1, #fields, 2 do
 end
 local misses = tonumber(redis.call('HGET', KEYS[1], 'misses') or '0')
 local attempts = misses + live + 1
-if attempts > tonumber(ARGV[3]) then
-  redis.call('HINCRBY', KEYS[1], 'misses', 1)
-else
+if attempts <= tonumber(ARGV[3]) then
   redis.call('HSET', KEYS[1], 'pending:' .. ARGV[4], now + tonumber(ARGV[2]))
 end
 if redis.call('PTTL', KEYS[1]) < 0 then

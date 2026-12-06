@@ -1686,7 +1686,7 @@ describe('PasswordService', () => {
       );
     });
 
-    it('counts every wrong guess in a concurrent burst and burns the code', async () => {
+    it('lets only 10 guesses of a concurrent burst of 20 reach the code, records them and burns it', async () => {
       stubActiveToken();
       authRepository.findTokenByHashedToken.mockResolvedValue(null);
 
@@ -1702,7 +1702,8 @@ describe('PasswordService', () => {
             r.status === 'rejected' && r.reason instanceof NotFoundException,
         ),
       ).toBe(true);
-      expect(fakeRedis.failures(accountKey('test@example.com'))).toBe(20);
+      expect(authRepository.findTokenByHashedToken).toHaveBeenCalledTimes(10);
+      expect(fakeRedis.failures(accountKey('test@example.com'))).toBe(10);
       expect(fakeRedis.failures('password-reset:token-failures:token-1')).toBe(
         10,
       );
@@ -3168,7 +3169,7 @@ describe('PasswordService', () => {
       expect((outcome as NotFoundException).message).toBe(
         'Invalid reset token',
       );
-      expect(fakeRedis.failures(accountKey(email))).toBe(11);
+      expect(fakeRedis.failures(accountKey(email))).toBe(10);
     });
 
     it('lets the owner recover with a new code once the 24-hour window has passed', async () => {
@@ -3272,6 +3273,32 @@ describe('PasswordService', () => {
         await expect(resetWith(code)).resolves.toEqual({
           message: 'Password has been reset successfully',
         });
+      });
+
+      it('refuses a retry blocked only by a pending lease without spending a miss, so the right code works once the lease lapses', async () => {
+        await spendNine();
+        const code = issueLive();
+        fakeRedis.writeReply = 'down';
+        await expectHttpRejection(
+          service.validateResetToken(code, email, {} as never, 'v1'),
+          ServiceUnavailableException,
+          503,
+          'Password reset is temporarily unavailable. Try again later.',
+        );
+        fakeRedis.writeReply = 'ok';
+
+        await expectHttpRejection(
+          service.validateResetToken(code, email, {} as never, 'v1'),
+          NotFoundException,
+          404,
+          'Invalid reset token',
+        );
+        expect(fakeRedis.failures(accountKey(email))).toBe(9);
+        jest.setSystemTime(start + 60_001);
+
+        await expect(
+          service.validateResetToken(code, email, {} as never, 'v1'),
+        ).resolves.toEqual({ message: 'Valid reset token' });
       });
 
       it('answers 503 for a wrong code whose miss it cannot record, as it does for a right code', async () => {

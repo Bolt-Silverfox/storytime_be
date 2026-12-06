@@ -81,7 +81,7 @@ describe.each(targets)('AccountAttemptBudget on %s', (_name, makeTarget) => {
     await target.close();
   });
 
-  it('counts live leases toward the cap and records refused attempts as misses', async () => {
+  it('counts live leases toward the cap and refuses further attempts without recording a miss', async () => {
     const charges = [
       await budget().charge(key),
       await budget().charge(key),
@@ -89,7 +89,17 @@ describe.each(targets)('AccountAttemptBudget on %s', (_name, makeTarget) => {
     ];
 
     expect(charges.map((c) => c.admitted)).toEqual([true, true, false]);
-    expect(await target.misses(key)).toBe(1);
+    expect(await target.misses(key)).toBeUndefined();
+  });
+
+  it('refuses without recording once recorded misses fill the cap', async () => {
+    for (let i = 0; i < 2; i++) {
+      const charge = await budget().charge(key);
+      await budget().confirmMiss(key, charge.attempt);
+    }
+
+    expect((await budget().charge(key)).admitted).toBe(false);
+    expect(await target.misses(key)).toBe(2);
   });
 
   it('drops lapsed leases, so their slots take new attempts', async () => {
@@ -125,7 +135,7 @@ describe.each(targets)('AccountAttemptBudget on %s', (_name, makeTarget) => {
     expect(await budget().isLive(key, first.attempt)).toBe(false);
     expect(await budget().confirmMiss(key, second.attempt)).toBe(false);
     expect(await budget().release(key, first.attempt)).toBe(false);
-    expect(await target.misses(key)).toBe(2);
+    expect(await target.misses(key)).toBe(1);
   });
 
   it('says a lease is live until it lapses', async () => {

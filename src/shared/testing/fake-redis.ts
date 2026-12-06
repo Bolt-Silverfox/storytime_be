@@ -180,9 +180,7 @@ export class FakeRedisClient {
           if (leases.size === 0 && !this.values.has(key)) this.forget(key);
           const misses = Number(this.values.get(key) ?? 0);
           const attempts = misses + leases.size + 1;
-          if (attempts > Number(capacity)) {
-            this.values.set(key, String(misses + 1));
-          } else {
+          if (attempts <= Number(capacity)) {
             this.leasesOf(key).set(attempt, Number(now) + Number(leaseMs));
           }
           heal();
