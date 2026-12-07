@@ -245,25 +245,36 @@ describe('TokenService', () => {
 
   describe('hashResetCode', () => {
     it('keys the digest with the JWT secret, so it is neither the unkeyed hash nor the raw code', () => {
-      const digest = service.hashResetCode('12345678');
+      const digest = service.hashResetCode('12345678', 'v2');
 
-      expect(digest).toBe(resetCodeDigest('unit-test-secret', '12345678'));
+      expect(digest).toBe(
+        resetCodeDigest('unit-test-secret', '12345678', 'v2'),
+      );
       expect(digest).not.toBe(service.hashToken('12345678'));
     });
 
     it('is stable for one code and differs between codes', () => {
-      expect(service.hashResetCode('12345678')).toBe(
-        service.hashResetCode('12345678'),
+      expect(service.hashResetCode('12345678', 'v2')).toBe(
+        service.hashResetCode('12345678', 'v2'),
       );
-      expect(service.hashResetCode('12345678')).not.toBe(
-        service.hashResetCode('12345679'),
+      expect(service.hashResetCode('12345678', 'v2')).not.toBe(
+        service.hashResetCode('12345679', 'v2'),
+      );
+    });
+
+    it('digests the same code differently for each API version', () => {
+      expect(service.hashResetCode('123456', 'v1')).toBe(
+        resetCodeDigest('unit-test-secret', '123456', 'v1'),
+      );
+      expect(service.hashResetCode('123456', 'v1')).not.toBe(
+        service.hashResetCode('123456', 'v2'),
       );
     });
 
     it('refuses to hash when no secret is configured', () => {
       configService.get.mockReturnValue(undefined);
 
-      expect(() => service.hashResetCode('12345678')).toThrow(
+      expect(() => service.hashResetCode('12345678', 'v2')).toThrow(
         'A secret is required',
       );
     });

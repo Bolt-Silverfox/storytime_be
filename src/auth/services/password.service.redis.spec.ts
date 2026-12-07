@@ -1,7 +1,7 @@
 import { HttpException, OnModuleDestroy } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { createServer, connect, Server, Socket } from 'net';
-import { randomBytes, randomUUID } from 'crypto';
+import { createHash, randomBytes, randomUUID } from 'crypto';
 import { Redis, RedisOptions } from 'ioredis';
 import { PasswordService, RESET_REDIS_MAX_IN_FLIGHT } from './password.service';
 import { TokenService } from './token.service';
@@ -93,6 +93,11 @@ d('PasswordService reset attempts against a real Redis', () => {
     );
 
   const counterKey = () => `password-reset:token-failures:${tokenId}`;
+  const accountCounterKey = `password-reset:account-misses:${createHash(
+    'sha256',
+  )
+    .update(email)
+    .digest('hex')}`;
   const spareCounterKey = () =>
     `password-reset:token-failures:${tokenId}-spare`;
   const waitFor = async (condition: () => boolean | Promise<boolean>) => {
@@ -277,7 +282,13 @@ d('PasswordService reset attempts against a real Redis', () => {
     if (!sentinelWritten) return;
     await (
       await scratchAdmin()
-    ).del(counterKey(), spareCounterKey(), pendingAdminKey(), probeAdminKey());
+    ).del(
+      counterKey(),
+      spareCounterKey(),
+      accountCounterKey,
+      pendingAdminKey(),
+      probeAdminKey(),
+    );
   });
 
   const replyProxy = async (
@@ -460,9 +471,16 @@ d('PasswordService reset attempts against a real Redis', () => {
         'on',
         `>${secret}`,
         `~${counterKey()}`,
+        `~${accountCounterKey}`,
         '+eval',
         '+get',
         '+incr',
+        '+time',
+        '+hgetall',
+        '+hget',
+        '+hset',
+        '+hincrby',
+        '+hdel',
         '+pttl',
         '+pexpire',
         '+info',
@@ -515,6 +533,49 @@ d('PasswordService reset attempts against a real Redis', () => {
       restricted?.disconnect();
       databaseZero.disconnect();
       await (await scratchAdmin()).call('ACL', 'DELUSER', noSelectUser);
+    }
+  });
+
+  it('answers only 10 wrong guesses per account when lookups outlast the 60-second lease', async () => {
+    jest.useFakeTimers({
+      now: Date.now(),
+      doNotFake: [
+        'nextTick',
+        'setImmediate',
+        'clearImmediate',
+        'setTimeout',
+        'clearTimeout',
+        'setInterval',
+        'clearInterval',
+        'queueMicrotask',
+        'hrtime',
+        'performance',
+      ],
+    });
+    try {
+      const held: (() => void)[] = [];
+      let slow = true;
+      repository.findTokenByHashedToken = (hash: string) =>
+        new Promise((resolve) => {
+          const answer = () => resolve(tokens.get(hash) ?? null);
+          if (slow) held.push(answer);
+          else answer();
+        });
+      const late = Array.from({ length: 10 }, () => guessWrong());
+      await waitFor(() => held.length === 10);
+      jest.setSystemTime(Date.now() + 60_001);
+      slow = false;
+
+      const prompt = await Promise.all(
+        Array.from({ length: 10 }, () => guessWrong()),
+      );
+      held.forEach((answer) => answer());
+
+      expect(prompt).toEqual(Array(10).fill(404));
+      expect(await Promise.all(late)).toEqual(Array(10).fill(503));
+      expect(await admin.hget(accountCounterKey, 'misses')).toBe('20');
+    } finally {
+      jest.useRealTimers();
     }
   });
 
@@ -626,14 +687,24 @@ d('PasswordService reset attempts against a real Redis', () => {
     expect(await admin.ttl(key)).toBeLessThanOrEqual(86_400);
   });
 
-  it('counts every one of twenty concurrent wrong guesses against the code and burns it', async () => {
+  it('lets only ten of twenty concurrent wrong guesses reach the code, records those ten, and burns it', async () => {
+    const lookup = repository.findTokenByHashedToken.bind(repository);
+    let lookups = 0;
+    repository.findTokenByHashedToken = (...args) => {
+      lookups += 1;
+      return lookup(...args);
+    };
+
     const statuses = await Promise.all(
       Array.from({ length: 20 }, () => guessWrong()),
     );
 
     expect(statuses.every((s) => s === 404)).toBe(true);
-    const key = counterKey();
-    expect(await admin.get(key)).toBe('20');
+    expect(lookups).toBe(10);
+    expect(await admin.hget(accountCounterKey, 'misses')).toBe('10');
+    const codeMisses = Number(await admin.get(counterKey()));
+    expect(codeMisses).toBeGreaterThanOrEqual(5);
+    expect(codeMisses).toBeLessThanOrEqual(10);
     expect(tokens.size).toBe(0);
   });
 

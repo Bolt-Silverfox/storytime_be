@@ -13,6 +13,8 @@ import { Prisma } from '@prisma/client';
 import { RedisService } from '@/redis/redis.service';
 import { TokenService } from './token.service';
 import {
+  AccountAttemptBudget,
+  AttemptCharge,
   IssuanceAdmission,
   IssuanceBudget,
   ResetAttemptCounter,
@@ -22,6 +24,7 @@ import {
   resetRedisOptions,
 } from './reset-redis-connection';
 import { isTokenExpired } from './token-expiry';
+import { RESET_CODE_DIGITS, ResetCodeVersion } from './reset-code-digest';
 import { generateResetCode } from '@/shared/utils/generate-token';
 import {
   TokenType,
@@ -41,6 +44,9 @@ import {
 
 const RESET_MAX_FAILED_ATTEMPTS = 5;
 const RESET_MAX_ISSUANCES = 5;
+const RESET_MAX_ACCOUNT_ATTEMPTS = 10;
+const RESET_ACCOUNT_WINDOW_MS = 24 * 60 * 60 * 1000;
+const RESET_ATTEMPT_LEASE_MS = 60 * 1000;
 const RESET_COUNTER_WINDOW_MS = 60 * 60 * 1000;
 const RESET_CODE_LIFETIME_HOURS = 24;
 const RESET_CODE_LIFETIME_MS = RESET_CODE_LIFETIME_HOURS * 60 * 60 * 1000;
@@ -52,6 +58,10 @@ export const RESET_REDIS_COOLDOWN_MS = 1000;
 export const RESET_UNOWNED_MISS_KEY = 'password-reset:unowned-misses';
 
 const normalizeEmail = (email: string) => email.toLowerCase().trim();
+const emailDigest = (email: string) =>
+  createHash('sha256').update(normalizeEmail(email)).digest('hex');
+const ownedBy = (token: { user: { email: string } }, email: string) =>
+  normalizeEmail(token.user.email) === normalizeEmail(email);
 
 @Injectable()
 export class PasswordService implements OnModuleDestroy {
@@ -59,6 +69,7 @@ export class PasswordService implements OnModuleDestroy {
   private readonly resetRedis: ResetRedisConnection;
   private readonly tokenFailures: ResetAttemptCounter;
   private readonly issuances: IssuanceBudget;
+  private readonly accountAttempts: AccountAttemptBudget;
 
   constructor(
     @Inject(AUTH_REPOSITORY)
@@ -86,6 +97,12 @@ export class PasswordService implements OnModuleDestroy {
       this.resetRedis,
       RESET_CODE_LIFETIME_MS,
     );
+    this.accountAttempts = new AccountAttemptBudget(
+      this.resetRedis,
+      RESET_ACCOUNT_WINDOW_MS,
+      RESET_ATTEMPT_LEASE_MS,
+      RESET_MAX_ACCOUNT_ATTEMPTS,
+    );
     this.issuances = new IssuanceBudget(
       this.resetRedis,
       RESET_COUNTER_WINDOW_MS,
@@ -102,10 +119,94 @@ export class PasswordService implements OnModuleDestroy {
   }
 
   private issuanceKey(email: string): string {
-    const digest = createHash('sha256')
-      .update(normalizeEmail(email))
-      .digest('hex');
-    return `password-reset:issued:${digest}`;
+    return `password-reset:issued:${emailDigest(email)}`;
+  }
+
+  private accountAttemptsKey(email: string): string {
+    return `password-reset:account-misses:${emailDigest(email)}`;
+  }
+
+  private async chargeAccountAttempt(email: string): Promise<string> {
+    let charge: AttemptCharge;
+    try {
+      charge = await this.accountAttempts.charge(
+        this.accountAttemptsKey(email),
+      );
+    } catch (error) {
+      throw this.unavailable('Failed to count reset attempt', error);
+    }
+    if (!charge.admitted) {
+      throw new NotFoundException('Invalid reset token');
+    }
+    return charge.attempt;
+  }
+
+  private async settleAttempt<T>(
+    email: string,
+    attempt: string,
+    check: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await check();
+    } catch (error) {
+      if (
+        error instanceof NotFoundException ||
+        error instanceof UnauthorizedException
+      ) {
+        let live: boolean;
+        try {
+          live = await this.accountAttempts.confirmMiss(
+            this.accountAttemptsKey(email),
+            attempt,
+          );
+        } catch (confirmError) {
+          throw this.unavailable('Failed to count reset attempt', confirmError);
+        }
+        if (!live) throw this.lapsed();
+      }
+      throw error;
+    }
+  }
+
+  private async releaseAccountAttempt(email: string, attempt: string) {
+    let live: boolean;
+    try {
+      live = await this.accountAttempts.release(
+        this.accountAttemptsKey(email),
+        attempt,
+      );
+    } catch (error) {
+      throw this.unavailable('Failed to release reset attempt', error);
+    }
+    if (!live) throw this.lapsed();
+  }
+
+  private async ensureAttemptLive(email: string, attempt: string) {
+    let live: boolean;
+    try {
+      live = await this.accountAttempts.isLive(
+        this.accountAttemptsKey(email),
+        attempt,
+      );
+    } catch (error) {
+      throw this.unavailable('Failed to check reset attempt', error);
+    }
+    if (!live) throw this.lapsed();
+  }
+
+  private lapsed(): ServiceUnavailableException {
+    this.logger.warn('Reset attempt outlasted its lease');
+    return new ServiceUnavailableException(
+      'Password reset is temporarily unavailable. Try again later.',
+    );
+  }
+
+  private async clearAccountAttempts(email: string) {
+    try {
+      await this.accountAttempts.clear(this.accountAttemptsKey(email));
+    } catch (error) {
+      this.logFailure('Failed to clear reset attempts', error);
+    }
   }
 
   private unavailable(
@@ -197,14 +298,30 @@ export class PasswordService implements OnModuleDestroy {
     }
   }
 
-  private async findOwnedLiveCode(token: string, email: string) {
-    const resetToken = await this.authRepository.findTokenByHashedToken(
-      this.tokenService.hashResetCode(token),
+  private async findResetCode(
+    token: string,
+    email: string,
+    version: ResetCodeVersion,
+  ) {
+    const keyed = await this.authRepository.findTokenByHashedToken(
+      this.tokenService.hashResetCode(token, version),
       TokenType.PASSWORD_RESET,
     );
-    const ownsResetToken =
-      resetToken &&
-      normalizeEmail(resetToken.user.email) === normalizeEmail(email);
+    if (version !== 'v1' || (keyed && ownedBy(keyed, email))) return keyed;
+    const legacy = await this.authRepository.findTokenByHashedToken(
+      this.tokenService.hashToken(token),
+      TokenType.PASSWORD_RESET,
+    );
+    return legacy && ownedBy(legacy, email) ? legacy : (keyed ?? legacy);
+  }
+
+  private async findOwnedLiveCode(
+    token: string,
+    email: string,
+    version: ResetCodeVersion,
+  ) {
+    const resetToken = await this.findResetCode(token, email, version);
+    const ownsResetToken = resetToken && ownedBy(resetToken, email);
 
     if (ownsResetToken) {
       const failures = isTokenExpired(resetToken)
@@ -252,15 +369,19 @@ export class PasswordService implements OnModuleDestroy {
   private async issueResetCode(
     userId: string,
     deliveryEmail: string,
+    version: ResetCodeVersion,
   ): Promise<string> {
     for (let attempt = 1; ; attempt++) {
-      const { token, expiresAt } = generateResetCode(RESET_CODE_LIFETIME_HOURS);
+      const { token, expiresAt } = generateResetCode(
+        RESET_CODE_LIFETIME_HOURS,
+        RESET_CODE_DIGITS[version],
+      );
       const id = randomUUID();
       try {
         await this.authRepository.replaceUserToken({
           id,
           userId,
-          token: this.tokenService.hashResetCode(token),
+          token: this.tokenService.hashResetCode(token, version),
           expiresAt,
           type: TokenType.PASSWORD_RESET,
           expectedEmail: deliveryEmail,
@@ -303,6 +424,7 @@ export class PasswordService implements OnModuleDestroy {
     data: RequestResetDto,
     ip?: string,
     userAgent?: string,
+    version: ResetCodeVersion = 'v2',
   ): Promise<{ message: string }> {
     const { email } = data;
     let admission: IssuanceAdmission;
@@ -358,7 +480,7 @@ export class PasswordService implements OnModuleDestroy {
 
     let token: string;
     try {
-      token = await this.issueResetCode(user.id, user.email);
+      token = await this.issueResetCode(user.id, user.email, version);
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError ||
@@ -389,19 +511,21 @@ export class PasswordService implements OnModuleDestroy {
   async validateResetToken(
     token: string,
     email: string,
-    data: ValidateResetTokenDto, // eslint-disable-line @typescript-eslint/no-unused-vars
+    data: ValidateResetTokenDto,
+    version: ResetCodeVersion = 'v2',
   ): Promise<{ message: string }> {
-    const resetToken = await this.findOwnedLiveCode(token, email);
-    const current = await this.authRepository.findTokenByHashedToken(
-      this.tokenService.hashResetCode(token),
-      TokenType.PASSWORD_RESET,
-    );
-    if (current?.id !== resetToken.id) {
-      throw new NotFoundException('Invalid reset token');
-    }
-    if (isTokenExpired(current)) {
-      await this.rejectExpired(current.id, email);
-    }
+    const attempt = await this.chargeAccountAttempt(email);
+    await this.settleAttempt(email, attempt, async () => {
+      const resetToken = await this.findOwnedLiveCode(token, email, version);
+      const current = await this.findResetCode(token, email, version);
+      if (current?.id !== resetToken.id) {
+        throw new NotFoundException('Invalid reset token');
+      }
+      if (isTokenExpired(current)) {
+        await this.rejectExpired(current.id, email);
+      }
+    });
+    await this.releaseAccountAttempt(email, attempt);
 
     return { message: 'Valid reset token' };
   }
@@ -417,18 +541,25 @@ export class PasswordService implements OnModuleDestroy {
     data: ResetPasswordDto,
     ip?: string,
     userAgent?: string,
+    version: ResetCodeVersion = 'v2',
   ): Promise<{ message: string }> {
-    const resetToken = await this.findOwnedLiveCode(token, email);
-    const hashedPassword = await bcrypt.hash(newPassword, 10);
-    await this.authRepository.transaction(async (tx) => {
-      if (!(await tx.consumeToken(resetToken.id, normalizeEmail(email)))) {
-        throw new NotFoundException('Invalid reset token');
-      }
-      await tx.updateUser(resetToken.userId, { passwordHash: hashedPassword });
-      await tx.deleteAllUserSessions(resetToken.userId);
+    const attempt = await this.chargeAccountAttempt(email);
+    const resetToken = await this.settleAttempt(email, attempt, async () => {
+      const owned = await this.findOwnedLiveCode(token, email, version);
+      const hashedPassword = await bcrypt.hash(newPassword, 10);
+      await this.ensureAttemptLive(email, attempt);
+      await this.authRepository.transaction(async (tx) => {
+        if (!(await tx.consumeToken(owned.id, normalizeEmail(email)))) {
+          throw new NotFoundException('Invalid reset token');
+        }
+        await tx.updateUser(owned.userId, { passwordHash: hashedPassword });
+        await tx.deleteAllUserSessions(owned.userId);
+      });
+      return owned;
     });
 
     await this.clearTokenFailures(resetToken.id);
+    await this.clearAccountAttempts(email);
 
     // The reset succeeded with a token delivered to the account's email, so the
     // requester has proven control of the account. Only now is it safe to trust
