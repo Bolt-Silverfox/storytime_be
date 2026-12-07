@@ -378,28 +378,52 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
       expect(await passwordChanged(email)).toBe(false);
     });
 
-    it('refuses the right code after a burst that mixes it with wrong guesses spends the budget', async () => {
+    it('refuses the right code while wrong guesses in flight hold the rest of the budget, then records each of them', async () => {
       const email = await newUser();
       const code = await requestCode('v1', email);
       for (let i = 0; i < 4; i++) {
-        await validate('v1', email, wrongCode(code));
+        expect((await validate('v1', email, wrongCode(code))).status).toBe(404);
       }
 
-      const lookups = jest.spyOn(repository, 'findTokenByHashedToken');
+      const lookup = repository.findTokenByHashedToken.bind(repository);
+      let openGate!: () => void;
+      const gate = new Promise<void>((resolve) => (openGate = resolve));
+      let gated = 0;
+      const lookups = jest
+        .spyOn(repository, 'findTokenByHashedToken')
+        .mockImplementation(async (...args) => {
+          if (gated < 6) {
+            gated += 1;
+            await gate;
+          }
+          return lookup(...args);
+        });
 
-      const burst = await Promise.all([
-        ...Array.from({ length: 10 }, () =>
-          validate('v1', email, wrongCode(code)),
+      const wrong = Promise.all(
+        Array.from({ length: 10 }, () =>
+          validate('v1', email, wrongCode(code)).then((res) => res.status),
         ),
-        validate('v1', email, code),
-      ]);
-
-      expect(burst.slice(0, 10).map((res) => res.status)).toEqual(
-        Array(10).fill(404),
       );
+      try {
+        const deadline = performance.now() + 2000;
+        while (gated < 6 && performance.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        if (gated < 6) {
+          throw new Error(
+            `Only ${gated} of 6 admitted wrong guesses reached the code lookup within 2s`,
+          );
+        }
+
+        expect((await validate('v1', email, code)).status).toBe(404);
+        expect(lookups).toHaveBeenCalledTimes(6);
+      } finally {
+        openGate();
+      }
+
+      expect(await wrong).toEqual(Array(10).fill(404));
       expect(lookups).toHaveBeenCalledTimes(12);
-      const rightAnswered = burst[10].status === 201 ? 1 : 0;
-      expect((await accountMisses(email)) + rightAnswered).toBe(10);
+      expect(await accountMisses(email)).toBe(10);
       expect((await validate('v1', email, code)).status).toBe(404);
     });
 
