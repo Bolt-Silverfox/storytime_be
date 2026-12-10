@@ -100,22 +100,30 @@ d('PasswordService reset attempts against a real Redis', () => {
     .digest('hex')}`;
   const spareCounterKey = () =>
     `password-reset:token-failures:${tokenId}-spare`;
-  const waitFor = async (condition: () => boolean | Promise<boolean>) => {
-    const deadline = Date.now() + 6000;
-    while (Date.now() < deadline) {
+  const waitFor = async (
+    condition: () => boolean | Promise<boolean>,
+    withinMs = 6000,
+  ) => {
+    const deadline = performance.now() + withinMs;
+    while (performance.now() < deadline) {
       const check = Promise.resolve(condition());
       check.catch(() => undefined);
       let timer: NodeJS.Timeout | undefined;
       const met = await Promise.race([
         check,
         new Promise<false>((resolve) => {
-          timer = setTimeout(() => resolve(false), deadline - Date.now());
+          timer = setTimeout(
+            () => resolve(false),
+            deadline - performance.now(),
+          );
         }),
       ]).finally(() => clearTimeout(timer));
       if (met) return;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    throw new Error('Expected Redis state was not reached within 6s');
+    throw new Error(
+      `Expected Redis state was not reached within ${withinMs / 1000}s`,
+    );
   };
 
   const runId = randomUUID();
@@ -552,9 +560,9 @@ d('PasswordService reset attempts against a real Redis', () => {
         'performance',
       ],
     });
+    const held: (() => void)[] = [];
+    let slow = true;
     try {
-      const held: (() => void)[] = [];
-      let slow = true;
       repository.findTokenByHashedToken = (hash: string) =>
         new Promise((resolve) => {
           const answer = () => resolve(tokens.get(hash) ?? null);
@@ -562,7 +570,7 @@ d('PasswordService reset attempts against a real Redis', () => {
           else answer();
         });
       const late = Array.from({ length: 10 }, () => guessWrong());
-      await waitFor(() => held.length === 10);
+      await waitFor(() => held.length === 10, 2000);
       jest.setSystemTime(Date.now() + 60_001);
       slow = false;
 
@@ -575,6 +583,8 @@ d('PasswordService reset attempts against a real Redis', () => {
       expect(await Promise.all(late)).toEqual(Array(10).fill(503));
       expect(await admin.hget(accountCounterKey, 'misses')).toBe('20');
     } finally {
+      slow = false;
+      held.forEach((answer) => answer());
       jest.useRealTimers();
     }
   });
