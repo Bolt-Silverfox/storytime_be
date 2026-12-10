@@ -19,6 +19,7 @@ import { GuestStoryAudioService } from './guest-story-audio.service';
 const mockVoiceService = {
   listVoices: jest.fn(),
   fetchAvailableVoices: jest.fn(),
+  uploadVoiceFile: jest.fn(),
 };
 
 const mockStoryService = {
@@ -427,6 +428,47 @@ describe('VoiceController', () => {
         id,
         id,
         { allowSharedGuest: true },
+      );
+    });
+  });
+
+  describe('uploadVoiceFile', () => {
+    const file = { buffer: Buffer.from('a'), size: 1 } as never;
+
+    beforeEach(() => {
+      mockVoiceService.uploadVoiceFile.mockReset();
+      mockVoiceService.uploadVoiceFile.mockResolvedValue({
+        voice: { id: 'voice-1' },
+        cloudinary: { url: 'https://x/v.mp3', publicId: 'v' },
+      });
+    });
+
+    it('charges the voice sample to the caller upload quota', async () => {
+      const response = await controller.uploadVoiceFile(
+        file,
+        { name: 'Dad' },
+        mockRequest,
+      );
+
+      expect(mockVoiceService.uploadVoiceFile).toHaveBeenCalledWith(
+        { userId: 'user-1', exempt: false },
+        file,
+        { name: 'Dad' },
+      );
+      expect(response.voice).toEqual({ id: 'voice-1' });
+    });
+
+    it('exempts an admin from the quota', async () => {
+      const admin = {
+        authUserData: { userId: 'a-1', userRole: 'admin' },
+      } as AuthenticatedRequest;
+
+      await controller.uploadVoiceFile(file, { name: 'Dad' }, admin);
+
+      expect(mockVoiceService.uploadVoiceFile).toHaveBeenCalledWith(
+        { userId: 'a-1', exempt: true },
+        file,
+        { name: 'Dad' },
       );
     });
   });

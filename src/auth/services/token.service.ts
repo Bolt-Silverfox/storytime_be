@@ -4,10 +4,12 @@ import {
   Logger,
   InternalServerErrorException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { UserDto } from '../dto/auth.dto';
 import * as crypto from 'crypto';
 import { AUTH_REPOSITORY, IAuthRepository } from '../repositories';
+import { ResetCodeVersion, resetCodeDigest } from './reset-code-digest';
 
 const REFRESH_TOKEN_EXPIRES_IN_DAYS = 7;
 
@@ -33,6 +35,7 @@ export class TokenService {
     private readonly jwtService: JwtService,
     @Inject(AUTH_REPOSITORY)
     private readonly authRepository: IAuthRepository,
+    private readonly configService: ConfigService,
   ) {}
 
   /**
@@ -120,6 +123,18 @@ export class TokenService {
    */
   hashToken(token: string): string {
     return crypto.createHash('sha256').update(token).digest('hex');
+  }
+
+  /**
+   * Digest a short password-reset code with a key, so a copied token table
+   * cannot be brute-forced offline the way an unkeyed hash of a few digits can.
+   */
+  hashResetCode(code: string, version: ResetCodeVersion): string {
+    return resetCodeDigest(
+      this.configService.get<string>('JWT_SECRET') ?? '',
+      code,
+      version,
+    );
   }
 
   /**

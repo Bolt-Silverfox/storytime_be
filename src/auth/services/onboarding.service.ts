@@ -12,18 +12,23 @@ import {
   RegisterDto,
   LoginResponseDto,
 } from '../dto/auth.dto';
-import { AUTH_REPOSITORY, IAuthRepository } from '../repositories';
+import {
+  AUTH_REPOSITORY,
+  EmailAlreadyRegisteredError,
+  IAuthRepository,
+} from '../repositories';
 import { PasswordService } from './password.service';
 import { TokenService } from './token.service';
 import { EmailVerificationService } from './email-verification.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { Role, OnboardingStatus } from '@prisma/client';
+import { OnboardingStatus, Prisma, Role } from '@prisma/client';
 import { ConfigService } from '@nestjs/config';
 import {
   ResourceAlreadyExistsException,
   InvalidAdminSecretException,
 } from '@/shared/exceptions';
 import { AppEvents, UserRegisteredEvent } from '@/shared/events';
+import { errorKind } from '@/shared/utils/error-kind';
 
 @Injectable()
 export class OnboardingService {
@@ -40,7 +45,9 @@ export class OnboardingService {
   ) {}
 
   async register(data: RegisterDto): Promise<LoginResponseDto | null> {
-    const existingUser = await this.authRepository.findUserByEmail(data.email);
+    const existingUser = await this.authRepository.findUserByEmailIgnoringCase(
+      data.email,
+    );
     if (existingUser) {
       throw new ResourceAlreadyExistsException('User', 'email', data.email);
     }
@@ -57,14 +64,21 @@ export class OnboardingService {
       data.password,
     );
 
-    // Ensure transaction support in repository
-    const user = await this.authRepository.createUser({
-      name: data.fullName,
-      email: data.email,
-      passwordHash: hashedPassword,
-      role: role.toString(),
-      onboardingStatus: OnboardingStatus.account_created,
-    });
+    let user: Awaited<ReturnType<IAuthRepository['createUser']>>;
+    try {
+      user = await this.authRepository.createUser({
+        name: data.fullName,
+        email: data.email,
+        passwordHash: hashedPassword,
+        role: role.toString(),
+        onboardingStatus: OnboardingStatus.account_created,
+      });
+    } catch (error) {
+      if (error instanceof EmailAlreadyRegisteredError) {
+        throw new ResourceAlreadyExistsException('User', 'email', data.email);
+      }
+      throw error;
+    }
 
     // side-effects (notification preferences, etc.) are handled by activity-log and notification-preference listeners
 
@@ -77,9 +91,7 @@ export class OnboardingService {
       await this.emailVerificationService.sendEmailVerification(user.email);
     } catch (err) {
       this.logger.error(
-        `Failed to send verification email for user ${user.id}: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
+        `Failed to send verification email for user ${user.id} (${errorKind(err)})`,
       );
     }
 
@@ -158,11 +170,21 @@ export class OnboardingService {
       );
 
       if (!avatar) {
-        avatar = await this.authRepository.createAvatar({
-          url: data.profileImageUrl,
-          name: `user_${userId}`,
-          isSystemAvatar: false,
-        });
+        const avatarName = `user_${userId}`;
+        try {
+          avatar = await this.authRepository.createAvatar({
+            url: data.profileImageUrl,
+            name: avatarName,
+            isSystemAvatar: false,
+          });
+        } catch (error) {
+          const nameTaken =
+            error instanceof Prisma.PrismaClientKnownRequestError &&
+            error.code === 'P2002';
+          if (!nameTaken) throw error;
+          avatar = await this.authRepository.findAvatarByName(avatarName);
+          if (!avatar) throw error;
+        }
       }
 
       await this.authRepository.updateUser(userId, { avatarId: avatar.id });

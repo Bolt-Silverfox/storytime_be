@@ -10,8 +10,7 @@ export function generateToken(expiresInHours = 24): {
   expiresAt: Date;
 } {
   const token = generateSecureNumberToken();
-  const expiresAt = new Date();
-  expiresAt.setHours(expiresAt.getHours() + expiresInHours);
+  const expiresAt = new Date(Date.now() + expiresInHours * 3_600_000);
 
   return { token, expiresAt };
 }
@@ -23,4 +22,20 @@ export function generateToken(expiresInHours = 24): {
 function generateSecureNumberToken(): string {
   const token = crypto.randomInt(100000, 999999);
   return token.toString();
+}
+
+export function generateResetCode(
+  expiresInHours: number,
+  digits: number,
+): {
+  token: string;
+  expiresAt: Date;
+} {
+  const token = crypto
+    .randomInt(0, 10 ** digits)
+    .toString()
+    .padStart(digits, '0');
+  const expiresAt = new Date(Date.now() + expiresInHours * 3_600_000);
+
+  return { token, expiresAt };
 }

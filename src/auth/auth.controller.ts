@@ -282,7 +282,7 @@ export class AuthController {
     const ip =
       req.ip || req.headers['x-forwarded-for']?.toString().split(',')[0].trim();
     const userAgent = req.headers['user-agent'];
-    return this.passwordService.requestPasswordReset(body, ip, userAgent);
+    return this.passwordService.requestPasswordReset(body, ip, userAgent, 'v1');
   }
 
   @Post('validate-reset-token')
@@ -301,6 +301,7 @@ export class AuthController {
       body.token,
       body.email,
       body,
+      'v1',
     );
   }
 
@@ -329,6 +330,7 @@ export class AuthController {
       body,
       ip,
       userAgent,
+      'v1',
     );
   }
 

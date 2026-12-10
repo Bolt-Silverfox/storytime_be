@@ -54,6 +54,7 @@ export type LinkableProviderField = 'googleId' | 'appleId';
 export interface IAuthRepository {
   // User operations
   findUserByEmail(email: string): Promise<User | null>;
+  findUserByEmailIgnoringCase(email: string): Promise<User | null>;
   findUserByEmailWithRelations(
     email: string,
   ): Promise<UserWithProfileAvatarAndKidCount | null>;
@@ -111,10 +112,12 @@ export interface IAuthRepository {
   linkGoogleAccountIfUnset(
     userId: string,
     googleId: string,
+    options?: { verifiedEmail?: string },
   ): Promise<{ count: number }>;
   linkAppleAccountIfUnset(
     userId: string,
     appleId: string,
+    options?: { verifiedEmail?: string },
   ): Promise<{ count: number }>;
 
   // Session operations
@@ -154,8 +157,18 @@ export interface IAuthRepository {
     hashedToken: string,
     type: TokenType,
   ): Promise<TokenWithUser | null>;
+  findTokensByUserEmail(email: string, type: TokenType): Promise<Token[]>;
+  findTokenById(id: string): Promise<Token | null>;
   deleteToken(id: string): Promise<void>;
   deleteUserTokensByType(userId: string, type: TokenType): Promise<void>;
+  replaceUserToken(data: {
+    id?: string;
+    userId: string;
+    token: string;
+    expiresAt: Date;
+    type: TokenType;
+    expectedEmail?: string;
+  }): Promise<Token>;
 
   // Profile operations
   updateProfile(
@@ -181,6 +194,7 @@ export interface IAuthRepository {
 
   // Avatar operations
   findAvatarByUrl(url: string): Promise<Avatar | null>;
+  findAvatarByName(name: string): Promise<Avatar | null>;
   createAvatar(data: {
     url: string;
     name: string;
@@ -202,7 +216,10 @@ export interface IAuthRepository {
 }
 
 export interface IAuthRepositoryTransaction {
+  consumeToken(id: string, expectedEmail?: string): Promise<boolean>;
   updateUser(id: string, data: { passwordHash: string }): Promise<User>;
+  markEmailVerified(userId: string): Promise<void>;
+  deleteAllUserSessions(userId: string): Promise<void>;
   deleteOtherSessions(userId: string, exceptSessionId: string): Promise<void>;
   findActiveUserLinkedProviderFields(
     userId: string,
@@ -212,5 +229,10 @@ export interface IAuthRepositoryTransaction {
     field: LinkableProviderField,
   ): Promise<void>;
 }
+
+export {
+  EmailAlreadyRegisteredError,
+  TokenOwnerEmailChangedError,
+} from '../../prisma/email-identity';
 
 export const AUTH_REPOSITORY = Symbol('AUTH_REPOSITORY');

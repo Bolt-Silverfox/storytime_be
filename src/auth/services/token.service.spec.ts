@@ -1,7 +1,9 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { InternalServerErrorException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { TokenService, TokenPayload } from './token.service';
+import { resetCodeDigest } from './reset-code-digest';
 import {
   AUTH_REPOSITORY,
   IAuthRepository,
@@ -16,6 +18,7 @@ describe('TokenService', () => {
   let service: TokenService;
   let jwtService: jest.Mocked<JwtService>;
   let authRepository: jest.Mocked<IAuthRepository>;
+  let configService: { get: jest.Mock };
 
   const mockUser: UserDto = {
     id: 'user-1',
@@ -65,11 +68,18 @@ describe('TokenService', () => {
       deleteOtherSessions: jest.fn(),
     };
 
+    configService = {
+      get: jest.fn((key: string) =>
+        key === 'JWT_SECRET' ? 'unit-test-secret' : undefined,
+      ),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         TokenService,
         { provide: JwtService, useValue: mockJwtService },
         { provide: AUTH_REPOSITORY, useValue: mockAuthRepository },
+        { provide: ConfigService, useValue: configService },
       ],
     }).compile();
 
@@ -230,6 +240,43 @@ describe('TokenService', () => {
 
       // Assert
       expect(hash1).not.toBe(hash2);
+    });
+  });
+
+  describe('hashResetCode', () => {
+    it('keys the digest with the JWT secret, so it is neither the unkeyed hash nor the raw code', () => {
+      const digest = service.hashResetCode('12345678', 'v2');
+
+      expect(digest).toBe(
+        resetCodeDigest('unit-test-secret', '12345678', 'v2'),
+      );
+      expect(digest).not.toBe(service.hashToken('12345678'));
+    });
+
+    it('is stable for one code and differs between codes', () => {
+      expect(service.hashResetCode('12345678', 'v2')).toBe(
+        service.hashResetCode('12345678', 'v2'),
+      );
+      expect(service.hashResetCode('12345678', 'v2')).not.toBe(
+        service.hashResetCode('12345679', 'v2'),
+      );
+    });
+
+    it('digests the same code differently for each API version', () => {
+      expect(service.hashResetCode('123456', 'v1')).toBe(
+        resetCodeDigest('unit-test-secret', '123456', 'v1'),
+      );
+      expect(service.hashResetCode('123456', 'v1')).not.toBe(
+        service.hashResetCode('123456', 'v2'),
+      );
+    });
+
+    it('refuses to hash when no secret is configured', () => {
+      configService.get.mockReturnValue(undefined);
+
+      expect(() => service.hashResetCode('12345678', 'v2')).toThrow(
+        'A secret is required',
+      );
     });
   });
 

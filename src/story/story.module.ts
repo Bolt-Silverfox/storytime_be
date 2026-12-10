@@ -1,3 +1,4 @@
+import { AccessControlModule } from '@/shared/access/access-control.module';
 import { HttpModule } from '@nestjs/axios';
 import { Module, forwardRef } from '@nestjs/common';
 import { ScheduleModule } from '@nestjs/schedule';
@@ -20,6 +21,7 @@ import { StoryLibraryController } from './story-library.controller';
 import { StoryRecommendationController } from './story-recommendation.controller';
 import { StoryAsyncController } from './story-async.controller';
 import { StoryService } from './story.service';
+import { SceneModule } from './scenes/scene.module';
 import { StoryFeedService } from './story-feed.service';
 import { StoryProgressService } from './story-progress.service';
 import { StoryRecommendationService } from './story-recommendation.service';
@@ -63,10 +65,12 @@ import { PrismaStoryRecommendationRepository } from './repositories/prisma-story
 @Module({
   imports: [
     HttpModule,
+    AccessControlModule,
     ScheduleModule.forRoot(),
     AuthModule,
     SubscriptionModule,
     UploadModule,
+    SceneModule,
     NotificationModule,
     PrismaModule,
     forwardRef(() => VoiceModule),

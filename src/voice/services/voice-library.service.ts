@@ -1,8 +1,11 @@
 import {
+  ConflictException,
+  ForbiddenException,
   Inject,
   Injectable,
   InternalServerErrorException,
   Logger,
+  NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { HttpService } from '@nestjs/axios';
@@ -13,12 +16,17 @@ import {
   VoiceResponseDto,
   VoiceSourceType,
 } from '../dto/voice.dto';
-import { VOICE_CONFIG } from '../voice.constants';
+import { UploadApiResponse } from 'cloudinary';
+import { SubscriptionService } from '@/subscription/subscription.service';
+import { UploadOwner, UploadService } from '@/upload/upload.service';
+import { FREE_TIER_LIMITS } from '@/shared/constants/free-tier.constants';
+import { MAX_CUSTOM_VOICES_PER_USER, VOICE_CONFIG } from '../voice.constants';
 import { ElevenLabsTTSProvider } from '../providers/eleven-labs-tts.provider';
 import { VoiceResponseMapper } from './voice-response.mapper';
 import { VOICE_REPOSITORY, IVoiceRepository } from '../repositories';
 import { withResilience } from '@/shared/resilience';
 import { CircuitBreakerService } from '@/shared/services/circuit-breaker.service';
+import type { Voice } from '@prisma/client';
 
 /**
  * Owns a user's personal voice library: uploaded clones, registered ElevenLabs
@@ -38,41 +46,168 @@ export class VoiceLibraryService {
     private readonly elevenLabsProvider: ElevenLabsTTSProvider,
     private readonly mapper: VoiceResponseMapper,
     private readonly cbService: CircuitBreakerService,
+    private readonly subscriptionService: SubscriptionService,
+    private readonly uploadService: UploadService,
   ) {}
 
-  // --- Upload a new voice file ---
-  async uploadVoice(
-    userId: string,
-    fileUrl: string,
+  async uploadVoiceFile(
+    owner: UploadOwner,
+    file: Express.Multer.File,
     dto: UploadVoiceDto,
-    fileBuffer?: Buffer,
-  ): Promise<VoiceResponseDto> {
-    let elevenLabsId = '';
+  ): Promise<{
+    voice: VoiceResponseDto;
+    cloudinary: { url: string; publicId: string };
+  }> {
+    const { userId } = owner;
+    const isPremium = await this.subscriptionService.isPremiumUser(userId);
+    if (!isPremium && FREE_TIER_LIMITS.VOICES.CUSTOM_SLOTS <= 0) {
+      throw new ForbiddenException(
+        'Custom voices are available on premium plans only.',
+      );
+    }
+    const cap = isPremium
+      ? MAX_CUSTOM_VOICES_PER_USER
+      : FREE_TIER_LIMITS.VOICES.CUSTOM_SLOTS;
 
-    if (fileBuffer) {
-      try {
-        elevenLabsId = await this.elevenLabsProvider.addVoice(
-          dto.name,
-          fileBuffer,
-        );
-        this.logger.log(`Cloned voice ${dto.name} with ID ${elevenLabsId}`);
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        this.logger.warn(`Failed to clone voice with ElevenLabs: ${msg}`);
-        throw new InternalServerErrorException(
-          'Voice cloning failed. Please try again later.',
-        );
-      }
+    const reserved = await this.voiceRepository.createUploadedVoiceWithinCap(
+      userId,
+      { userId, name: dto.name, type: VoiceSourceType.UPLOADED },
+      cap,
+    );
+    if (!reserved) {
+      throw new ForbiddenException(
+        `You have reached the limit of ${cap} custom voices.`,
+      );
     }
 
-    const voice = await this.voiceRepository.createVoice({
-      userId,
-      name: dto.name,
-      type: VoiceSourceType.UPLOADED,
-      url: fileUrl,
-      elevenLabsVoiceId: elevenLabsId || null,
-    });
-    return this.mapper.toVoiceResponse(voice);
+    let upload: UploadApiResponse | undefined;
+    let elevenLabsId: string | undefined;
+    try {
+      upload = await this.uploadService.uploadFile(file, owner);
+      elevenLabsId = await this.cloneVoice(dto.name, file.buffer);
+      const voice = await this.voiceRepository.updateVoice(reserved.id, {
+        url: upload.secure_url,
+        publicId: upload.public_id,
+        elevenLabsVoiceId: elevenLabsId,
+      });
+      return {
+        voice: this.mapper.toVoiceResponse(voice),
+        cloudinary: { url: upload.secure_url, publicId: upload.public_id },
+      };
+    } catch (error) {
+      if (elevenLabsId) {
+        const orphanedVoiceId = elevenLabsId;
+        await this.elevenLabsProvider
+          .deleteVoice(orphanedVoiceId)
+          .catch((e) => {
+            this.logger.error(
+              `Failed to delete orphaned ElevenLabs voice ${orphanedVoiceId}: ${e instanceof Error ? e.message : String(e)}`,
+            );
+          });
+      }
+      if (upload) {
+        await this.uploadService
+          .deleteImage(upload.public_id, upload.resource_type)
+          .catch((e) => {
+            this.logger.error(
+              `Failed to delete orphaned Cloudinary file ${upload?.public_id}: ${e instanceof Error ? e.message : String(e)}`,
+            );
+          });
+      }
+      await this.voiceRepository.hardDeleteVoice(reserved.id).catch((e) => {
+        this.logger.error(
+          `Failed to release reserved voice ${reserved.id}: ${e instanceof Error ? e.message : String(e)}`,
+        );
+      });
+      throw error;
+    }
+  }
+
+  private async cloneVoice(name: string, buffer: Buffer): Promise<string> {
+    try {
+      const id = await this.elevenLabsProvider.addVoice(name, buffer);
+      this.logger.log(`Cloned voice ${name} with ID ${id}`);
+      return id;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`Failed to clone voice with ElevenLabs: ${msg}`);
+      throw new InternalServerErrorException(
+        'Voice cloning failed. Please try again later.',
+      );
+    }
+  }
+
+  async deleteVoice(userId: string, voiceId: string): Promise<void> {
+    const voice = await this.voiceRepository.findByIdAndUser(voiceId, userId);
+    if (!voice) {
+      throw new NotFoundException('Voice not found');
+    }
+    const wasActive = !voice.isDeleted;
+    if (
+      wasActive &&
+      !(await this.voiceRepository.softDeleteOwnedIfUnreferenced(
+        voiceId,
+        userId,
+        {
+          releaseOwnersFreeTierLock:
+            await this.subscriptionService.isPremiumUser(userId),
+        },
+      )) &&
+      (await this.voiceRepository.findFirstByIdNotDeleted(voiceId))
+    ) {
+      throw new ConflictException(
+        'This voice is still selected. Choose another voice before deleting it.',
+      );
+    }
+    const released =
+      !!voice.publicId &&
+      (await this.uploadService.releaseRecorded(voice.publicId, userId));
+    const cloneDeleted = await this.deleteClone(voice, userId);
+    if (!wasActive && !released && !cloneDeleted) {
+      throw new NotFoundException('Voice not found');
+    }
+  }
+
+  private async deleteClone(voice: Voice, userId: string): Promise<boolean> {
+    const cloneId = voice.elevenLabsVoiceId;
+    if (
+      !cloneId ||
+      voice.type !== (VoiceSourceType.UPLOADED as string) ||
+      this.mapper.findVoiceConfig(cloneId) ||
+      (await this.voiceRepository.isElevenLabsIdUsedByAnotherVoice(
+        cloneId,
+        voice.id,
+      ))
+    ) {
+      return false;
+    }
+    try {
+      await this.elevenLabsProvider.deleteVoice(cloneId);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.logger.error(
+        `Voice ${voice.id} is deleted but its ElevenLabs clone ${cloneId} is not: ${msg}`,
+      );
+      throw new InternalServerErrorException(
+        'Voice deletion could not be completed. Please try again.',
+      );
+    }
+    await this.voiceRepository.clearElevenLabsVoiceId(voice.id, userId);
+    return true;
+  }
+
+  private async assertNotAnUploadedVoicesClone(
+    elevenLabsVoiceId: string,
+  ): Promise<void> {
+    if (
+      await this.voiceRepository.isElevenLabsIdOfUploadedVoice(
+        elevenLabsVoiceId,
+      )
+    ) {
+      throw new ConflictException(
+        'This ElevenLabs voice belongs to an uploaded voice and cannot be registered.',
+      );
+    }
   }
 
   // --- Create a voice using ElevenLabs ID ---
@@ -80,6 +215,7 @@ export class VoiceLibraryService {
     userId: string,
     dto: CreateElevenLabsVoiceDto,
   ): Promise<VoiceResponseDto> {
+    await this.assertNotAnUploadedVoicesClone(dto.elevenLabsVoiceId);
     const voice = await this.voiceRepository.createVoice({
       userId,
       name: dto.name,
@@ -108,6 +244,8 @@ export class VoiceLibraryService {
     if (existing) {
       return { id: existing.id };
     }
+
+    await this.assertNotAnUploadedVoicesClone(elevenLabsId);
 
     // 2. Fetch details from ElevenLabs to get Name AND Preview URL
     let voiceName = 'Imported ElevenLabs Voice';
