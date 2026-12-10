@@ -399,11 +399,10 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
           return lookup(...args);
         });
 
-      const wrong = Promise.all(
-        Array.from({ length: 10 }, () =>
-          validate('v1', email, wrongCode(code)).then((res) => res.status),
-        ),
+      const wrong = Array.from({ length: 10 }, () =>
+        validate('v1', email, wrongCode(code)).then((res) => res.status),
       );
+      let settled!: PromiseSettledResult<number>[];
       try {
         const deadline = performance.now() + 2000;
         while (gated < 6 && performance.now() < deadline) {
@@ -419,9 +418,12 @@ d('password reset over API v1 and v2 (scratch DB and Redis)', () => {
         expect(lookups).toHaveBeenCalledTimes(6);
       } finally {
         openGate();
+        settled = await Promise.allSettled(wrong);
       }
 
-      expect(await wrong).toEqual(Array(10).fill(404));
+      expect(settled).toEqual(
+        Array(10).fill({ status: 'fulfilled', value: 404 }),
+      );
       expect(lookups).toHaveBeenCalledTimes(12);
       expect(await accountMisses(email)).toBe(10);
       expect((await validate('v1', email, code)).status).toBe(404);
