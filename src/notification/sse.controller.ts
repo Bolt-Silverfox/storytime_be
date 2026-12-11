@@ -21,7 +21,7 @@ import {
   requireSessionId,
 } from '@/shared/guards/auth.guard';
 import { PrismaService } from '@/prisma/prisma.service';
-import { isSessionLive } from '@/prisma/live-session';
+import { isSessionLive, SessionRevokedError } from '@/prisma/live-session';
 import { JobEventsService, JobEventType } from './services/job-events.service';
 
 @ApiTags('SSE Events')
@@ -38,12 +38,12 @@ export class SseController {
   ): Observable<MessageEvent> {
     const sessionId = requireSessionId(auth);
     return messages$.pipe(
-      concatMap(async (message) => ({
-        message,
-        live: await isSessionLive(this.prisma, auth.userId, sessionId),
-      })),
-      takeWhile(({ live }) => live),
-      map(({ message }) => message),
+      concatMap(async (message) => {
+        if (!(await isSessionLive(this.prisma, auth.userId, sessionId))) {
+          throw new SessionRevokedError();
+        }
+        return message;
+      }),
     );
   }
 
@@ -147,12 +147,8 @@ export class SseController {
   ): Observable<MessageEvent> {
     const userId = req.authUserData.userId;
 
-    // Track if job is finished to close stream
-    let isFinished = false;
-
     // Heartbeat every 15 seconds for single job tracking
     const heartbeat$ = interval(15000).pipe(
-      takeWhile(() => !isFinished),
       map(() => ({
         data: JSON.stringify({
           type: 'heartbeat',
@@ -166,22 +162,22 @@ export class SseController {
     const events$ = this.jobEventsService
       .subscribeToJobEvents(jobId, userId)
       .pipe(
-        map((event) => {
-          // Check if job finished
-          if (
-            event.type === JobEventType.COMPLETED ||
-            event.type === JobEventType.FAILED
-          ) {
-            isFinished = true;
-          }
-          return {
-            data: event.data,
-            id: event.id,
-            type: event.type,
-          };
-        }),
+        map((event) => ({
+          data: event.data,
+          id: event.id,
+          type: event.type,
+        })),
       );
 
-    return this.whileSessionLive(req.authUserData, merge(heartbeat$, events$));
+    return this.whileSessionLive(
+      req.authUserData,
+      merge(heartbeat$, events$),
+    ).pipe(
+      takeWhile(
+        ({ type }) =>
+          type !== JobEventType.COMPLETED && type !== JobEventType.FAILED,
+        true,
+      ),
+    );
   }
 }
