@@ -214,6 +214,9 @@ export class PrismaAvatarRepository implements IAvatarRepository {
     caller: LiveSessionRef,
   ): Promise<ReplacedUserAvatar> {
     return this.prisma.$transaction(async (tx) => {
+      if (caller.userId !== userId) {
+        await tx.$queryRaw`SELECT id FROM users WHERE id IN (${caller.userId}, ${userId}) ORDER BY id FOR UPDATE`;
+      }
       await lockUserForLiveSession(tx, caller.userId, caller.sessionId);
       await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
       const current = await tx.user.findUnique({

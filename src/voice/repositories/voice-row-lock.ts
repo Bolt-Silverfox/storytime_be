@@ -1,5 +1,12 @@
 import type { Prisma } from '@prisma/client';
 
+export async function lockUserBeforeVoice(
+  tx: Prisma.TransactionClient,
+  userId: string,
+): Promise<void> {
+  await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR NO KEY UPDATE`;
+}
+
 export async function lockLiveVoiceForReference(
   tx: Prisma.TransactionClient,
   voiceId: string,
