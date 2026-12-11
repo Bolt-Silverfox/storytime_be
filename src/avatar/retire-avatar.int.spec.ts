@@ -95,12 +95,21 @@ describeDb('retireAvatarIfUnreferenced (real Postgres)', () => {
   describe('replaceAndAssignUserAvatar', () => {
     const repo = new PrismaAvatarRepository(prisma as never);
     const pid = (name: string) => `${tag}_${name}`;
-    const replace = (userId: string, name: string, publicId: string) =>
-      repo.replaceAndAssignUserAvatar(userId, name, {
-        url: `${tag}_url_${n++}`,
-        publicId,
-        isSystemAvatar: false,
+    const replace = async (userId: string, name: string, publicId: string) => {
+      const session = await prisma.session.create({
+        data: {
+          userId,
+          token: `${tag}_session_${n++}`,
+          expiresAt: new Date(Date.now() + 60_000),
+        },
       });
+      return repo.replaceAndAssignUserAvatar(
+        userId,
+        name,
+        { url: `${tag}_url_${n++}`, publicId, isSystemAvatar: false },
+        { userId, sessionId: session.id },
+      );
+    };
 
     it('creates the row, assigns it and reports no displaced asset', async () => {
       const user = await makeUser();

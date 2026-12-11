@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Avatar, User, Kid, Prisma } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
+import { LiveSessionRef, lockUserForLiveSession } from '@/prisma/live-session';
 import { retireAvatarIfUnreferenced } from '../retire-avatar';
 import {
   IAvatarRepository,
@@ -210,8 +211,10 @@ export class PrismaAvatarRepository implements IAvatarRepository {
     userId: string,
     name: string,
     data: ReplacementData,
+    caller: LiveSessionRef,
   ): Promise<ReplacedUserAvatar> {
     return this.prisma.$transaction(async (tx) => {
+      await lockUserForLiveSession(tx, caller.userId, caller.sessionId);
       await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
       const current = await tx.user.findUnique({
         where: { id: userId },
@@ -256,8 +259,10 @@ export class PrismaAvatarRepository implements IAvatarRepository {
     kidId: string,
     name: string,
     data: ReplacementData,
+    caller: LiveSessionRef,
   ): Promise<ReplacedKidAvatar> {
     return this.prisma.$transaction(async (tx) => {
+      await lockUserForLiveSession(tx, caller.userId, caller.sessionId);
       await tx.$queryRaw`SELECT id FROM kids WHERE id = ${kidId} FOR UPDATE`;
       const current = await tx.kid.findUnique({
         where: { id: kidId },

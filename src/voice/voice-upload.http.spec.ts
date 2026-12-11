@@ -66,7 +66,10 @@ describe('POST /voice/upload (multer limits and allow-list)', () => {
         canActivate: (ctx: {
           switchToHttp: () => { getRequest: () => Record<string, unknown> };
         }) => {
-          ctx.switchToHttp().getRequest().authUserData = { userId: 'user-1' };
+          ctx.switchToHttp().getRequest().authUserData = {
+            userId: 'user-1',
+            authSessionId: 'session-1',
+          };
           return true;
         },
       })
@@ -95,6 +98,7 @@ describe('POST /voice/upload (multer limits and allow-list)', () => {
       .expect(201);
     expect(voiceService.uploadVoiceFile).toHaveBeenCalledWith(
       { userId: 'user-1', exempt: false },
+      'session-1',
       expect.objectContaining({ originalname: 'a.mp3' }),
       { name: 'Dad' },
     );

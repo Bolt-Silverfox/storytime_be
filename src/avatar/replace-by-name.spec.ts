@@ -12,9 +12,11 @@ describe('PrismaAvatarRepository.replaceAndAssignUserAvatar', () => {
         const text = strings.join('?');
         calls.push(`lock:${text}`);
         return Promise.resolve(
-          /FROM users/.test(text) || existing === undefined
-            ? []
-            : [{ publicId: existing, url: 'old-url' }],
+          /FROM users/.test(text)
+            ? [{ isEmailVerified: true }]
+            : existing === undefined
+              ? []
+              : [{ publicId: existing, url: 'old-url' }],
         );
       }),
       user: {
@@ -25,6 +27,12 @@ describe('PrismaAvatarRepository.replaceAndAssignUserAvatar', () => {
         update: jest.fn(() => {
           calls.push('assign');
           return Promise.resolve({ id: 'u1', avatar: { id: 'row' } });
+        }),
+      },
+      session: {
+        count: jest.fn(() => {
+          calls.push('session');
+          return Promise.resolve(1);
         }),
       },
       avatar: {
@@ -41,15 +49,18 @@ describe('PrismaAvatarRepository.replaceAndAssignUserAvatar', () => {
     return { calls, repo: new PrismaAvatarRepository(prisma as never) };
   };
   const data = { url: 'u', publicId: 'new', isSystemAvatar: false };
+  const caller = { userId: 'u1', sessionId: 's1' };
 
-  it('locks the owner, then the named row, upserts it and assigns it in one transaction', async () => {
+  it('locks the caller under a live session, then the owner and the named row, upserts it and assigns it in one transaction', async () => {
     const { repo, calls } = build('old');
-    const r = await repo.replaceAndAssignUserAvatar('u1', 'n', data);
+    const r = await repo.replaceAndAssignUserAvatar('u1', 'n', data, caller);
     expect(calls[0]).toMatch(/FROM users.*FOR UPDATE/);
-    expect(calls[1]).toBe('read-current');
-    expect(calls[2]).toMatch(/pg_advisory_xact_lock/);
-    expect(calls[3]).toMatch(/FOR UPDATE/);
-    expect(calls.slice(4)).toEqual(['upsert', 'assign']);
+    expect(calls[1]).toBe('session');
+    expect(calls[2]).toMatch(/FROM users.*FOR UPDATE/);
+    expect(calls[3]).toBe('read-current');
+    expect(calls[4]).toMatch(/pg_advisory_xact_lock/);
+    expect(calls[5]).toMatch(/FOR UPDATE/);
+    expect(calls.slice(6)).toEqual(['upsert', 'assign']);
     expect(r.displacedPublicId).toBe('old');
   });
 
@@ -60,7 +71,7 @@ describe('PrismaAvatarRepository.replaceAndAssignUserAvatar', () => {
   ])('reports nothing displaced for %s', async (_n, existing) => {
     const { repo } = build(existing);
     expect(
-      (await repo.replaceAndAssignUserAvatar('u1', 'n', data))
+      (await repo.replaceAndAssignUserAvatar('u1', 'n', data, caller))
         .displacedPublicId,
     ).toBeNull();
   });
@@ -68,7 +79,7 @@ describe('PrismaAvatarRepository.replaceAndAssignUserAvatar', () => {
   it('does not report the old asset displaced while another avatar still references it', async () => {
     const { repo } = build('old', 1);
     expect(
-      (await repo.replaceAndAssignUserAvatar('u1', 'n', data))
+      (await repo.replaceAndAssignUserAvatar('u1', 'n', data, caller))
         .displacedPublicId,
     ).toBeNull();
   });

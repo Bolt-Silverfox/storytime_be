@@ -29,10 +29,11 @@ export class VoiceService {
 
   uploadVoiceFile(
     owner: UploadOwner,
+    sessionId: string,
     file: Express.Multer.File,
     dto: UploadVoiceDto,
   ) {
-    return this.library.uploadVoiceFile(owner, file, dto);
+    return this.library.uploadVoiceFile(owner, sessionId, file, dto);
   }
 
   deleteVoice(userId: string, voiceId: string): Promise<void> {

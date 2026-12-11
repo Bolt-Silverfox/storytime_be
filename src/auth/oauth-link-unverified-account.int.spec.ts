@@ -1,5 +1,9 @@
 import { randomBytes } from 'crypto';
-import { INestApplication, ValidationPipe } from '@nestjs/common';
+import {
+  INestApplication,
+  UnauthorizedException,
+  ValidationPipe,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { JwtService } from '@nestjs/jwt';
@@ -7,7 +11,8 @@ import { Test } from '@nestjs/testing';
 import { PrismaClient } from '@prisma/client';
 import appleSigninAuth from 'apple-signin-auth';
 import { OAuth2Client } from 'google-auth-library';
-import { Server } from 'http';
+import { get as httpGet, Server } from 'http';
+import { AddressInfo } from 'net';
 import request from 'supertest';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
@@ -20,6 +25,10 @@ import { OnboardingService } from './services/onboarding.service';
 import { PasswordService } from './services/password.service';
 import { TokenService } from './services/token.service';
 import { PrismaService } from '@/prisma/prisma.service';
+import {
+  lockUserForLiveSession,
+  SessionRevokedError,
+} from '@/prisma/live-session';
 import { RedisService } from '@/redis/redis.service';
 import { applyApiPrefix } from '@/shared/config/api-prefix';
 import { HttpExceptionFilter } from '@/shared/filters/http-exception.filter';
@@ -39,6 +48,21 @@ import { UserDataExportService } from '@/user/services/user-data-export.service'
 import { UserPinService } from '@/user/services/user-pin.service';
 import { UserController } from '@/user/user.controller';
 import { UserService } from '@/user/user.service';
+import { AvatarAssignmentController } from '@/avatar/avatar-assignment.controller';
+import { AvatarService } from '@/avatar/avatar.service';
+import {
+  AVATAR_REPOSITORY,
+  PrismaAvatarRepository,
+} from '@/avatar/repositories';
+import { SseController } from '@/notification/sse.controller';
+import { JobEventsService } from '@/notification/services/job-events.service';
+import { HttpService } from '@nestjs/axios';
+import { SubscriptionService } from '@/subscription/subscription.service';
+import { CircuitBreakerService } from '@/shared/services/circuit-breaker.service';
+import { ElevenLabsTTSProvider } from '@/voice/providers/eleven-labs-tts.provider';
+import { PrismaVoiceRepository } from '@/voice/repositories/prisma-voice.repository';
+import { VoiceLibraryService } from '@/voice/services/voice-library.service';
+import { VoiceResponseMapper } from '@/voice/services/voice-response.mapper';
 
 jest.mock('google-auth-library', () => ({
   OAuth2Client: jest.fn(),
@@ -58,12 +82,43 @@ const attackerPassword = 'Att4cker#pw';
 
 type Session = { jwt: string; refreshToken: string };
 
+const png = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+  'base64',
+);
+const voiceFile = {
+  buffer: Buffer.from('audio'),
+  size: 5,
+} as Express.Multer.File;
+
+const sessionOf = (jwt: string): string =>
+  (
+    JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString()) as {
+      authSessionId: string;
+    }
+  ).authSessionId;
+
+type JobStream = {
+  status?: number;
+  received: () => string;
+  ended: Promise<void>;
+  close: () => void;
+};
+
 d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
   let app: INestApplication;
   let prisma: PrismaClient;
   let seq = 0;
   const verifyGoogle = jest.fn();
   const verifyApple = appleSigninAuth.verifyIdToken as jest.Mock;
+  const jobEvents = new JobEventsService();
+  const uploads = {
+    uploadImage: jest.fn(),
+    uploadFile: jest.fn(),
+    deleteImage: jest.fn(),
+  };
+  const elevenLabs = { addVoice: jest.fn(), deleteVoice: jest.fn() };
+  let voiceLibrary: VoiceLibraryService;
 
   const http = () => request(app.getHttpServer() as Server);
   const nextEmail = () => `victim${(seq += 1)}@${domain}`;
@@ -109,6 +164,52 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     prisma.user.findUniqueOrThrow({ where: { email } });
 
   const bearer = (jwt: string) => ({ Authorization: `Bearer ${jwt}` });
+
+  const openJobStream = async (jwt: string): Promise<JobStream> => {
+    const server = app.getHttpServer() as Server;
+    if (!server.listening) {
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      );
+    }
+    const { port } = server.address() as AddressInfo;
+    return new Promise((resolve, reject) => {
+      const req = httpGet(
+        {
+          host: '127.0.0.1',
+          port,
+          path: '/api/v1/events/jobs',
+          headers: bearer(jwt),
+        },
+        (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk: string) => (body += chunk));
+          resolve({
+            status: res.statusCode,
+            received: () => body,
+            ended: new Promise((done) => res.on('close', () => done())),
+            close: () => req.destroy(),
+          });
+        },
+      );
+      req.on('error', reject);
+    });
+  };
+
+  const within = <T>(ms: number, promise: Promise<T>) =>
+    Promise.race([
+      promise.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms)),
+    ]);
+
+  const eventually = async (check: () => boolean) => {
+    const deadline = performance.now() + 2_000;
+    while (!check() && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return check();
+  };
 
   const waitUntilBlockedBy = async (holderPid: number) => {
     const deadline = performance.now() + 5_000;
@@ -168,7 +269,13 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     };
 
     const moduleRef = await Test.createTestingModule({
-      controllers: [AuthController, DeviceController, UserController],
+      controllers: [
+        AuthController,
+        DeviceController,
+        UserController,
+        SseController,
+        AvatarAssignmentController,
+      ],
       providers: [
         AuthService,
         OAuthService,
@@ -204,9 +311,17 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
           ),
         },
         { provide: UserPinService, useValue: {} },
-        { provide: UploadService, useValue: {} },
+        { provide: UploadService, useValue: uploads },
         { provide: UserDataExportService, useValue: {} },
-        { provide: AccessControlService, useValue: {} },
+        AccessControlService,
+        { provide: JobEventsService, useValue: jobEvents },
+        AvatarService,
+        {
+          provide: AVATAR_REPOSITORY,
+          useValue: new PrismaAvatarRepository(
+            prisma as unknown as PrismaService,
+          ),
+        },
         { provide: EventEmitter2, useValue: new EventEmitter2() },
         {
           provide: ConfigService,
@@ -236,6 +351,40 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     app.useGlobalInterceptors(new SuccessResponseInterceptor());
     app.useGlobalFilters(new HttpExceptionFilter());
     await app.init();
+
+    voiceLibrary = new VoiceLibraryService(
+      new PrismaVoiceRepository(prisma as unknown as PrismaService),
+      { get: () => undefined } as unknown as ConfigService,
+      {} as HttpService,
+      elevenLabs as unknown as ElevenLabsTTSProvider,
+      new VoiceResponseMapper(),
+      {} as CircuitBreakerService,
+      {
+        isPremiumUser: () => Promise.resolve(true),
+      } as unknown as SubscriptionService,
+      uploads as unknown as UploadService,
+    );
+  });
+
+  beforeEach(() => {
+    uploads.uploadImage.mockImplementation(() =>
+      Promise.resolve({
+        secure_url: `https://cdn.test/${run}/${seq}.png`,
+        public_id: `avatars/${run}-${seq}`,
+      }),
+    );
+    uploads.uploadFile.mockImplementation(() =>
+      Promise.resolve({
+        secure_url: `https://cdn.test/${run}/${seq}.mp3`,
+        public_id: `voices/${run}-${seq}`,
+        resource_type: 'video',
+      }),
+    );
+    uploads.deleteImage.mockReset().mockResolvedValue(undefined);
+    elevenLabs.addVoice
+      .mockReset()
+      .mockImplementation(() => Promise.resolve(`el-${run}-${seq}`));
+    elevenLabs.deleteVoice.mockReset().mockResolvedValue(undefined);
   });
 
   afterAll(async () => {
@@ -259,6 +408,11 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       const attacker = await register(email);
       expect((await authed(attacker.jwt)).status).toBe(200);
       expect((await refresh(attacker.refreshToken)).status).toBe(201);
+
+      await prisma.user.update({
+        where: { email },
+        data: { hasLocalPassword: true },
+      });
 
       const owner = await ownerSignIn(email);
       expect(owner.status).toBe(200);
@@ -421,6 +575,192 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       expect(res).toMatchObject({ status: 401 });
       expect((await account(email)).pinHash).toBeNull();
     });
+
+    it('cannot set its avatar through the user upload after the takeover revoked its session', async () => {
+      const { email, id, session } = await registrant();
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/user/me/upload-avatar')
+          .set(bearer(session.jwt))
+          .attach('file', png, { filename: 'a.png', contentType: 'image/png' }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect((await account(email)).avatarId).toBeNull();
+      expect(uploads.deleteImage).toHaveBeenCalledWith(`avatars/${run}-${seq}`);
+    });
+
+    it('cannot set its avatar through the avatar upload after the takeover revoked its session', async () => {
+      const { email, id, session } = await registrant();
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/avatars/upload/user')
+          .set(bearer(session.jwt))
+          .attach('image', png, {
+            filename: 'a.png',
+            contentType: 'image/png',
+          }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect((await account(email)).avatarId).toBeNull();
+      expect(uploads.deleteImage).toHaveBeenCalledWith(`avatars/${run}-${seq}`);
+    });
+
+    it('cannot set a kid avatar after the takeover revoked its session', async () => {
+      const { id, session } = await registrant();
+      const kid = await prisma.kid.create({
+        data: { parentId: id, name: 'Kid' },
+      });
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/avatars/upload/kid')
+          .set(bearer(session.jwt))
+          .field('kidId', kid.id)
+          .attach('image', png, {
+            filename: 'a.png',
+            contentType: 'image/png',
+          }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect(
+        (await prisma.kid.findUniqueOrThrow({ where: { id: kid.id } }))
+          .avatarId,
+      ).toBeNull();
+    });
+
+    it('cannot reserve a voice upload after the takeover revoked its session', async () => {
+      const { id, session } = await registrant();
+      uploads.uploadFile.mockClear();
+
+      const outcome = await racingTakeover(id, () =>
+        voiceLibrary.uploadVoiceFile(
+          { userId: id },
+          sessionOf(session.jwt),
+          voiceFile,
+          { name: 'Eve' },
+        ),
+      );
+
+      expect(outcome).toBeInstanceOf(UnauthorizedException);
+      expect(await prisma.voice.count({ where: { userId: id } })).toBe(0);
+      expect(uploads.uploadFile).not.toHaveBeenCalled();
+      expect(elevenLabs.addVoice).not.toHaveBeenCalled();
+    });
+  });
+
+  it('releases the clone, the file and the reservation when the owner takes over mid voice upload', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    const { id } = await account(email);
+    const cloneId = `el-${run}-${seq}`;
+    elevenLabs.addVoice.mockImplementation(async () => {
+      await googleSignIn(email, `g-${email}`);
+      return cloneId;
+    });
+
+    await expect(
+      voiceLibrary.uploadVoiceFile(
+        { userId: id },
+        sessionOf(session.jwt),
+        voiceFile,
+        { name: 'Eve' },
+      ),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+
+    expect((await account(email)).googleId).toBe(`g-${email}`);
+    expect(elevenLabs.deleteVoice).toHaveBeenCalledWith(cloneId);
+    expect(uploads.deleteImage).toHaveBeenCalledWith(
+      `voices/${run}-${seq}`,
+      'video',
+    );
+    expect(await prisma.voice.count({ where: { userId: id } })).toBe(0);
+  });
+
+  it('still uploads a voice under a live session', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    const { id } = await account(email);
+
+    const { voice } = await voiceLibrary.uploadVoiceFile(
+      { userId: id },
+      sessionOf(session.jwt),
+      voiceFile,
+      { name: 'Mine' },
+    );
+
+    expect(
+      await prisma.voice.findUniqueOrThrow({ where: { id: voice.id } }),
+    ).toMatchObject({
+      url: `https://cdn.test/${run}/${seq}.mp3`,
+      elevenLabsVoiceId: `el-${run}-${seq}`,
+      isDeleted: false,
+    });
+  });
+
+  it.each([
+    ['/api/v1/user/me/upload-avatar', 'file'],
+    ['/api/v1/avatars/upload/user', 'image'],
+  ])(
+    'still sets an avatar through %s under a live session',
+    async (path, field) => {
+      const email = nextEmail();
+      const session = await register(email);
+
+      const res = await http()
+        .post(path)
+        .set(bearer(session.jwt))
+        .attach(field, png, { filename: 'a.png', contentType: 'image/png' });
+
+      expect([200, 201]).toContain(res.status);
+      expect((await account(email)).avatarId).not.toBeNull();
+    },
+  );
+
+  it.each([
+    ['expired', { expiresAt: new Date(Date.now() - 1_000) }],
+    ['soft-deleted', { deletedAt: new Date() }],
+  ])(
+    'treats an %s session as revoked under the user lock',
+    async (_state, data) => {
+      const email = nextEmail();
+      const session = await register(email);
+      const { id } = await account(email);
+      const sessionId = sessionOf(session.jwt);
+      await prisma.session.update({ where: { id: sessionId }, data });
+
+      await expect(
+        prisma.$transaction((tx) => lockUserForLiveSession(tx, id, sessionId)),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+    },
+  );
+
+  it('ends the registrant job event stream once the owner takes over', async () => {
+    const email = nextEmail();
+    const registrant = await register(email);
+    const { id } = await account(email);
+    const before = `job-before-${run}-${seq}`;
+    const after = `job-after-${run}-${seq}`;
+    const stream = await openJobStream(registrant.jwt);
+    try {
+      expect(stream.status).toBe(200);
+      jobEvents.emitProgress(before, id, 'story', 10);
+      expect(await eventually(() => stream.received().includes(before))).toBe(
+        true,
+      );
+
+      expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+      jobEvents.emitProgress(after, id, 'story', 50);
+
+      expect(await within(2_000, stream.ended)).toBe(true);
+      expect(stream.received()).not.toContain(after);
+    } finally {
+      stream.close();
+    }
   });
 
   it.each([
