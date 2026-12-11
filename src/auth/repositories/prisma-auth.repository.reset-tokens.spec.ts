@@ -707,6 +707,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         (id: string, sub: string) =>
           repo.linkGoogleAccountIfUnset(id, sub, {
             verifiedEmail: `rt-owner@${domain}`,
+            replacementPasswordHash: 'replacement-hash',
           }),
       ],
       [
@@ -714,6 +715,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         (id: string, sub: string) =>
           repo.linkAppleAccountIfUnset(id, sub, {
             verifiedEmail: `rt-owner@${domain}`,
+            replacementPasswordHash: 'replacement-hash',
           }),
       ],
     ] as const)(
@@ -740,6 +742,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         (id: string, sub: string) =>
           repo.linkGoogleAccountIfUnset(id, sub, {
             verifiedEmail: `rt-owner@${domain}`,
+            replacementPasswordHash: 'replacement-hash',
           }),
       ],
       [
@@ -748,6 +751,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         (id: string, sub: string) =>
           repo.linkAppleAccountIfUnset(id, sub, {
             verifiedEmail: `rt-owner@${domain}`,
+            replacementPasswordHash: 'replacement-hash',
           }),
       ],
     ] as const)(
@@ -777,6 +781,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       (id: string, email: string) =>
         repo.linkGoogleAccountIfUnset(id, own('google-late'), {
           verifiedEmail: email,
+          replacementPasswordHash: 'replacement-hash',
         }),
     ],
     [
@@ -784,6 +789,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       (id: string, email: string) =>
         repo.linkAppleAccountIfUnset(id, own('apple-late'), {
           verifiedEmail: email,
+          replacementPasswordHash: 'replacement-hash',
         }),
     ],
   ] as const)(
