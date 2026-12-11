@@ -303,6 +303,12 @@ export class OAuthService {
       // side-effects are handled by event listeners
     }
 
+    if (!user.isEmailVerified) {
+      throw new BadRequestException(
+        'Email not verified. Please check your inbox.',
+      );
+    }
+
     // 4. Handle avatar from OAuth picture
     if (picture) {
       let avatar = await this.authRepository.findAvatarByUrl(picture);
@@ -327,13 +333,6 @@ export class OAuthService {
           avatarId: avatar.id,
         });
       }
-    }
-
-    // 5. Must be verified
-    if (!user.isEmailVerified) {
-      throw new BadRequestException(
-        'Email not verified. Please check your inbox.',
-      );
     }
 
     // 6. Build response

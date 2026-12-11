@@ -626,6 +626,33 @@ describe('OAuthService', () => {
     });
   });
 
+  it('refuses an unverified account found by subject even if the avatar write returns it verified', async () => {
+    googleClient.verifyIdToken.mockResolvedValue({
+      getPayload: () => ({
+        sub: 'google-123',
+        email: 'test@example.com',
+        email_verified: true,
+        picture: 'https://example.com/new.png',
+      }),
+    });
+    authRepository.findUserByGoogleId.mockResolvedValue({
+      ...mockUser,
+      isEmailVerified: false,
+    });
+    authRepository.findAvatarByUrl.mockResolvedValue({
+      id: 'avatar-new',
+    } as Awaited<ReturnType<IAuthRepository['findAvatarByUrl']>>);
+    authRepository.updateUserWithRelations.mockResolvedValue({
+      ...mockUser,
+      isEmailVerified: true,
+    });
+
+    await expect(service.loginWithGoogleIdToken('valid-token')).rejects.toThrow(
+      BadRequestException,
+    );
+    expect(tokenService.createTokenPair).not.toHaveBeenCalled();
+  });
+
   describe('first-time sign-in without a verified provider email', () => {
     it.each([
       ['google', false],
