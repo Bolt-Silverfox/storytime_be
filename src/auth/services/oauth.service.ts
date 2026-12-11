@@ -20,6 +20,7 @@ import {
   EmailAlreadyRegisteredError,
   IAuthRepository,
   UserWithProfileAndAvatar,
+  VerifiedEmailLink,
 } from '../repositories';
 import { errorKind } from '@/shared/utils/error-kind';
 
@@ -177,27 +178,37 @@ export class OAuthService {
     googleId: string | undefined,
     appleId: string | undefined,
   ): Promise<UserWithProfileAndAvatar | null> {
+    const linkAs = async (): Promise<VerifiedEmailLink> => ({
+      verifiedEmail,
+      replacementPasswordHash: await this.unguessablePasswordHash(),
+    });
     const linked =
       googleId && existing.googleId === null
-        ? await this.linkUnlessTaken(() =>
+        ? await this.linkUnlessTaken(async () =>
             this.authRepository.linkGoogleAccountIfUnset(
               existing.id,
               googleId,
-              { verifiedEmail },
+              await linkAs(),
             ),
           )
         : !googleId && appleId && existing.appleId === null
-          ? await this.linkUnlessTaken(() =>
+          ? await this.linkUnlessTaken(async () =>
               this.authRepository.linkAppleAccountIfUnset(
                 existing.id,
                 appleId,
-                { verifiedEmail },
+                await linkAs(),
               ),
             )
           : false;
     if (linked) return this.authRepository.findUserByIdWithProfile(existing.id);
     const holder = await this.findUserByProviderSubject(googleId, appleId);
     return holder?.id === existing.id ? holder : null;
+  }
+
+  private unguessablePasswordHash(): Promise<string> {
+    return this.passwordService.hashPassword(
+      crypto.randomBytes(16).toString('hex'),
+    );
   }
 
   private async linkUnlessTaken(
@@ -257,9 +268,7 @@ export class OAuthService {
           'Your email is not verified with the sign-in provider. Verify it there or choose another sign-in method.',
         );
       }
-      const randomPassword = crypto.randomBytes(16).toString('hex');
-      const hashedPassword =
-        await this.passwordService.hashPassword(randomPassword);
+      const hashedPassword = await this.unguessablePasswordHash();
 
       try {
         user = await this.authRepository.createUser({

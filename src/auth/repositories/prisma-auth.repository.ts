@@ -27,6 +27,7 @@ import {
   SessionWithUser,
   TokenWithUser,
   UserLinkedAccountInfo,
+  VerifiedEmailLink,
 } from './auth.repository.interface';
 
 @Injectable()
@@ -224,26 +225,28 @@ export class PrismaAuthRepository implements IAuthRepository {
   async linkGoogleAccountIfUnset(
     userId: string,
     googleId: string,
-    options: { verifiedEmail?: string } = {},
+    options?: VerifiedEmailLink,
   ): Promise<{ count: number }> {
     return this.linkProviderIfUnset(
       userId,
       { googleId: null },
       { googleId },
-      options.verifiedEmail,
+      { appleId: null },
+      options,
     );
   }
 
   async linkAppleAccountIfUnset(
     userId: string,
     appleId: string,
-    options: { verifiedEmail?: string } = {},
+    options?: VerifiedEmailLink,
   ): Promise<{ count: number }> {
     return this.linkProviderIfUnset(
       userId,
       { appleId: null },
       { appleId },
-      options.verifiedEmail,
+      { googleId: null },
+      options,
     );
   }
 
@@ -251,23 +254,42 @@ export class PrismaAuthRepository implements IAuthRepository {
     userId: string,
     unset: { googleId: null } | { appleId: null },
     subject: { googleId: string } | { appleId: string },
-    verifiedEmail: string | undefined,
+    otherProviderCleared: { googleId: null } | { appleId: null },
+    verified: VerifiedEmailLink | undefined,
   ): Promise<{ count: number }> {
     const where = { id: userId, isDeleted: false, ...unset };
-    if (verifiedEmail === undefined) {
+    if (verified === undefined) {
       return this.prisma.user.updateMany({ where, data: subject });
     }
     return this.prisma.$transaction(
       async (tx) => {
-        const owner = await tx.$queryRaw<{ id: string }[]>`
-          SELECT id FROM users
-          WHERE id = ${userId} AND lower(email) = lower(${verifiedEmail})
+        const [owner] = await tx.$queryRaw<{ isEmailVerified: boolean }[]>`
+          SELECT "isEmailVerified" FROM users
+          WHERE id = ${userId} AND lower(email) = lower(${verified.verifiedEmail})
           FOR UPDATE`;
-        if (owner.length === 0) return { count: 0 };
-        return tx.user.updateMany({
+        if (!owner) return { count: 0 };
+        if (owner.isEmailVerified) {
+          return tx.user.updateMany({
+            where,
+            data: { ...subject, isEmailVerified: true },
+          });
+        }
+        const linked = await tx.user.updateMany({
           where,
-          data: { ...subject, isEmailVerified: true },
+          data: {
+            ...subject,
+            ...otherProviderCleared,
+            isEmailVerified: true,
+            passwordHash: verified.replacementPasswordHash,
+            hasLocalPassword: false,
+            pinHash: null,
+          },
         });
+        if (linked.count === 1) {
+          await tx.session.deleteMany({ where: { userId } });
+          await tx.deviceToken.deleteMany({ where: { userId } });
+        }
+        return linked;
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
     );
