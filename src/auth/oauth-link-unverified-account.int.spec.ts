@@ -13,7 +13,11 @@ import request from 'supertest';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { GoogleAuthGuard } from './guards/google-auth.guard';
-import { AUTH_REPOSITORY, PrismaAuthRepository } from './repositories';
+import {
+  AUTH_REPOSITORY,
+  PrismaAuthRepository,
+  ProviderLinkSessionRevokedError,
+} from './repositories';
 import { AccountLinkingService } from './services/account-linking.service';
 import { EmailVerificationService } from './services/email-verification.service';
 import { OAuthService } from './services/oauth.service';
@@ -172,14 +176,15 @@ d(
     });
 
     afterAll(async () => {
-      await app?.close();
-      if (prisma) {
-        await prisma.user.deleteMany({
+      try {
+        await app?.close();
+        await prisma?.user.deleteMany({
           where: { email: { endsWith: domain } },
         });
-        await prisma.$disconnect();
+      } finally {
+        await prisma?.$disconnect();
+        redis?.disconnect();
       }
-      redis?.disconnect();
     });
 
     it.each([
@@ -249,6 +254,53 @@ d(
       const eveSignIn = await googleSignIn(eve.email, eve.sub);
       expect(eveSignIn.status).toBe(200);
       expect(eveSignIn.body.data.user.email).toBe(eve.email);
+    });
+
+    it('refuses a session-authorised link that waited out an owner takeover revoking its session', async () => {
+      const email = nextEmail();
+      const attacker = await register(email);
+      const { id } = await account(email);
+      const sessionId = new JwtService({ secret: `int-secret-${run}` }).decode<{
+        authSessionId: string;
+      }>(attacker.jwt).authSessionId;
+      const repository = new PrismaAuthRepository(
+        prisma as unknown as PrismaService,
+      );
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let locked!: () => void;
+      const rowLocked = new Promise<void>((resolve) => (locked = resolve));
+      const takeover = prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT id FROM users WHERE id = ${id} FOR UPDATE`;
+          locked();
+          await gate;
+          await tx.session.deleteMany({ where: { userId: id } });
+        },
+        { timeout: 15_000 },
+      );
+      await rowLocked;
+
+      const link = repository.linkGoogleAccountIfUnset(id, `g-late-${run}`, {
+        sessionId,
+      });
+      const outcome = link.then(
+        () => 'linked',
+        (error: unknown) => error,
+      );
+      const deadline = performance.now() + 5_000;
+      while (performance.now() < deadline) {
+        const [{ waiting }] = await prisma.$queryRaw<{ waiting: bigint }[]>`
+          SELECT count(*) AS waiting FROM pg_stat_activity
+          WHERE wait_event_type = 'Lock' AND datname = current_database()`;
+        if (waiting > 0n) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      release();
+      await takeover;
+
+      expect(await outcome).toBeInstanceOf(ProviderLinkSessionRevokedError);
+      expect((await account(email)).googleId).toBeNull();
     });
 
     it('neither links nor verifies the account when Google reports the email unverified', async () => {

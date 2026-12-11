@@ -11,7 +11,11 @@ import { OAuth2Client } from 'google-auth-library';
 import { ConfigService } from '@nestjs/config';
 import appleSigninAuth from 'apple-signin-auth';
 import { Prisma } from '@prisma/client';
-import { AUTH_REPOSITORY, IAuthRepository } from '../repositories';
+import {
+  AUTH_REPOSITORY,
+  IAuthRepository,
+  ProviderLinkSessionRevokedError,
+} from '../repositories';
 
 /**
  * Owns account-linking concerns for authenticated users: listing linked
@@ -67,7 +71,7 @@ export class AccountLinkingService {
     };
   }
 
-  async linkGoogle(userId: string, idToken: string) {
+  async linkGoogle(userId: string, sessionId: string, idToken: string) {
     if (!this.googleClient) {
       throw new ServiceUnavailableException('Google client not configured');
     }
@@ -107,6 +111,7 @@ export class AccountLinkingService {
       updated = await this.authRepository.linkGoogleAccountIfUnset(
         userId,
         googleId,
+        { sessionId },
       );
     } catch (err) {
       if (
@@ -116,6 +121,9 @@ export class AccountLinkingService {
         throw new ConflictException(
           'This Google account is already linked to another user.',
         );
+      }
+      if (err instanceof ProviderLinkSessionRevokedError) {
+        throw new UnauthorizedException('Session has been revoked');
       }
       throw err;
     }
@@ -134,7 +142,7 @@ export class AccountLinkingService {
     };
   }
 
-  async linkApple(userId: string, idToken: string) {
+  async linkApple(userId: string, sessionId: string, idToken: string) {
     const APPLE_CLIENT_ID = this.configService.get<string>('APPLE_CLIENT_ID');
     const APPLE_SERVICE_ID = this.configService.get<string>('APPLE_SERVICE_ID');
     const audiences = [APPLE_CLIENT_ID, APPLE_SERVICE_ID].filter(Boolean);
@@ -165,6 +173,7 @@ export class AccountLinkingService {
       updated = await this.authRepository.linkAppleAccountIfUnset(
         userId,
         appleId,
+        { sessionId },
       );
     } catch (err) {
       if (
@@ -174,6 +183,9 @@ export class AccountLinkingService {
         throw new ConflictException(
           'This Apple account is already linked to another user.',
         );
+      }
+      if (err instanceof ProviderLinkSessionRevokedError) {
+        throw new UnauthorizedException('Session has been revoked');
       }
       throw err;
     }

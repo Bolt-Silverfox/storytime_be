@@ -1,8 +1,29 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AccountLinkingService } from './account-linking.service';
-import { AUTH_REPOSITORY } from '../repositories';
+import appleSigninAuth from 'apple-signin-auth';
+import {
+  AUTH_REPOSITORY,
+  ProviderLinkSessionRevokedError,
+} from '../repositories';
+
+jest.mock('google-auth-library', () => ({
+  OAuth2Client: jest.fn().mockImplementation(() => ({
+    verifyIdToken: jest.fn().mockResolvedValue({
+      getPayload: () => ({ sub: 'google-1' }),
+    }),
+  })),
+}));
+
+jest.mock('apple-signin-auth', () => ({
+  __esModule: true,
+  default: { verifyIdToken: jest.fn() },
+}));
 
 describe('AccountLinkingService', () => {
   let service: AccountLinkingService;
@@ -29,7 +50,17 @@ describe('AccountLinkingService', () => {
       providers: [
         AccountLinkingService,
         { provide: AUTH_REPOSITORY, useValue: mockAuthRepository },
-        { provide: ConfigService, useValue: { get: jest.fn() } },
+        {
+          provide: ConfigService,
+          useValue: {
+            get: jest.fn(
+              (key: string) =>
+                ({ APPLE_CLIENT_ID: 'apple-client', GOOGLE_CLIENT_ID: 'g' })[
+                  key
+                ],
+            ),
+          },
+        },
       ],
     }).compile();
 
@@ -160,6 +191,53 @@ describe('AccountLinkingService', () => {
         statusCode: 200,
         data: null,
       });
+    });
+  });
+
+  describe('linkApple', () => {
+    it('links the subject under the caller session', async () => {
+      (appleSigninAuth.verifyIdToken as jest.Mock).mockResolvedValue({
+        sub: 'apple-1',
+      });
+      authRepository.linkAppleAccountIfUnset.mockResolvedValue({ count: 1 });
+
+      await service.linkApple('user-1', 'session-1', 'id-token');
+
+      expect(authRepository.linkAppleAccountIfUnset).toHaveBeenCalledWith(
+        'user-1',
+        'apple-1',
+        { sessionId: 'session-1' },
+      );
+    });
+
+    it('answers 401 when the caller session was revoked before the link wrote', async () => {
+      (appleSigninAuth.verifyIdToken as jest.Mock).mockResolvedValue({
+        sub: 'apple-1',
+      });
+      authRepository.linkAppleAccountIfUnset.mockRejectedValue(
+        new ProviderLinkSessionRevokedError(),
+      );
+
+      await expect(
+        service.linkApple('user-1', 'session-1', 'id-token'),
+      ).rejects.toEqual(new UnauthorizedException('Session has been revoked'));
+    });
+  });
+
+  describe('linkGoogle', () => {
+    it('answers 401 when the caller session was revoked before the link wrote', async () => {
+      authRepository.linkGoogleAccountIfUnset.mockRejectedValue(
+        new ProviderLinkSessionRevokedError(),
+      );
+
+      await expect(
+        service.linkGoogle('user-1', 'session-1', 'id-token'),
+      ).rejects.toEqual(new UnauthorizedException('Session has been revoked'));
+      expect(authRepository.linkGoogleAccountIfUnset).toHaveBeenCalledWith(
+        'user-1',
+        'google-1',
+        { sessionId: 'session-1' },
+      );
     });
   });
 });

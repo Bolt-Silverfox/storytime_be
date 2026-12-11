@@ -56,6 +56,10 @@ export interface VerifiedEmailLink {
   replacementPasswordHash: string;
 }
 
+export type ProviderLinkAuthority = VerifiedEmailLink | { sessionId: string };
+
+export class ProviderLinkSessionRevokedError extends Error {}
+
 export interface IAuthRepository {
   // User operations
   findUserByEmail(email: string): Promise<User | null>;
@@ -117,12 +121,12 @@ export interface IAuthRepository {
   linkGoogleAccountIfUnset(
     userId: string,
     googleId: string,
-    options?: VerifiedEmailLink,
+    authority: ProviderLinkAuthority,
   ): Promise<{ count: number }>;
   linkAppleAccountIfUnset(
     userId: string,
     appleId: string,
-    options?: VerifiedEmailLink,
+    authority: ProviderLinkAuthority,
   ): Promise<{ count: number }>;
 
   // Session operations

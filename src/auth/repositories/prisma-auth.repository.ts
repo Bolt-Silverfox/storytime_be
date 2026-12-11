@@ -27,7 +27,8 @@ import {
   SessionWithUser,
   TokenWithUser,
   UserLinkedAccountInfo,
-  VerifiedEmailLink,
+  ProviderLinkAuthority,
+  ProviderLinkSessionRevokedError,
 } from './auth.repository.interface';
 
 @Injectable()
@@ -225,28 +226,28 @@ export class PrismaAuthRepository implements IAuthRepository {
   async linkGoogleAccountIfUnset(
     userId: string,
     googleId: string,
-    options?: VerifiedEmailLink,
+    authority: ProviderLinkAuthority,
   ): Promise<{ count: number }> {
     return this.linkProviderIfUnset(
       userId,
       { googleId: null },
       { googleId },
       { appleId: null },
-      options,
+      authority,
     );
   }
 
   async linkAppleAccountIfUnset(
     userId: string,
     appleId: string,
-    options?: VerifiedEmailLink,
+    authority: ProviderLinkAuthority,
   ): Promise<{ count: number }> {
     return this.linkProviderIfUnset(
       userId,
       { appleId: null },
       { appleId },
       { googleId: null },
-      options,
+      authority,
     );
   }
 
@@ -255,12 +256,23 @@ export class PrismaAuthRepository implements IAuthRepository {
     unset: { googleId: null } | { appleId: null },
     subject: { googleId: string } | { appleId: string },
     otherProviderCleared: { googleId: null } | { appleId: null },
-    verified: VerifiedEmailLink | undefined,
+    authority: ProviderLinkAuthority,
   ): Promise<{ count: number }> {
     const where = { id: userId, isDeleted: false, ...unset };
-    if (verified === undefined) {
-      return this.prisma.user.updateMany({ where, data: subject });
+    if ('sessionId' in authority) {
+      return this.prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
+          const live = await tx.session.count({
+            where: { id: authority.sessionId, userId, isDeleted: false },
+          });
+          if (live === 0) throw new ProviderLinkSessionRevokedError();
+          return tx.user.updateMany({ where, data: subject });
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+      );
     }
+    const verified = authority;
     return this.prisma.$transaction(
       async (tx) => {
         const [owner] = await tx.$queryRaw<{ isEmailVerified: boolean }[]>`

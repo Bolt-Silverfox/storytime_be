@@ -417,8 +417,13 @@ export class AuthController {
     if (!idToken) {
       throw new BadRequestException('id_token is required');
     }
+    const sessionId = req.authUserData['authSessionId'];
+    if (!sessionId) {
+      throw new UnauthorizedException('Invalid token');
+    }
     return this.accountLinkingService.linkGoogle(
       req.authUserData['userId'],
+      sessionId,
       idToken,
     );
   }
@@ -439,8 +444,13 @@ export class AuthController {
     if (!idToken) {
       throw new BadRequestException('id_token is required');
     }
+    const sessionId = req.authUserData['authSessionId'];
+    if (!sessionId) {
+      throw new UnauthorizedException('Invalid token');
+    }
     return this.accountLinkingService.linkApple(
       req.authUserData['userId'],
+      sessionId,
       idToken,
     );
   }
