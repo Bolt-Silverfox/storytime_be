@@ -13,17 +13,39 @@ import {
   ApiResponse,
   ApiParam,
 } from '@nestjs/swagger';
-import { Observable, interval, map, merge, takeWhile } from 'rxjs';
+import { Observable, concatMap, interval, map, merge, takeWhile } from 'rxjs';
 import {
   AuthSessionGuard,
   AuthenticatedRequest,
+  JwtPayload,
+  requireSessionId,
 } from '@/shared/guards/auth.guard';
+import { PrismaService } from '@/prisma/prisma.service';
+import { isSessionLive } from '@/prisma/live-session';
 import { JobEventsService, JobEventType } from './services/job-events.service';
 
 @ApiTags('SSE Events')
 @Controller('events')
 export class SseController {
-  constructor(private readonly jobEventsService: JobEventsService) {}
+  constructor(
+    private readonly jobEventsService: JobEventsService,
+    private readonly prisma: PrismaService,
+  ) {}
+
+  private whileSessionLive(
+    auth: JwtPayload,
+    messages$: Observable<MessageEvent>,
+  ): Observable<MessageEvent> {
+    const sessionId = requireSessionId(auth);
+    return messages$.pipe(
+      concatMap(async (message) => ({
+        message,
+        live: await isSessionLive(this.prisma, auth.userId, sessionId),
+      })),
+      takeWhile(({ live }) => live),
+      map(({ message }) => message),
+    );
+  }
 
   /**
    * SSE endpoint for all job events for the authenticated user
@@ -94,7 +116,7 @@ export class SseController {
     );
 
     // Merge heartbeat with actual events
-    return merge(heartbeat$, events$);
+    return this.whileSessionLive(req.authUserData, merge(heartbeat$, events$));
   }
 
   /**
@@ -160,6 +182,6 @@ export class SseController {
         }),
       );
 
-    return merge(heartbeat$, events$);
+    return this.whileSessionLive(req.authUserData, merge(heartbeat$, events$));
   }
 }

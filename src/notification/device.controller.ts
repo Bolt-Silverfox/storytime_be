@@ -9,7 +9,6 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
-  UnauthorizedException,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -22,6 +21,7 @@ import {
 import {
   AuthSessionGuard,
   AuthenticatedRequest,
+  requireSessionId,
 } from '@/shared/guards/auth.guard';
 import { DeviceTokenService } from './services/device-token.service';
 import { NotificationService } from './notification.service';
@@ -105,13 +105,9 @@ export class DeviceController {
     @Req() req: AuthenticatedRequest,
     @Body() dto: RegisterDeviceDto,
   ) {
-    const sessionId = req.authUserData.authSessionId;
-    if (!sessionId) {
-      throw new UnauthorizedException('Invalid token');
-    }
     return this.deviceTokenService.registerDeviceToken(
       req.authUserData.userId,
-      sessionId,
+      requireSessionId(req.authUserData),
       dto,
     );
   }

@@ -48,6 +48,7 @@ import {
 import {
   AuthenticatedRequest,
   AuthSessionGuard,
+  requireSessionId,
 } from '@/shared/guards/auth.guard';
 import { Throttle, SkipThrottle } from '@nestjs/throttler';
 import { AuthThrottleGuard } from '@/shared/guards/auth-throttle.guard';
@@ -417,10 +418,7 @@ export class AuthController {
     if (!idToken) {
       throw new BadRequestException('id_token is required');
     }
-    const sessionId = req.authUserData['authSessionId'];
-    if (!sessionId) {
-      throw new UnauthorizedException('Invalid token');
-    }
+    const sessionId = requireSessionId(req.authUserData);
     return this.accountLinkingService.linkGoogle(
       req.authUserData['userId'],
       sessionId,
@@ -444,10 +442,7 @@ export class AuthController {
     if (!idToken) {
       throw new BadRequestException('id_token is required');
     }
-    const sessionId = req.authUserData['authSessionId'];
-    if (!sessionId) {
-      throw new UnauthorizedException('Invalid token');
-    }
+    const sessionId = requireSessionId(req.authUserData);
     return this.accountLinkingService.linkApple(
       req.authUserData['userId'],
       sessionId,
