@@ -19,6 +19,7 @@ describe('AvatarService custom avatar replacement', () => {
   const upload = { uploadImage: jest.fn(), deleteImage: jest.fn() };
   const service = new AvatarService(repo as never, upload as never);
   const file = {} as never;
+  const owner = { userId: 'u1', exempt: false };
   let previousAvatar: typeof oldRow | null = oldRow;
   const previousRow = () => previousAvatar;
   let replaced: {
@@ -74,8 +75,8 @@ describe('AvatarService custom avatar replacement', () => {
   });
 
   const flows = [
-    ['user', () => service.uploadAndAssignUserAvatar('u1', file)],
-    ['kid', () => service.uploadAndAssignKidAvatar('k1', file)],
+    ['user', () => service.uploadAndAssignUserAvatar('u1', file, owner, 's1')],
+    ['kid', () => service.uploadAndAssignKidAvatar('k1', file, owner, 's1')],
   ] as const;
 
   describe.each(flows)('%s avatar', (_who, run) => {
@@ -189,7 +190,7 @@ describe('AvatarService custom avatar replacement', () => {
       isSystemAvatar: false,
     };
     repo.retireAvatarIfUnreferenced.mockResolvedValue('raced-asset');
-    await service.uploadAndAssignUserAvatar('u1', file);
+    await service.uploadAndAssignUserAvatar('u1', file, owner, 's1');
     expect(repo.retireAvatarIfUnreferenced).toHaveBeenCalledTimes(1);
     expect(repo.retireAvatarIfUnreferenced).toHaveBeenCalledWith('raced');
     expect(upload.deleteImage).toHaveBeenCalledWith('raced-asset');
@@ -202,7 +203,7 @@ describe('AvatarService custom avatar replacement', () => {
       isSystemAvatar: false,
     };
     repo.retireAvatarIfUnreferenced.mockResolvedValue('raced-asset');
-    await service.uploadAndAssignKidAvatar('k1', file);
+    await service.uploadAndAssignKidAvatar('k1', file, owner, 's1');
     expect(repo.retireAvatarIfUnreferenced).toHaveBeenCalledTimes(1);
     expect(repo.retireAvatarIfUnreferenced).toHaveBeenCalledWith('raced');
   });
@@ -223,8 +224,8 @@ describe('AvatarService custom avatar replacement', () => {
       });
     repo.retireAvatarIfUnreferenced.mockResolvedValue(null);
     await Promise.all([
-      service.uploadAndAssignUserAvatar('u1', file),
-      service.uploadAndAssignUserAvatar('u1', file),
+      service.uploadAndAssignUserAvatar('u1', file, owner, 's1'),
+      service.uploadAndAssignUserAvatar('u1', file, owner, 's1'),
     ]);
     const destroyed = upload.deleteImage.mock.calls.map((c: [string]) => c[0]);
     expect(destroyed.sort()).toEqual(['p0', 'p1']);

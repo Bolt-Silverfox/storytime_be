@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
+import { LiveSessionRef, lockUserForLiveSession } from '@/prisma/live-session';
 import type { IVoiceRepository } from './voice.repository.interface';
 import type { Voice, Prisma } from '@prisma/client';
 import { lockVoiceForDelete } from './voice-row-lock';
@@ -28,11 +29,12 @@ export class PrismaVoiceRepository implements IVoiceRepository {
   }
 
   async createUploadedVoiceWithinCap(
-    userId: string,
+    { userId, sessionId }: LiveSessionRef,
     data: Prisma.VoiceUncheckedCreateInput,
     cap: number,
   ): Promise<Voice | null> {
     return this.prisma.$transaction(async (tx) => {
+      await lockUserForLiveSession(tx, userId, sessionId);
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`voice-upload:${userId}`}))`;
       const cutoff = new Date(Date.now() - PENDING_VOICE_GRACE_MS);
       await tx.voice.deleteMany({
@@ -53,6 +55,17 @@ export class PrismaVoiceRepository implements IVoiceRepository {
       });
       if (existing >= cap) return null;
       return tx.voice.create({ data });
+    });
+  }
+
+  async completeUploadedVoice(
+    { userId, sessionId }: LiveSessionRef,
+    id: string,
+    data: Prisma.VoiceUncheckedUpdateInput,
+  ): Promise<Voice> {
+    return this.prisma.$transaction(async (tx) => {
+      await lockUserForLiveSession(tx, userId, sessionId);
+      return tx.voice.update({ where: { id }, data });
     });
   }
 

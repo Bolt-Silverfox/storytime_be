@@ -109,6 +109,7 @@ describe('AvatarAssignmentController authorization', () => {
       ALICE,
       expect.anything(),
       { userId: ALICE, exempt: false },
+      `session-${ALICE}`,
     );
     await http()
       .post('/avatars/upload/user')
@@ -119,6 +120,7 @@ describe('AvatarAssignmentController authorization', () => {
       ALICE,
       expect.anything(),
       { userId: ALICE, exempt: false },
+      `session-${ALICE}`,
     );
   });
 
@@ -154,6 +156,7 @@ describe('AvatarAssignmentController authorization', () => {
       ALICE_KID,
       expect.objectContaining({ mimetype: 'image/png' }),
       { userId: ALICE, exempt: false },
+      `session-${ALICE}`,
     );
     await http()
       .post('/avatars/upload/kid')
@@ -165,6 +168,7 @@ describe('AvatarAssignmentController authorization', () => {
       BOB_KID,
       expect.anything(),
       { userId: ADMIN, exempt: true },
+      `session-${ADMIN}`,
     );
   });
 });
