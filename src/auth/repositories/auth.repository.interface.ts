@@ -51,6 +51,13 @@ export interface UserLinkedAccountInfo extends UserLinkedProviderFields {
 export type LinkableProviderField = 'googleId' | 'appleId';
 
 // ==================== Repository Interface ====================
+export interface VerifiedEmailLink {
+  verifiedEmail: string;
+  replacementPasswordHash?: string;
+}
+
+export type ProviderLinkAuthority = VerifiedEmailLink | { sessionId: string };
+
 export interface IAuthRepository {
   // User operations
   findUserByEmail(email: string): Promise<User | null>;
@@ -112,12 +119,12 @@ export interface IAuthRepository {
   linkGoogleAccountIfUnset(
     userId: string,
     googleId: string,
-    options?: { verifiedEmail?: string },
+    authority: ProviderLinkAuthority,
   ): Promise<{ count: number }>;
   linkAppleAccountIfUnset(
     userId: string,
     appleId: string,
-    options?: { verifiedEmail?: string },
+    authority: ProviderLinkAuthority,
   ): Promise<{ count: number }>;
 
   // Session operations
@@ -216,6 +223,7 @@ export interface IAuthRepository {
 }
 
 export interface IAuthRepositoryTransaction {
+  lockUserForLiveSession(userId: string, sessionId: string): Promise<void>;
   consumeToken(id: string, expectedEmail?: string): Promise<boolean>;
   updateUser(id: string, data: { passwordHash: string }): Promise<User>;
   markEmailVerified(userId: string): Promise<void>;

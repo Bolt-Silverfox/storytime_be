@@ -52,6 +52,7 @@ export class VoiceLibraryService {
 
   async uploadVoiceFile(
     owner: UploadOwner,
+    sessionId: string,
     file: Express.Multer.File,
     dto: UploadVoiceDto,
   ): Promise<{
@@ -69,8 +70,9 @@ export class VoiceLibraryService {
       ? MAX_CUSTOM_VOICES_PER_USER
       : FREE_TIER_LIMITS.VOICES.CUSTOM_SLOTS;
 
+    const caller = { userId, sessionId };
     const reserved = await this.voiceRepository.createUploadedVoiceWithinCap(
-      userId,
+      caller,
       { userId, name: dto.name, type: VoiceSourceType.UPLOADED },
       cap,
     );
@@ -85,11 +87,15 @@ export class VoiceLibraryService {
     try {
       upload = await this.uploadService.uploadFile(file, owner);
       elevenLabsId = await this.cloneVoice(dto.name, file.buffer);
-      const voice = await this.voiceRepository.updateVoice(reserved.id, {
-        url: upload.secure_url,
-        publicId: upload.public_id,
-        elevenLabsVoiceId: elevenLabsId,
-      });
+      const voice = await this.voiceRepository.completeUploadedVoice(
+        caller,
+        reserved.id,
+        {
+          url: upload.secure_url,
+          publicId: upload.public_id,
+          elevenLabsVoiceId: elevenLabsId,
+        },
+      );
       return {
         voice: this.mapper.toVoiceResponse(voice),
         cloudinary: { url: upload.secure_url, publicId: upload.public_id },

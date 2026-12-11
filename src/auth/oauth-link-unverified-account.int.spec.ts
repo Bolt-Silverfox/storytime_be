@@ -1,0 +1,1096 @@
+import * as bcrypt from 'bcryptjs';
+import { randomBytes } from 'crypto';
+import {
+  INestApplication,
+  NotFoundException,
+  UnauthorizedException,
+  ValidationPipe,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { JwtService } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
+import { PrismaClient } from '@prisma/client';
+import appleSigninAuth from 'apple-signin-auth';
+import { OAuth2Client } from 'google-auth-library';
+import { get as httpGet, Server } from 'http';
+import { AddressInfo } from 'net';
+import request from 'supertest';
+import { AuthController } from './auth.controller';
+import { AuthService } from './auth.service';
+import { GoogleAuthGuard } from './guards/google-auth.guard';
+import { AUTH_REPOSITORY, PrismaAuthRepository } from './repositories';
+import { AccountLinkingService } from './services/account-linking.service';
+import { EmailVerificationService } from './services/email-verification.service';
+import { OAuthService } from './services/oauth.service';
+import { OnboardingService } from './services/onboarding.service';
+import { PasswordService } from './services/password.service';
+import { TokenService } from './services/token.service';
+import { PrismaService } from '@/prisma/prisma.service';
+import {
+  lockUserForLiveSession,
+  SessionRevokedError,
+} from '@/prisma/live-session';
+import { RedisService } from '@/redis/redis.service';
+import { applyApiPrefix } from '@/shared/config/api-prefix';
+import { HttpExceptionFilter } from '@/shared/filters/http-exception.filter';
+import { AuthThrottleGuard } from '@/shared/guards/auth-throttle.guard';
+import { SuccessResponseInterceptor } from '@/shared/interceptors/success-response.interceptor';
+import { DeviceController } from '@/notification/device.controller';
+import { NotificationService } from '@/notification/notification.service';
+import {
+  DEVICE_TOKEN_REPOSITORY,
+  PrismaDeviceTokenRepository,
+} from '@/notification/repositories';
+import { DeviceTokenService } from '@/notification/services/device-token.service';
+import { AccessControlService } from '@/shared/access/access-control.service';
+import { UploadService } from '@/upload/upload.service';
+import { USER_REPOSITORY, PrismaUserRepository } from '@/user/repositories';
+import { UserDataExportService } from '@/user/services/user-data-export.service';
+import { UserPinService } from '@/user/services/user-pin.service';
+import { UserController } from '@/user/user.controller';
+import { UserService } from '@/user/user.service';
+import { AvatarAssignmentController } from '@/avatar/avatar-assignment.controller';
+import { AvatarService } from '@/avatar/avatar.service';
+import {
+  AVATAR_REPOSITORY,
+  PrismaAvatarRepository,
+} from '@/avatar/repositories';
+import { SseController } from '@/notification/sse.controller';
+import { JobEventsService } from '@/notification/services/job-events.service';
+import { HttpService } from '@nestjs/axios';
+import { SubscriptionService } from '@/subscription/subscription.service';
+import { CircuitBreakerService } from '@/shared/services/circuit-breaker.service';
+import { ElevenLabsTTSProvider } from '@/voice/providers/eleven-labs-tts.provider';
+import { PrismaVoiceRepository } from '@/voice/repositories/prisma-voice.repository';
+import { VoiceLibraryService } from '@/voice/services/voice-library.service';
+import { VoiceResponseMapper } from '@/voice/services/voice-response.mapper';
+import { PrismaVoiceUserRepository } from '@/voice/repositories/prisma-user.repository';
+import { PrismaUserUsageRepository } from '@/voice/repositories/prisma-user-usage.repository';
+import { PrismaKidRepository } from '@/kid/repositories/prisma-kid.repository';
+import { JobEventType } from '@/notification/services/job-events.service';
+
+jest.mock('google-auth-library', () => ({
+  OAuth2Client: jest.fn(),
+}));
+
+jest.mock('apple-signin-auth', () => ({
+  __esModule: true,
+  default: { verifyIdToken: jest.fn() },
+}));
+
+const dbUrl = process.env.OAUTH_LINK_SCRATCH_DATABASE_URL;
+const d = dbUrl ? describe : describe.skip;
+
+const run = randomBytes(6).toString('hex');
+const domain = `ol${run}.test`;
+const attackerPassword = 'Att4cker#pw';
+
+type Session = { jwt: string; refreshToken: string };
+
+const png = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+  'base64',
+);
+const voiceFile = {
+  buffer: Buffer.from('audio'),
+  size: 5,
+} as Express.Multer.File;
+
+const sessionOf = (jwt: string): string =>
+  (
+    JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString()) as {
+      authSessionId: string;
+    }
+  ).authSessionId;
+
+type JobStream = {
+  status?: number;
+  received: () => string;
+  ended: Promise<void>;
+  close: () => void;
+};
+
+d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
+  let app: INestApplication;
+  let prisma: PrismaClient;
+  let seq = 0;
+  const verifyGoogle = jest.fn();
+  const verifyApple = appleSigninAuth.verifyIdToken as jest.Mock;
+  const jobEvents = new JobEventsService();
+  const uploads = {
+    uploadImage: jest.fn(),
+    uploadFile: jest.fn(),
+    deleteImage: jest.fn(),
+  };
+  const elevenLabs = { addVoice: jest.fn(), deleteVoice: jest.fn() };
+  let voiceLibrary: VoiceLibraryService;
+
+  const http = () => request(app.getHttpServer() as Server);
+  const nextEmail = () => `victim${(seq += 1)}@${domain}`;
+
+  const register = async (email: string): Promise<Session> => {
+    const res = await http()
+      .post('/api/v1/auth/register')
+      .send({ email, password: attackerPassword, fullName: 'Eve Attacker' });
+    expect(res.status).toBe(200);
+    return res.body.data;
+  };
+
+  const passwordLogin = (email: string) =>
+    http()
+      .post('/api/v1/auth/login')
+      .send({ email, password: attackerPassword });
+
+  const refresh = (token: string) =>
+    http().post('/api/v1/auth/refresh').send({ token });
+
+  const authed = (jwt: string) =>
+    http()
+      .get('/api/v1/auth/linked-accounts')
+      .set('Authorization', `Bearer ${jwt}`);
+
+  const googleSignIn = (
+    email: string,
+    sub: string,
+    emailVerified: boolean = true,
+  ) => {
+    verifyGoogle.mockResolvedValueOnce({
+      getPayload: () => ({ sub, email, email_verified: emailVerified }),
+    });
+    return http().post('/api/v1/auth/google').send({ id_token: 'google' });
+  };
+
+  const appleSignIn = (email: string, sub: string) => {
+    verifyApple.mockResolvedValueOnce({ sub, email, email_verified: 'true' });
+    return http().post('/api/v1/auth/apple').send({ id_token: 'apple' });
+  };
+
+  const account = (email: string) =>
+    prisma.user.findUniqueOrThrow({ where: { email } });
+
+  const bearer = (jwt: string) => ({ Authorization: `Bearer ${jwt}` });
+
+  const openJobStream = async (
+    jwt: string,
+    path = '/api/v1/events/jobs',
+  ): Promise<JobStream> => {
+    const server = app.getHttpServer() as Server;
+    if (!server.listening) {
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      );
+    }
+    const { port } = server.address() as AddressInfo;
+    return new Promise((resolve, reject) => {
+      const req = httpGet(
+        {
+          host: '127.0.0.1',
+          port,
+          path,
+          headers: bearer(jwt),
+        },
+        (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk: string) => (body += chunk));
+          resolve({
+            status: res.statusCode,
+            received: () => body,
+            ended: new Promise((done) => res.on('close', () => done())),
+            close: () => req.destroy(),
+          });
+        },
+      );
+      req.on('error', reject);
+    });
+  };
+
+  const within = <T>(ms: number, promise: Promise<T>) =>
+    Promise.race([
+      promise.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms)),
+    ]);
+
+  const eventually = async (check: () => boolean) => {
+    const deadline = performance.now() + 2_000;
+    while (!check() && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return check();
+  };
+
+  const waitUntilBlockedBy = async (holderPid: number) => {
+    const deadline = performance.now() + 2_000;
+    while (performance.now() < deadline) {
+      const [{ waiting }] = await prisma.$queryRaw<{ waiting: bigint }[]>`
+        SELECT count(*) AS waiting FROM pg_stat_activity
+        WHERE ${holderPid}::int = ANY(pg_blocking_pids(pid))`;
+      if (waiting > 0n) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error('the request never waited on the held user row');
+  };
+
+  const racingTakeover = async <T>(
+    userId: string,
+    send: () => Promise<T>,
+    retiredVoiceIds: string[] = [],
+  ) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let locked!: (pid: number) => void;
+    const rowLocked = new Promise<number>((resolve) => (locked = resolve));
+    const takeover = prisma.$transaction(
+      async (tx) => {
+        const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`
+          SELECT pg_backend_pid() AS pid FROM users
+          WHERE id = ${userId} FOR UPDATE`;
+        locked(pid);
+        await gate;
+        await tx.user.update({
+          where: { id: userId },
+          data: { isEmailVerified: true },
+        });
+        await tx.session.deleteMany({ where: { userId } });
+        if (retiredVoiceIds.length > 0) {
+          await tx.kid.updateMany({
+            where: {
+              parentId: userId,
+              preferredVoiceId: { in: retiredVoiceIds },
+            },
+            data: { preferredVoiceId: null },
+          });
+          await tx.userUsage.updateMany({
+            where: { userId, selectedSecondVoiceId: { in: retiredVoiceIds } },
+            data: { selectedSecondVoiceId: null },
+          });
+          await tx.voice.updateMany({
+            where: { id: { in: retiredVoiceIds } },
+            data: { isDeleted: true, deletedAt: new Date() },
+          });
+        }
+      },
+      { timeout: 15_000 },
+    );
+    const holderPid = await Promise.race([
+      rowLocked,
+      takeover.then(() => {
+        throw new Error('the takeover finished without locking the user row');
+      }),
+    ]);
+    const outcome = send().then(
+      (value) => value,
+      (error: unknown) => error,
+    );
+    try {
+      await waitUntilBlockedBy(holderPid);
+    } finally {
+      release();
+      await takeover;
+    }
+    return outcome;
+  };
+
+  beforeAll(async () => {
+    (OAuth2Client as unknown as jest.Mock).mockImplementation(() => ({
+      verifyIdToken: verifyGoogle,
+    }));
+    prisma = new PrismaClient({ datasources: { db: { url: dbUrl! } } });
+    await prisma.$connect();
+    const config: Record<string, string> = {
+      GOOGLE_CLIENT_ID: 'google-client',
+      APPLE_CLIENT_ID: 'apple-client',
+    };
+
+    const moduleRef = await Test.createTestingModule({
+      controllers: [
+        AuthController,
+        DeviceController,
+        UserController,
+        SseController,
+        AvatarAssignmentController,
+      ],
+      providers: [
+        AuthService,
+        OAuthService,
+        OnboardingService,
+        PasswordService,
+        TokenService,
+        AccountLinkingService,
+        {
+          provide: JwtService,
+          useValue: new JwtService({ secret: `int-secret-${run}` }),
+        },
+        {
+          provide: AUTH_REPOSITORY,
+          useValue: new PrismaAuthRepository(
+            prisma as unknown as PrismaService,
+          ),
+        },
+        { provide: PrismaService, useValue: prisma },
+        { provide: RedisService, useValue: { client: {} } },
+        DeviceTokenService,
+        {
+          provide: DEVICE_TOKEN_REPOSITORY,
+          useValue: new PrismaDeviceTokenRepository(
+            prisma as unknown as PrismaService,
+          ),
+        },
+        { provide: NotificationService, useValue: {} },
+        UserService,
+        {
+          provide: USER_REPOSITORY,
+          useValue: new PrismaUserRepository(
+            prisma as unknown as PrismaService,
+          ),
+        },
+        { provide: UserPinService, useValue: {} },
+        { provide: UploadService, useValue: uploads },
+        { provide: UserDataExportService, useValue: {} },
+        AccessControlService,
+        { provide: JobEventsService, useValue: jobEvents },
+        AvatarService,
+        {
+          provide: AVATAR_REPOSITORY,
+          useValue: new PrismaAvatarRepository(
+            prisma as unknown as PrismaService,
+          ),
+        },
+        { provide: EventEmitter2, useValue: new EventEmitter2() },
+        {
+          provide: ConfigService,
+          useValue: { get: (k: string) => config[k] },
+        },
+        {
+          provide: EmailVerificationService,
+          useValue: { sendEmailVerification: jest.fn() },
+        },
+      ],
+    })
+      .overrideGuard(AuthThrottleGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(GoogleAuthGuard)
+      .useValue({ canActivate: () => true })
+      .compile();
+
+    app = moduleRef.createNestApplication();
+    applyApiPrefix(app);
+    app.useGlobalPipes(
+      new ValidationPipe({
+        whitelist: true,
+        transform: true,
+        transformOptions: { enableImplicitConversion: true },
+      }),
+    );
+    app.useGlobalInterceptors(new SuccessResponseInterceptor());
+    app.useGlobalFilters(new HttpExceptionFilter());
+    await app.init();
+
+    voiceLibrary = new VoiceLibraryService(
+      new PrismaVoiceRepository(prisma as unknown as PrismaService),
+      { get: () => undefined } as unknown as ConfigService,
+      {} as HttpService,
+      elevenLabs as unknown as ElevenLabsTTSProvider,
+      new VoiceResponseMapper(),
+      {} as CircuitBreakerService,
+      {
+        isPremiumUser: () => Promise.resolve(true),
+      } as unknown as SubscriptionService,
+      uploads as unknown as UploadService,
+    );
+  });
+
+  beforeEach(() => {
+    uploads.uploadImage.mockImplementation(() =>
+      Promise.resolve({
+        secure_url: `https://cdn.test/${run}/${seq}.png`,
+        public_id: `avatars/${run}-${seq}`,
+      }),
+    );
+    uploads.uploadFile.mockImplementation(() =>
+      Promise.resolve({
+        secure_url: `https://cdn.test/${run}/${seq}.mp3`,
+        public_id: `voices/${run}-${seq}`,
+        resource_type: 'video',
+      }),
+    );
+    uploads.deleteImage.mockReset().mockResolvedValue(undefined);
+    elevenLabs.addVoice
+      .mockReset()
+      .mockImplementation(() => Promise.resolve(`el-${run}-${seq}`));
+    elevenLabs.deleteVoice.mockReset().mockResolvedValue(undefined);
+  });
+
+  afterAll(async () => {
+    try {
+      await app?.close();
+      await prisma?.user.deleteMany({
+        where: { email: { endsWith: domain } },
+      });
+      await prisma?.avatar.deleteMany({
+        where: { publicId: { startsWith: `avatars/${run}-` } },
+      });
+    } finally {
+      await prisma?.$disconnect();
+    }
+  });
+
+  it.each([
+    ['Google', (email: string) => googleSignIn(email, `g-${email}`)],
+    ['Apple', (email: string) => appleSignIn(email, `a-${email}`)],
+  ])(
+    'locks the pre-registering attacker out when the owner signs in with %s',
+    async (_provider, ownerSignIn) => {
+      const email = nextEmail();
+      const attacker = await register(email);
+      expect((await authed(attacker.jwt)).status).toBe(200);
+      expect((await refresh(attacker.refreshToken)).status).toBe(201);
+
+      await prisma.user.update({
+        where: { email },
+        data: { hasLocalPassword: true },
+      });
+
+      const owner = await ownerSignIn(email);
+      expect(owner.status).toBe(200);
+      expect(owner.body.data.user.email).toBe(email);
+      const ownerSession: Session = owner.body.data;
+
+      expect((await passwordLogin(email)).status).toBe(400);
+      expect((await refresh(attacker.refreshToken)).status).toBe(401);
+      expect((await authed(attacker.jwt)).status).toBe(401);
+
+      expect((await authed(ownerSession.jwt)).status).toBe(200);
+      expect((await refresh(ownerSession.refreshToken)).status).toBe(201);
+      const stored = await account(email);
+      expect(stored.isEmailVerified).toBe(true);
+      expect(stored.hasLocalPassword).toBe(false);
+    },
+  );
+
+  it('drops the PIN and push device tokens the attacker set before the owner linked', async () => {
+    const email = nextEmail();
+    await register(email);
+    const { id } = await account(email);
+    await prisma.user.update({
+      where: { id },
+      data: { pinHash: 'attacker' },
+    });
+    await prisma.deviceToken.create({
+      data: { userId: id, token: `fcm-${run}-${seq}`, platform: 'android' },
+    });
+
+    expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+    expect((await account(email)).pinHash).toBeNull();
+    expect(await prisma.deviceToken.count({ where: { userId: id } })).toBe(0);
+  });
+
+  it('unlinks a Google the registrant attached before when the owner links Apple', async () => {
+    const email = nextEmail();
+    await register(email);
+    const eve = { email: `eve${seq}@${domain}`, sub: `g-eve-${run}-${seq}` };
+    await prisma.user.update({
+      where: { email },
+      data: { googleId: eve.sub },
+    });
+
+    expect((await appleSignIn(email, `a-${email}`)).status).toBe(200);
+
+    const stored = await account(email);
+    expect(stored.appleId).toBe(`a-${email}`);
+    expect(stored.googleId).toBeNull();
+    const eveSignIn = await googleSignIn(eve.email, eve.sub);
+    expect(eveSignIn.status).toBe(200);
+    expect(eveSignIn.body.data.user.email).toBe(eve.email);
+  });
+
+  it('refuses to link a provider to an account whose email is not verified', async () => {
+    const email = nextEmail();
+    const attacker = await register(email);
+    verifyGoogle.mockResolvedValueOnce({
+      getPayload: () => ({ sub: `g-eve-${run}-${seq}`, email: 'eve@x.test' }),
+    });
+
+    const res = await http()
+      .post('/api/v1/auth/link/google')
+      .set(bearer(attacker.jwt))
+      .send({ id_token: 'google' });
+
+    expect(res.status).toBe(403);
+    expect((await account(email)).googleId).toBeNull();
+  });
+
+  it('lets a verified account link a provider under its live session', async () => {
+    const email = nextEmail();
+    const first = await register(email);
+    await prisma.user.update({
+      where: { email },
+      data: { isEmailVerified: true },
+    });
+    verifyGoogle.mockResolvedValueOnce({
+      getPayload: () => ({ sub: `g-own-${run}-${seq}`, email }),
+    });
+
+    const res = await http()
+      .post('/api/v1/auth/link/google')
+      .set(bearer(first.jwt))
+      .send({ id_token: 'google' });
+
+    expect(res.status).toBe(200);
+    expect((await account(email)).googleId).toBe(`g-own-${run}-${seq}`);
+  });
+
+  describe('a registrant request that waits out the owner takeover', () => {
+    const registrant = async () => {
+      const email = nextEmail();
+      const session = await register(email);
+      const { id } = await account(email);
+      return { email, id, session };
+    };
+
+    it('cannot link its provider after the takeover revoked its session', async () => {
+      const { email, id, session } = await registrant();
+      verifyGoogle.mockResolvedValueOnce({
+        getPayload: () => ({ sub: `g-late-${run}-${seq}`, email: 'x@y.z' }),
+      });
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/auth/link/google')
+          .set(bearer(session.jwt))
+          .send({ id_token: 'google' }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect((await account(email)).googleId).toBeNull();
+    });
+
+    it('cannot change the password after the takeover revoked its session', async () => {
+      const { email, id, session } = await registrant();
+      const before = (await account(email)).passwordHash;
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/auth/change-password')
+          .set(bearer(session.jwt))
+          .send({ oldPassword: attackerPassword, newPassword: 'N3w#Attacker' }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect((await account(email)).passwordHash).toBe(before);
+    });
+
+    it('cannot register a push device after the takeover revoked its session', async () => {
+      const { id, session } = await registrant();
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/devices/register')
+          .set(bearer(session.jwt))
+          .send({ token: `fcm-late-${run}-${seq}`, platform: 'android' }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect(await prisma.deviceToken.count({ where: { userId: id } })).toBe(0);
+    });
+
+    it('cannot set a PIN after the takeover revoked its session', async () => {
+      const { email, id, session } = await registrant();
+      await prisma.user.update({
+        where: { id },
+        data: { onboardingStatus: 'profile_setup' },
+      });
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/user/me/pin')
+          .set(bearer(session.jwt))
+          .send({ pin: '123456' }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect((await account(email)).pinHash).toBeNull();
+    });
+
+    it('cannot set its avatar through the user upload after the takeover revoked its session', async () => {
+      const { email, id, session } = await registrant();
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/user/me/upload-avatar')
+          .set(bearer(session.jwt))
+          .attach('file', png, { filename: 'a.png', contentType: 'image/png' }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect((await account(email)).avatarId).toBeNull();
+      expect(uploads.deleteImage).toHaveBeenCalledWith(`avatars/${run}-${seq}`);
+    });
+
+    it('cannot set its avatar through the avatar upload after the takeover revoked its session', async () => {
+      const { email, id, session } = await registrant();
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/avatars/upload/user')
+          .set(bearer(session.jwt))
+          .attach('image', png, {
+            filename: 'a.png',
+            contentType: 'image/png',
+          }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect((await account(email)).avatarId).toBeNull();
+      expect(uploads.deleteImage).toHaveBeenCalledWith(`avatars/${run}-${seq}`);
+    });
+
+    it('cannot set a kid avatar after the takeover revoked its session', async () => {
+      const { id, session } = await registrant();
+      const kid = await prisma.kid.create({
+        data: { parentId: id, name: 'Kid' },
+      });
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/avatars/upload/kid')
+          .set(bearer(session.jwt))
+          .field('kidId', kid.id)
+          .attach('image', png, {
+            filename: 'a.png',
+            contentType: 'image/png',
+          }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect(
+        (await prisma.kid.findUniqueOrThrow({ where: { id: kid.id } }))
+          .avatarId,
+      ).toBeNull();
+    });
+
+    it('cannot reserve a voice upload after the takeover revoked its session', async () => {
+      const { id, session } = await registrant();
+      uploads.uploadFile.mockClear();
+
+      const outcome = await racingTakeover(id, () =>
+        voiceLibrary.uploadVoiceFile(
+          { userId: id },
+          sessionOf(session.jwt),
+          voiceFile,
+          { name: 'Eve' },
+        ),
+      );
+
+      expect(outcome).toBeInstanceOf(UnauthorizedException);
+      expect(await prisma.voice.count({ where: { userId: id } })).toBe(0);
+      expect(uploads.uploadFile).not.toHaveBeenCalled();
+      expect(elevenLabs.addVoice).not.toHaveBeenCalled();
+    });
+  });
+
+  it('refuses to set a PIN for a user soft-deleted under a live session', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    const { id } = await account(email);
+    await prisma.user.update({ where: { id }, data: { isDeleted: true } });
+    const users = new PrismaUserRepository(prisma as unknown as PrismaService);
+
+    await expect(
+      users.setPinUnderLiveSession(id, sessionOf(session.jwt), 'hash'),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(
+      (await prisma.user.findUniqueOrThrow({ where: { id } })).pinHash,
+    ).toBeNull();
+  });
+
+  describe('a voice selection racing the takeover that retires the voice', () => {
+    const asPrisma = () => prisma as unknown as PrismaService;
+    const registrantVoice = async () => {
+      const email = nextEmail();
+      await register(email);
+      const { id } = await account(email);
+      const voice = await prisma.voice.create({
+        data: { userId: id, name: 'eve', type: 'uploaded', url: 'u' },
+      });
+      return { id, voiceId: voice.id };
+    };
+
+    it('lets the takeover retire the voice instead of deadlocking on the user preference', async () => {
+      const { id, voiceId } = await registrantVoice();
+
+      const outcome = await racingTakeover(
+        id,
+        () =>
+          new PrismaVoiceUserRepository(
+            asPrisma(),
+          ).updatePreferredVoiceWithInclude(id, voiceId),
+        [voiceId],
+      );
+
+      expect(outcome).toBeNull();
+      expect(
+        (await prisma.user.findUniqueOrThrow({ where: { id } }))
+          .preferredVoiceId,
+      ).toBeNull();
+    });
+
+    it('lets the takeover retire the voice instead of deadlocking on a kid preference', async () => {
+      const { id, voiceId } = await registrantVoice();
+      const kid = await prisma.kid.create({
+        data: { parentId: id, name: 'Kid' },
+      });
+
+      const outcome = await racingTakeover(
+        id,
+        () =>
+          new PrismaKidRepository(asPrisma()).update(kid.id, {
+            preferredVoiceId: voiceId,
+          }),
+        [voiceId],
+      );
+
+      expect(outcome).toBeInstanceOf(NotFoundException);
+      expect(
+        (await prisma.kid.findUniqueOrThrow({ where: { id: kid.id } }))
+          .preferredVoiceId,
+      ).toBeNull();
+    });
+
+    it('lets the takeover retire the voice instead of deadlocking on the second voice', async () => {
+      const { id, voiceId } = await registrantVoice();
+      await prisma.userUsage.create({
+        data: { userId: id, currentMonth: '2026-12' },
+      });
+
+      const outcome = await racingTakeover(
+        id,
+        () =>
+          new PrismaUserUsageRepository(asPrisma()).lockSecondVoiceIfNull(
+            id,
+            voiceId,
+          ),
+        [voiceId],
+      );
+
+      expect(outcome).toEqual({ count: 0 });
+      expect(
+        (await prisma.userUsage.findUniqueOrThrow({ where: { userId: id } }))
+          .selectedSecondVoiceId,
+      ).toBeNull();
+    });
+  });
+
+  it('releases the clone, the file and the reservation when the owner takes over mid voice upload', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    const { id } = await account(email);
+    const cloneId = `el-${run}-${seq}`;
+    elevenLabs.addVoice.mockImplementation(async () => {
+      await googleSignIn(email, `g-${email}`);
+      return cloneId;
+    });
+
+    await expect(
+      voiceLibrary.uploadVoiceFile(
+        { userId: id },
+        sessionOf(session.jwt),
+        voiceFile,
+        { name: 'Eve' },
+      ),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+
+    expect((await account(email)).googleId).toBe(`g-${email}`);
+    expect(elevenLabs.deleteVoice).toHaveBeenCalledWith(cloneId);
+    expect(uploads.deleteImage).toHaveBeenCalledWith(
+      `voices/${run}-${seq}`,
+      'video',
+    );
+    expect(await prisma.voice.count({ where: { userId: id } })).toBe(0);
+  });
+
+  it('still uploads a voice under a live session', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    const { id } = await account(email);
+
+    const { voice } = await voiceLibrary.uploadVoiceFile(
+      { userId: id },
+      sessionOf(session.jwt),
+      voiceFile,
+      { name: 'Mine' },
+    );
+
+    expect(
+      await prisma.voice.findUniqueOrThrow({ where: { id: voice.id } }),
+    ).toMatchObject({
+      url: `https://cdn.test/${run}/${seq}.mp3`,
+      elevenLabsVoiceId: `el-${run}-${seq}`,
+      isDeleted: false,
+    });
+  });
+
+  it.each([
+    ['/api/v1/user/me/upload-avatar', 'file'],
+    ['/api/v1/avatars/upload/user', 'image'],
+  ])(
+    'still sets an avatar through %s under a live session',
+    async (path, field) => {
+      const email = nextEmail();
+      const session = await register(email);
+
+      const res = await http()
+        .post(path)
+        .set(bearer(session.jwt))
+        .attach(field, png, { filename: 'a.png', contentType: 'image/png' });
+
+      expect([200, 201]).toContain(res.status);
+      expect((await account(email)).avatarId).not.toBeNull();
+    },
+  );
+
+  it.each([
+    ['expired', { expiresAt: new Date(Date.now() - 1_000) }],
+    ['soft-deleted', { deletedAt: new Date() }],
+  ])(
+    'treats an %s session as revoked under the user lock',
+    async (_state, data) => {
+      const email = nextEmail();
+      const session = await register(email);
+      const { id } = await account(email);
+      const sessionId = sessionOf(session.jwt);
+      await prisma.session.update({ where: { id: sessionId }, data });
+
+      await expect(
+        prisma.$transaction((tx) => lockUserForLiveSession(tx, id, sessionId)),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+    },
+  );
+
+  it.each([
+    ['all job events', () => '/api/v1/events/jobs'],
+    ['one job', (job: string) => `/api/v1/events/jobs/${job}`],
+  ])(
+    'sends the registrant %s stream an error event and ends it once the owner takes over',
+    async (_stream, pathFor) => {
+      const email = nextEmail();
+      const registrant = await register(email);
+      const { id } = await account(email);
+      const job = `job-${run}-${seq}`;
+      const after = `after-${run}-${seq}`;
+      const stream = await openJobStream(registrant.jwt, pathFor(job));
+      try {
+        expect(stream.status).toBe(200);
+        jobEvents.emitProgress(job, id, 'story', 10, 'before');
+        expect(
+          await eventually(() => stream.received().includes('before')),
+        ).toBe(true);
+
+        expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+        jobEvents.emitProgress(job, id, 'story', 50, after);
+
+        expect(await within(2_000, stream.ended)).toBe(true);
+        expect(stream.received()).not.toContain(after);
+        expect(stream.received()).toMatch(
+          /event: error\nid: \d+\ndata: Session has been revoked\n\n$/,
+        );
+      } finally {
+        stream.close();
+      }
+    },
+  );
+
+  it.each([JobEventType.COMPLETED, JobEventType.FAILED])(
+    'ends a live single-job stream after delivering its %s event',
+    async (type) => {
+      const email = nextEmail();
+      const session = await register(email);
+      const { id } = await account(email);
+      const job = `job-${run}-${seq}`;
+      const stream = await openJobStream(
+        session.jwt,
+        `/api/v1/events/jobs/${job}`,
+      );
+      try {
+        jobEvents.emit({
+          type,
+          jobId: job,
+          userId: id,
+          jobType: 'story',
+          timestamp: new Date(),
+        });
+
+        expect(await within(2_000, stream.ended)).toBe(true);
+        expect(stream.received()).toContain(`\\"type\\":\\"${type}\\"`);
+        expect(stream.received()).not.toContain('event: error');
+      } finally {
+        stream.close();
+      }
+    },
+  );
+
+  it.each([
+    [
+      'changes the password',
+      (jwt: string) =>
+        http()
+          .post('/api/v1/auth/change-password')
+          .set(bearer(jwt))
+          .send({ oldPassword: attackerPassword, newPassword: 'N3w#Owner1' }),
+    ],
+    [
+      'registers a push device',
+      (jwt: string) =>
+        http()
+          .post('/api/v1/devices/register')
+          .set(bearer(jwt))
+          .send({ token: `fcm-live-${run}-${seq}`, platform: 'android' }),
+    ],
+  ] as const)('still %s under a live session', async (action, send) => {
+    const email = nextEmail();
+    const session = await register(email);
+
+    const res = await send(session.jwt);
+
+    expect([200, 201]).toContain(res.status);
+    if (action === 'changes the password') {
+      const { passwordHash } = await account(email);
+      expect(await bcrypt.compare('N3w#Owner1', passwordHash)).toBe(true);
+    } else {
+      const { id } = await account(email);
+      expect(
+        await prisma.deviceToken.count({
+          where: { userId: id, token: `fcm-live-${run}-${seq}` },
+        }),
+      ).toBe(1);
+    }
+  });
+
+  it('still sets a PIN under a live session at the PIN step', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    await prisma.user.update({
+      where: { email },
+      data: { onboardingStatus: 'profile_setup' },
+    });
+
+    const res = await http()
+      .post('/api/v1/user/me/pin')
+      .set(bearer(session.jwt))
+      .send({ pin: '123456' });
+
+    expect([200, 201]).toContain(res.status);
+    expect((await account(email)).pinHash).not.toBeNull();
+  });
+
+  it('refuses a verified-email link to an unverified account that carries no replacement password', async () => {
+    const email = nextEmail();
+    const attacker = await register(email);
+    const { id, passwordHash } = await account(email);
+    const repository = new PrismaAuthRepository(
+      prisma as unknown as PrismaService,
+    );
+
+    await expect(
+      repository.linkGoogleAccountIfUnset(id, `g-${email}`, {
+        verifiedEmail: email,
+      }),
+    ).resolves.toEqual({ count: 0 });
+
+    expect(await account(email)).toMatchObject({
+      googleId: null,
+      isEmailVerified: false,
+      passwordHash,
+    });
+    expect((await refresh(attacker.refreshToken)).status).toBe(201);
+  });
+
+  it("retires the registrant's cloned voices and uploads when the owner takes over", async () => {
+    const email = nextEmail();
+    await register(email);
+    const { id } = await account(email);
+    const voice = await prisma.voice.create({
+      data: { userId: id, name: 'eve', type: 'uploaded' },
+    });
+    const kid = await prisma.kid.create({
+      data: { parentId: id, name: 'Kid', preferredVoiceId: voice.id },
+    });
+    await prisma.user.update({
+      where: { id },
+      data: { preferredVoiceId: voice.id },
+    });
+    await prisma.userUsage.create({
+      data: {
+        userId: id,
+        currentMonth: '2026-12',
+        selectedSecondVoiceId: voice.id,
+      },
+    });
+    await prisma.userUpload.create({ data: { userId: id, bytes: 10 } });
+
+    expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+    expect(
+      await prisma.voice.findUniqueOrThrow({ where: { id: voice.id } }),
+    ).toMatchObject({ isDeleted: true });
+    expect((await account(email)).preferredVoiceId).toBeNull();
+    expect(
+      await prisma.kid.findUniqueOrThrow({ where: { id: kid.id } }),
+    ).toMatchObject({ preferredVoiceId: null, isDeleted: false });
+    expect(
+      await prisma.userUsage.findUniqueOrThrow({ where: { userId: id } }),
+    ).toMatchObject({ selectedSecondVoiceId: null });
+    expect(await prisma.userUpload.count({ where: { userId: id } })).toBe(0);
+  });
+
+  it.each([
+    ['account_created', 'email_verified'],
+    ['email_verified', 'email_verified'],
+    ['profile_setup', 'profile_setup'],
+    ['pin_setup', 'profile_setup'],
+  ] as const)(
+    'moves onboarding from %s to %s so the owner can set their own PIN',
+    async (from, to) => {
+      const email = nextEmail();
+      await register(email);
+      await prisma.user.update({
+        where: { email },
+        data: { onboardingStatus: from },
+      });
+
+      expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+      expect((await account(email)).onboardingStatus).toBe(to);
+    },
+  );
+
+  it('neither links nor verifies the account when Google reports the email unverified', async () => {
+    const email = nextEmail();
+    const attacker = await register(email);
+
+    const res = await googleSignIn(email, `g-${email}`, false);
+
+    expect(res.status).toBe(401);
+    const stored = await account(email);
+    expect(stored.googleId).toBeNull();
+    expect(stored.isEmailVerified).toBe(false);
+    expect((await refresh(attacker.refreshToken)).status).toBe(201);
+  });
+
+  it('keeps the password and other sessions of an already verified account', async () => {
+    const email = nextEmail();
+    const first = await register(email);
+    await prisma.user.update({
+      where: { email },
+      data: { isEmailVerified: true },
+    });
+
+    expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+    expect((await passwordLogin(email)).status).toBe(200);
+    expect((await refresh(first.refreshToken)).status).toBe(201);
+    expect((await authed(first.jwt)).status).toBe(200);
+  });
+});

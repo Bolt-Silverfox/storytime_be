@@ -38,6 +38,7 @@ import { UploadService, uploadOwner } from '@/upload/upload.service';
 import {
   AuthSessionGuard,
   AuthenticatedRequest,
+  requireSessionId,
 } from '@/shared/guards/auth.guard';
 import { UserDto } from '@/auth/dto/auth.dto';
 import { UpdateUserDto } from './dto/user.dto';
@@ -234,6 +235,7 @@ export class UserController {
     if (!file) {
       throw new BadRequestException('No file provided');
     }
+    const sessionId = requireSessionId(req.authUserData);
     const uploadResult = await this.uploadService.uploadImage(
       file,
       'avatars',
@@ -243,6 +245,7 @@ export class UserController {
     try {
       assigned = await this.userService.createAndAssignAvatar(
         req.authUserData.userId,
+        sessionId,
         uploadResult.secure_url,
         uploadResult.public_id,
       );
@@ -274,7 +277,11 @@ export class UserController {
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Set or update PIN' })
   async setPin(@Req() req: AuthenticatedRequest, @Body() body: SetPinDto) {
-    return this.userService.setPin(req.authUserData.userId, body.pin);
+    return this.userService.setPin(
+      req.authUserData.userId,
+      requireSessionId(req.authUserData),
+      body.pin,
+    );
   }
 
   @Post('me/pin/verify')

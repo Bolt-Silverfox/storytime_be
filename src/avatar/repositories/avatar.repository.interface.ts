@@ -1,4 +1,5 @@
 import { Avatar, User, Kid } from '@prisma/client';
+import { LiveSessionRef } from '@/prisma/live-session';
 
 export interface ReplacementData {
   url: string;
@@ -78,6 +79,7 @@ export interface IAvatarRepository {
     userId: string,
     name: string,
     data: ReplacementData,
+    caller: LiveSessionRef,
   ): Promise<ReplacedUserAvatar>;
 
   findKidById(kidId: string): Promise<Kid | null>;
@@ -92,6 +94,7 @@ export interface IAvatarRepository {
     kidId: string,
     name: string,
     data: ReplacementData,
+    caller: LiveSessionRef,
   ): Promise<ReplacedKidAvatar>;
 }
 

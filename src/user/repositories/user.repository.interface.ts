@@ -133,6 +133,11 @@ export interface IUserRepository {
       onboardingStatus: string;
     }>,
   ): Promise<User>;
+  setPinUnderLiveSession(
+    userId: string,
+    sessionId: string,
+    pinHash: string,
+  ): Promise<void>;
   updateActiveUserSimple(
     id: string,
     data: Partial<{
@@ -168,6 +173,7 @@ export interface IUserRepository {
   }): Promise<Avatar>;
   createAndAssignAvatar(
     userId: string,
+    sessionId: string,
     url: string,
     publicId: string,
   ): Promise<{ user: UserWithAvatar; retiredPublicId: string | null }>;
