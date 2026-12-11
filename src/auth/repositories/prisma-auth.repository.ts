@@ -601,6 +601,9 @@ export class PrismaAuthRepository implements IAuthRepository {
     return this.prisma.$transaction(
       async (prisma) => {
         const tx: IAuthRepositoryTransaction = {
+          lockUserForLiveSession: async (userId, sessionId) => {
+            await lockUserForLiveSession(prisma, userId, sessionId);
+          },
           consumeToken: async (id, expectedEmail) => {
             const [owner] = await prisma.$queryRaw<{ email: string }[]>`
             SELECT users.email FROM users JOIN tokens ON tokens."userId" = users.id
