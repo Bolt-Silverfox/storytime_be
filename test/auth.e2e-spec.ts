@@ -1333,7 +1333,9 @@ function createMockPrismaService() {
       const statement = sql.join('?');
       if (statement.includes('FROM users WHERE id =')) {
         const user = userById(value);
-        return Promise.resolve(user ? [{ email: user.email }] : []);
+        return Promise.resolve(
+          user ? [{ email: user.email, passwordHash: user.passwordHash }] : [],
+        );
       }
       const found = tokenById(value);
       if (statement.includes('FOR UPDATE OF users')) {
