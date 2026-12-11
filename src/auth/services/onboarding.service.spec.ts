@@ -164,6 +164,10 @@ describe('OnboardingService', () => {
       expect(result).toBeDefined();
       expect(authRepository.createUser).toHaveBeenCalled();
       expect(eventEmitter.emit).toHaveBeenCalled();
+      expect(tokenService.createTokenPair).toHaveBeenCalledWith(
+        mockUser,
+        'hashed_password',
+      );
     });
   });
 

@@ -79,6 +79,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
   let prisma: PrismaClient;
   let seq = 0;
   const verifyGoogle = jest.fn();
+  const sendVerification = jest.fn();
   const verifyApple = appleSigninAuth.verifyIdToken as jest.Mock;
   const uploads = {
     uploadImage: jest.fn(),
@@ -240,7 +241,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
         },
         {
           provide: EmailVerificationService,
-          useValue: { sendEmailVerification: jest.fn() },
+          useValue: { sendEmailVerification: sendVerification },
         },
       ],
     })
@@ -610,5 +611,31 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     expect((await passwordLogin(email)).status).toBe(200);
     expect((await refresh(first.refreshToken)).status).toBe(201);
     expect((await authed(first.jwt)).status).toBe(200);
+  });
+
+  it('gives a registration the owner reclaimed before its tokens were issued no session', async () => {
+    const email = nextEmail();
+    let reachedEmail!: () => void;
+    const atEmail = new Promise<void>((resolve) => (reachedEmail = resolve));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    sendVerification.mockImplementationOnce(async () => {
+      reachedEmail();
+      await held;
+    });
+
+    const registration = http()
+      .post('/api/v1/auth/register')
+      .send({ email, password: attackerPassword, fullName: 'Eve Attacker' })
+      .then((res) => res);
+    await atEmail;
+    const owner = await googleSignIn(email, `g-${email}`);
+    release();
+    const res = await registration;
+
+    expect(owner.status).toBe(200);
+    expect(res.status).toBe(401);
+    const { id } = await account(email);
+    expect(await prisma.session.count({ where: { userId: id } })).toBe(1);
   });
 });
