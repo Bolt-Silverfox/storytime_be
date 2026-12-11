@@ -13,7 +13,8 @@ import { Test } from '@nestjs/testing';
 import { PrismaClient } from '@prisma/client';
 import appleSigninAuth from 'apple-signin-auth';
 import { OAuth2Client } from 'google-auth-library';
-import { Server } from 'http';
+import { get as httpGet, Server } from 'http';
+import { AddressInfo } from 'net';
 import request from 'supertest';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
@@ -55,6 +56,8 @@ import {
   AVATAR_REPOSITORY,
   PrismaAvatarRepository,
 } from '@/avatar/repositories';
+import { SseController } from '@/notification/sse.controller';
+import { JobEventsService } from '@/notification/services/job-events.service';
 import { HttpService } from '@nestjs/axios';
 import { SubscriptionService } from '@/subscription/subscription.service';
 import { CircuitBreakerService } from '@/shared/services/circuit-breaker.service';
@@ -65,6 +68,7 @@ import { VoiceResponseMapper } from '@/voice/services/voice-response.mapper';
 import { PrismaVoiceUserRepository } from '@/voice/repositories/prisma-user.repository';
 import { PrismaUserUsageRepository } from '@/voice/repositories/prisma-user-usage.repository';
 import { PrismaKidRepository } from '@/kid/repositories/prisma-kid.repository';
+import { JobEventType } from '@/notification/services/job-events.service';
 
 jest.mock('google-auth-library', () => ({
   OAuth2Client: jest.fn(),
@@ -100,12 +104,20 @@ const sessionOf = (jwt: string): string =>
     }
   ).authSessionId;
 
+type JobStream = {
+  status?: number;
+  received: () => string;
+  ended: Promise<void>;
+  close: () => void;
+};
+
 d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
   let app: INestApplication;
   let prisma: PrismaClient;
   let seq = 0;
   const verifyGoogle = jest.fn();
   const verifyApple = appleSigninAuth.verifyIdToken as jest.Mock;
+  const jobEvents = new JobEventsService();
   const uploads = {
     uploadImage: jest.fn(),
     uploadFile: jest.fn(),
@@ -158,6 +170,55 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     prisma.user.findUniqueOrThrow({ where: { email } });
 
   const bearer = (jwt: string) => ({ Authorization: `Bearer ${jwt}` });
+
+  const openJobStream = async (
+    jwt: string,
+    path = '/api/v1/events/jobs',
+  ): Promise<JobStream> => {
+    const server = app.getHttpServer() as Server;
+    if (!server.listening) {
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      );
+    }
+    const { port } = server.address() as AddressInfo;
+    return new Promise((resolve, reject) => {
+      const req = httpGet(
+        {
+          host: '127.0.0.1',
+          port,
+          path,
+          headers: bearer(jwt),
+        },
+        (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk: string) => (body += chunk));
+          resolve({
+            status: res.statusCode,
+            received: () => body,
+            ended: new Promise((done) => res.on('close', () => done())),
+            close: () => req.destroy(),
+          });
+        },
+      );
+      req.on('error', reject);
+    });
+  };
+
+  const within = <T>(ms: number, promise: Promise<T>) =>
+    Promise.race([
+      promise.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms)),
+    ]);
+
+  const eventually = async (check: () => boolean) => {
+    const deadline = performance.now() + 2_000;
+    while (!check() && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return check();
+  };
 
   const waitUntilBlockedBy = async (holderPid: number) => {
     const deadline = performance.now() + 2_000;
@@ -247,6 +308,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
         AuthController,
         DeviceController,
         UserController,
+        SseController,
         AvatarAssignmentController,
       ],
       providers: [
@@ -287,6 +349,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
         { provide: UploadService, useValue: uploads },
         { provide: UserDataExportService, useValue: {} },
         AccessControlService,
+        { provide: JobEventsService, useValue: jobEvents },
         AvatarService,
         {
           provide: AVATAR_REPOSITORY,
@@ -803,6 +866,68 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       await expect(
         prisma.$transaction((tx) => lockUserForLiveSession(tx, id, sessionId)),
       ).rejects.toBeInstanceOf(SessionRevokedError);
+    },
+  );
+
+  it.each([
+    ['all job events', () => '/api/v1/events/jobs'],
+    ['one job', (job: string) => `/api/v1/events/jobs/${job}`],
+  ])(
+    'sends the registrant %s stream an error event and ends it once the owner takes over',
+    async (_stream, pathFor) => {
+      const email = nextEmail();
+      const registrant = await register(email);
+      const { id } = await account(email);
+      const job = `job-${run}-${seq}`;
+      const after = `after-${run}-${seq}`;
+      const stream = await openJobStream(registrant.jwt, pathFor(job));
+      try {
+        expect(stream.status).toBe(200);
+        jobEvents.emitProgress(job, id, 'story', 10, 'before');
+        expect(
+          await eventually(() => stream.received().includes('before')),
+        ).toBe(true);
+
+        expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+        jobEvents.emitProgress(job, id, 'story', 50, after);
+
+        expect(await within(2_000, stream.ended)).toBe(true);
+        expect(stream.received()).not.toContain(after);
+        expect(stream.received()).toMatch(
+          /event: error\nid: \d+\ndata: Session has been revoked\n\n$/,
+        );
+      } finally {
+        stream.close();
+      }
+    },
+  );
+
+  it.each([JobEventType.COMPLETED, JobEventType.FAILED])(
+    'ends a live single-job stream after delivering its %s event',
+    async (type) => {
+      const email = nextEmail();
+      const session = await register(email);
+      const { id } = await account(email);
+      const job = `job-${run}-${seq}`;
+      const stream = await openJobStream(
+        session.jwt,
+        `/api/v1/events/jobs/${job}`,
+      );
+      try {
+        jobEvents.emit({
+          type,
+          jobId: job,
+          userId: id,
+          jobType: 'story',
+          timestamp: new Date(),
+        });
+
+        expect(await within(2_000, stream.ended)).toBe(true);
+        expect(stream.received()).toContain(`\\"type\\":\\"${type}\\"`);
+        expect(stream.received()).not.toContain('event: error');
+      } finally {
+        stream.close();
+      }
     },
   );
 
