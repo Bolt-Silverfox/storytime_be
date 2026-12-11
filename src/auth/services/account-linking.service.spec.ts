@@ -1,16 +1,9 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import {
-  BadRequestException,
-  NotFoundException,
-  UnauthorizedException,
-} from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AccountLinkingService } from './account-linking.service';
 import appleSigninAuth from 'apple-signin-auth';
-import {
-  AUTH_REPOSITORY,
-  ProviderLinkSessionRevokedError,
-} from '../repositories';
+import { AUTH_REPOSITORY } from '../repositories';
 
 jest.mock('google-auth-library', () => ({
   OAuth2Client: jest.fn().mockImplementation(() => ({
@@ -194,50 +187,24 @@ describe('AccountLinkingService', () => {
     });
   });
 
-  describe('linkApple', () => {
-    it('links the subject under the caller session', async () => {
+  it.each([
+    ['linkGoogle', 'linkGoogleAccountIfUnset', 'google-1'],
+    ['linkApple', 'linkAppleAccountIfUnset', 'apple-1'],
+  ] as const)(
+    '%s writes the subject under the caller session',
+    async (method, repoMethod, subject) => {
       (appleSigninAuth.verifyIdToken as jest.Mock).mockResolvedValue({
         sub: 'apple-1',
       });
-      authRepository.linkAppleAccountIfUnset.mockResolvedValue({ count: 1 });
+      authRepository[repoMethod].mockResolvedValue({ count: 1 });
 
-      await service.linkApple('user-1', 'session-1', 'id-token');
+      await service[method]('user-1', 'session-1', 'id-token');
 
-      expect(authRepository.linkAppleAccountIfUnset).toHaveBeenCalledWith(
+      expect(authRepository[repoMethod]).toHaveBeenCalledWith(
         'user-1',
-        'apple-1',
+        subject,
         { sessionId: 'session-1' },
       );
-    });
-
-    it('answers 401 when the caller session was revoked before the link wrote', async () => {
-      (appleSigninAuth.verifyIdToken as jest.Mock).mockResolvedValue({
-        sub: 'apple-1',
-      });
-      authRepository.linkAppleAccountIfUnset.mockRejectedValue(
-        new ProviderLinkSessionRevokedError(),
-      );
-
-      await expect(
-        service.linkApple('user-1', 'session-1', 'id-token'),
-      ).rejects.toEqual(new UnauthorizedException('Session has been revoked'));
-    });
-  });
-
-  describe('linkGoogle', () => {
-    it('answers 401 when the caller session was revoked before the link wrote', async () => {
-      authRepository.linkGoogleAccountIfUnset.mockRejectedValue(
-        new ProviderLinkSessionRevokedError(),
-      );
-
-      await expect(
-        service.linkGoogle('user-1', 'session-1', 'id-token'),
-      ).rejects.toEqual(new UnauthorizedException('Session has been revoked'));
-      expect(authRepository.linkGoogleAccountIfUnset).toHaveBeenCalledWith(
-        'user-1',
-        'google-1',
-        { sessionId: 'session-1' },
-      );
-    });
-  });
+    },
+  );
 });

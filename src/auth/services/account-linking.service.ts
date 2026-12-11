@@ -11,19 +11,11 @@ import { OAuth2Client } from 'google-auth-library';
 import { ConfigService } from '@nestjs/config';
 import appleSigninAuth from 'apple-signin-auth';
 import { Prisma } from '@prisma/client';
-import {
-  AUTH_REPOSITORY,
-  IAuthRepository,
-  ProviderLinkSessionRevokedError,
-} from '../repositories';
+import { AUTH_REPOSITORY, IAuthRepository } from '../repositories';
 
 /**
  * Owns account-linking concerns for authenticated users: listing linked
  * providers and linking/unlinking Google and Apple identities.
- *
- * Extracted verbatim from AuthService to keep that class a thin orchestrator.
- * Behavior (exceptions, messages, atomic guards, transactional unlink) is
- * preserved exactly.
  */
 @Injectable()
 export class AccountLinkingService {
@@ -122,9 +114,6 @@ export class AccountLinkingService {
           'This Google account is already linked to another user.',
         );
       }
-      if (err instanceof ProviderLinkSessionRevokedError) {
-        throw new UnauthorizedException('Session has been revoked');
-      }
       throw err;
     }
     if (updated.count === 0) {
@@ -183,9 +172,6 @@ export class AccountLinkingService {
         throw new ConflictException(
           'This Apple account is already linked to another user.',
         );
-      }
-      if (err instanceof ProviderLinkSessionRevokedError) {
-        throw new UnauthorizedException('Session has been revoked');
       }
       throw err;
     }

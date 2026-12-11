@@ -18,6 +18,7 @@ import {
   UploadedFile,
   UseInterceptors,
   Res,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { Response } from 'express';
 import {
@@ -274,7 +275,15 @@ export class UserController {
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Set or update PIN' })
   async setPin(@Req() req: AuthenticatedRequest, @Body() body: SetPinDto) {
-    return this.userService.setPin(req.authUserData.userId, body.pin);
+    const sessionId = req.authUserData.authSessionId;
+    if (!sessionId) {
+      throw new UnauthorizedException('Invalid token');
+    }
+    return this.userService.setPin(
+      req.authUserData.userId,
+      sessionId,
+      body.pin,
+    );
   }
 
   @Post('me/pin/verify')

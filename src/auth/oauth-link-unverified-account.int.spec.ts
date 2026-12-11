@@ -7,17 +7,12 @@ import { Test } from '@nestjs/testing';
 import { PrismaClient } from '@prisma/client';
 import appleSigninAuth from 'apple-signin-auth';
 import { OAuth2Client } from 'google-auth-library';
-import { Redis } from 'ioredis';
 import { Server } from 'http';
 import request from 'supertest';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { GoogleAuthGuard } from './guards/google-auth.guard';
-import {
-  AUTH_REPOSITORY,
-  PrismaAuthRepository,
-  ProviderLinkSessionRevokedError,
-} from './repositories';
+import { AUTH_REPOSITORY, PrismaAuthRepository } from './repositories';
 import { AccountLinkingService } from './services/account-linking.service';
 import { EmailVerificationService } from './services/email-verification.service';
 import { OAuthService } from './services/oauth.service';
@@ -30,7 +25,20 @@ import { applyApiPrefix } from '@/shared/config/api-prefix';
 import { HttpExceptionFilter } from '@/shared/filters/http-exception.filter';
 import { AuthThrottleGuard } from '@/shared/guards/auth-throttle.guard';
 import { SuccessResponseInterceptor } from '@/shared/interceptors/success-response.interceptor';
-import { scratchRedisEndpoint } from '@/shared/testing/scratch-redis';
+import { DeviceController } from '@/notification/device.controller';
+import { NotificationService } from '@/notification/notification.service';
+import {
+  DEVICE_TOKEN_REPOSITORY,
+  PrismaDeviceTokenRepository,
+} from '@/notification/repositories';
+import { DeviceTokenService } from '@/notification/services/device-token.service';
+import { AccessControlService } from '@/shared/access/access-control.service';
+import { UploadService } from '@/upload/upload.service';
+import { USER_REPOSITORY, PrismaUserRepository } from '@/user/repositories';
+import { UserDataExportService } from '@/user/services/user-data-export.service';
+import { UserPinService } from '@/user/services/user-pin.service';
+import { UserController } from '@/user/user.controller';
+import { UserService } from '@/user/user.service';
 
 jest.mock('google-auth-library', () => ({
   OAuth2Client: jest.fn(),
@@ -41,9 +49,8 @@ jest.mock('apple-signin-auth', () => ({
   default: { verifyIdToken: jest.fn() },
 }));
 
-const dbUrl = process.env.RESET_TOKENS_SCRATCH_DATABASE_URL;
-const redisUrl = process.env.RESET_REDIS_SCRATCH_URL;
-const d = dbUrl && redisUrl ? describe : describe.skip;
+const dbUrl = process.env.OAUTH_LINK_SCRATCH_DATABASE_URL;
+const d = dbUrl ? describe : describe.skip;
 
 const run = randomBytes(6).toString('hex');
 const domain = `ol${run}.test`;
@@ -51,284 +58,520 @@ const attackerPassword = 'Att4cker#pw';
 
 type Session = { jwt: string; refreshToken: string };
 
-d(
-  'OAuth sign-in to an account someone else registered (scratch DB and Redis)',
-  () => {
-    let app: INestApplication;
-    let prisma: PrismaClient;
-    let redis: Redis;
-    let seq = 0;
-    const verifyGoogle = jest.fn();
-    const verifyApple = appleSigninAuth.verifyIdToken as jest.Mock;
+d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
+  let app: INestApplication;
+  let prisma: PrismaClient;
+  let seq = 0;
+  const verifyGoogle = jest.fn();
+  const verifyApple = appleSigninAuth.verifyIdToken as jest.Mock;
 
-    const http = () => request(app.getHttpServer() as Server);
-    const nextEmail = () => `victim${(seq += 1)}@${domain}`;
+  const http = () => request(app.getHttpServer() as Server);
+  const nextEmail = () => `victim${(seq += 1)}@${domain}`;
 
-    const register = async (email: string): Promise<Session> => {
-      const res = await http()
-        .post('/api/v1/auth/register')
-        .send({ email, password: attackerPassword, fullName: 'Eve Attacker' });
-      expect(res.status).toBe(200);
-      return res.body.data;
-    };
+  const register = async (email: string): Promise<Session> => {
+    const res = await http()
+      .post('/api/v1/auth/register')
+      .send({ email, password: attackerPassword, fullName: 'Eve Attacker' });
+    expect(res.status).toBe(200);
+    return res.body.data;
+  };
 
-    const passwordLogin = (email: string) =>
-      http()
-        .post('/api/v1/auth/login')
-        .send({ email, password: attackerPassword });
+  const passwordLogin = (email: string) =>
+    http()
+      .post('/api/v1/auth/login')
+      .send({ email, password: attackerPassword });
 
-    const refresh = (token: string) =>
-      http().post('/api/v1/auth/refresh').send({ token });
+  const refresh = (token: string) =>
+    http().post('/api/v1/auth/refresh').send({ token });
 
-    const authed = (jwt: string) =>
-      http()
-        .get('/api/v1/auth/linked-accounts')
-        .set('Authorization', `Bearer ${jwt}`);
+  const authed = (jwt: string) =>
+    http()
+      .get('/api/v1/auth/linked-accounts')
+      .set('Authorization', `Bearer ${jwt}`);
 
-    const googleSignIn = (
-      email: string,
-      sub: string,
-      emailVerified: boolean = true,
-    ) => {
-      verifyGoogle.mockResolvedValueOnce({
-        getPayload: () => ({ sub, email, email_verified: emailVerified }),
-      });
-      return http().post('/api/v1/auth/google').send({ id_token: 'google' });
-    };
-
-    const appleSignIn = (email: string, sub: string) => {
-      verifyApple.mockResolvedValueOnce({ sub, email, email_verified: 'true' });
-      return http().post('/api/v1/auth/apple').send({ id_token: 'apple' });
-    };
-
-    const account = (email: string) =>
-      prisma.user.findUniqueOrThrow({ where: { email } });
-
-    beforeAll(async () => {
-      (OAuth2Client as unknown as jest.Mock).mockImplementation(() => ({
-        verifyIdToken: verifyGoogle,
-      }));
-      const endpoint = scratchRedisEndpoint(redisUrl!);
-      redis = new Redis({
-        host: endpoint.host,
-        port: endpoint.port,
-        db: endpoint.db,
-        username: endpoint.username,
-        password: endpoint.password,
-      });
-      prisma = new PrismaClient({ datasources: { db: { url: dbUrl! } } });
-      await prisma.$connect();
-      const config: Record<string, string> = {
-        GOOGLE_CLIENT_ID: 'google-client',
-        APPLE_CLIENT_ID: 'apple-client',
-      };
-
-      const moduleRef = await Test.createTestingModule({
-        controllers: [AuthController],
-        providers: [
-          AuthService,
-          OAuthService,
-          OnboardingService,
-          PasswordService,
-          TokenService,
-          AccountLinkingService,
-          {
-            provide: JwtService,
-            useValue: new JwtService({ secret: `int-secret-${run}` }),
-          },
-          {
-            provide: AUTH_REPOSITORY,
-            useValue: new PrismaAuthRepository(
-              prisma as unknown as PrismaService,
-            ),
-          },
-          { provide: PrismaService, useValue: prisma },
-          { provide: RedisService, useValue: { client: redis } },
-          { provide: EventEmitter2, useValue: new EventEmitter2() },
-          {
-            provide: ConfigService,
-            useValue: { get: (k: string) => config[k] },
-          },
-          {
-            provide: EmailVerificationService,
-            useValue: { sendEmailVerification: jest.fn() },
-          },
-        ],
-      })
-        .overrideGuard(AuthThrottleGuard)
-        .useValue({ canActivate: () => true })
-        .overrideGuard(GoogleAuthGuard)
-        .useValue({ canActivate: () => true })
-        .compile();
-
-      app = moduleRef.createNestApplication();
-      applyApiPrefix(app);
-      app.useGlobalPipes(
-        new ValidationPipe({
-          whitelist: true,
-          transform: true,
-          transformOptions: { enableImplicitConversion: true },
-        }),
-      );
-      app.useGlobalInterceptors(new SuccessResponseInterceptor());
-      app.useGlobalFilters(new HttpExceptionFilter());
-      await app.init();
+  const googleSignIn = (
+    email: string,
+    sub: string,
+    emailVerified: boolean = true,
+  ) => {
+    verifyGoogle.mockResolvedValueOnce({
+      getPayload: () => ({ sub, email, email_verified: emailVerified }),
     });
+    return http().post('/api/v1/auth/google').send({ id_token: 'google' });
+  };
 
-    afterAll(async () => {
-      try {
-        await app?.close();
-        await prisma?.user.deleteMany({
-          where: { email: { endsWith: domain } },
+  const appleSignIn = (email: string, sub: string) => {
+    verifyApple.mockResolvedValueOnce({ sub, email, email_verified: 'true' });
+    return http().post('/api/v1/auth/apple').send({ id_token: 'apple' });
+  };
+
+  const account = (email: string) =>
+    prisma.user.findUniqueOrThrow({ where: { email } });
+
+  const bearer = (jwt: string) => ({ Authorization: `Bearer ${jwt}` });
+
+  const waitUntilBlockedBy = async (holderPid: number) => {
+    const deadline = performance.now() + 5_000;
+    while (performance.now() < deadline) {
+      const [{ waiting }] = await prisma.$queryRaw<{ waiting: bigint }[]>`
+        SELECT count(*) AS waiting FROM pg_stat_activity
+        WHERE ${holderPid}::int = ANY(pg_blocking_pids(pid))`;
+      if (waiting > 0n) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error('the request never waited on the held user row');
+  };
+
+  const racingTakeover = async <T>(userId: string, send: () => Promise<T>) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let locked!: (pid: number) => void;
+    const rowLocked = new Promise<number>((resolve) => (locked = resolve));
+    const takeover = prisma.$transaction(
+      async (tx) => {
+        const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`
+          SELECT pg_backend_pid() AS pid FROM users
+          WHERE id = ${userId} FOR UPDATE`;
+        locked(pid);
+        await gate;
+        await tx.user.update({
+          where: { id: userId },
+          data: { isEmailVerified: true },
         });
-      } finally {
-        await prisma?.$disconnect();
-        redis?.disconnect();
-      }
-    });
-
-    it.each([
-      ['Google', (email: string) => googleSignIn(email, `g-${email}`)],
-      ['Apple', (email: string) => appleSignIn(email, `a-${email}`)],
-    ])(
-      'locks the pre-registering attacker out when the owner signs in with %s',
-      async (_provider, ownerSignIn) => {
-        const email = nextEmail();
-        const attacker = await register(email);
-        expect((await authed(attacker.jwt)).status).toBe(200);
-        expect((await refresh(attacker.refreshToken)).status).toBe(201);
-
-        const owner = await ownerSignIn(email);
-        expect(owner.status).toBe(200);
-        expect(owner.body.data.user.email).toBe(email);
-        const ownerSession: Session = owner.body.data;
-
-        expect((await passwordLogin(email)).status).toBe(400);
-        expect((await refresh(attacker.refreshToken)).status).toBe(401);
-        expect((await authed(attacker.jwt)).status).toBe(401);
-
-        expect((await authed(ownerSession.jwt)).status).toBe(200);
-        expect((await refresh(ownerSession.refreshToken)).status).toBe(201);
-        const stored = await account(email);
-        expect(stored.isEmailVerified).toBe(true);
-        expect(stored.hasLocalPassword).toBe(false);
+        await tx.session.deleteMany({ where: { userId } });
       },
+      { timeout: 15_000 },
     );
-
-    it('drops the PIN and push device tokens the attacker set before the owner linked', async () => {
-      const email = nextEmail();
-      await register(email);
-      const { id } = await account(email);
-      await prisma.user.update({
-        where: { id },
-        data: { pinHash: 'attacker' },
-      });
-      await prisma.deviceToken.create({
-        data: { userId: id, token: `fcm-${run}-${seq}`, platform: 'android' },
-      });
-
-      expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
-
-      expect((await account(email)).pinHash).toBeNull();
-      expect(await prisma.deviceToken.count({ where: { userId: id } })).toBe(0);
-    });
-
-    it("unlinks the attacker's own Google when the owner links Apple", async () => {
-      const email = nextEmail();
-      const attacker = await register(email);
-      const eve = { email: `eve${seq}@${domain}`, sub: `g-eve-${run}-${seq}` };
-      verifyGoogle.mockResolvedValueOnce({
-        getPayload: () => ({ sub: eve.sub, email: eve.email }),
-      });
-      const linked = await http()
-        .post('/api/v1/auth/link/google')
-        .set('Authorization', `Bearer ${attacker.jwt}`)
-        .send({ id_token: 'google' });
-      expect(linked.status).toBe(200);
-
-      expect((await appleSignIn(email, `a-${email}`)).status).toBe(200);
-
-      const stored = await account(email);
-      expect(stored.appleId).toBe(`a-${email}`);
-      expect(stored.googleId).toBeNull();
-      const eveSignIn = await googleSignIn(eve.email, eve.sub);
-      expect(eveSignIn.status).toBe(200);
-      expect(eveSignIn.body.data.user.email).toBe(eve.email);
-    });
-
-    it('refuses a session-authorised link that waited out an owner takeover revoking its session', async () => {
-      const email = nextEmail();
-      const attacker = await register(email);
-      const { id } = await account(email);
-      const sessionId = new JwtService({ secret: `int-secret-${run}` }).decode<{
-        authSessionId: string;
-      }>(attacker.jwt).authSessionId;
-      const repository = new PrismaAuthRepository(
-        prisma as unknown as PrismaService,
-      );
-      let release!: () => void;
-      const gate = new Promise<void>((resolve) => (release = resolve));
-      let locked!: () => void;
-      const rowLocked = new Promise<void>((resolve) => (locked = resolve));
-      const takeover = prisma.$transaction(
-        async (tx) => {
-          await tx.$queryRaw`SELECT id FROM users WHERE id = ${id} FOR UPDATE`;
-          locked();
-          await gate;
-          await tx.session.deleteMany({ where: { userId: id } });
-        },
-        { timeout: 15_000 },
-      );
-      await rowLocked;
-
-      const link = repository.linkGoogleAccountIfUnset(id, `g-late-${run}`, {
-        sessionId,
-      });
-      const outcome = link.then(
-        () => 'linked',
-        (error: unknown) => error,
-      );
-      const deadline = performance.now() + 5_000;
-      while (performance.now() < deadline) {
-        const [{ waiting }] = await prisma.$queryRaw<{ waiting: bigint }[]>`
-          SELECT count(*) AS waiting FROM pg_stat_activity
-          WHERE wait_event_type = 'Lock' AND datname = current_database()`;
-        if (waiting > 0n) break;
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
+    const holderPid = await rowLocked;
+    const outcome = send().then(
+      (value) => value,
+      (error: unknown) => error,
+    );
+    try {
+      await waitUntilBlockedBy(holderPid);
+    } finally {
       release();
       await takeover;
+    }
+    return outcome;
+  };
 
-      expect(await outcome).toBeInstanceOf(ProviderLinkSessionRevokedError);
+  beforeAll(async () => {
+    (OAuth2Client as unknown as jest.Mock).mockImplementation(() => ({
+      verifyIdToken: verifyGoogle,
+    }));
+    prisma = new PrismaClient({ datasources: { db: { url: dbUrl! } } });
+    await prisma.$connect();
+    const config: Record<string, string> = {
+      GOOGLE_CLIENT_ID: 'google-client',
+      APPLE_CLIENT_ID: 'apple-client',
+    };
+
+    const moduleRef = await Test.createTestingModule({
+      controllers: [AuthController, DeviceController, UserController],
+      providers: [
+        AuthService,
+        OAuthService,
+        OnboardingService,
+        PasswordService,
+        TokenService,
+        AccountLinkingService,
+        {
+          provide: JwtService,
+          useValue: new JwtService({ secret: `int-secret-${run}` }),
+        },
+        {
+          provide: AUTH_REPOSITORY,
+          useValue: new PrismaAuthRepository(
+            prisma as unknown as PrismaService,
+          ),
+        },
+        { provide: PrismaService, useValue: prisma },
+        { provide: RedisService, useValue: { client: {} } },
+        DeviceTokenService,
+        {
+          provide: DEVICE_TOKEN_REPOSITORY,
+          useValue: new PrismaDeviceTokenRepository(
+            prisma as unknown as PrismaService,
+          ),
+        },
+        { provide: NotificationService, useValue: {} },
+        UserService,
+        {
+          provide: USER_REPOSITORY,
+          useValue: new PrismaUserRepository(
+            prisma as unknown as PrismaService,
+          ),
+        },
+        { provide: UserPinService, useValue: {} },
+        { provide: UploadService, useValue: {} },
+        { provide: UserDataExportService, useValue: {} },
+        { provide: AccessControlService, useValue: {} },
+        { provide: EventEmitter2, useValue: new EventEmitter2() },
+        {
+          provide: ConfigService,
+          useValue: { get: (k: string) => config[k] },
+        },
+        {
+          provide: EmailVerificationService,
+          useValue: { sendEmailVerification: jest.fn() },
+        },
+      ],
+    })
+      .overrideGuard(AuthThrottleGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(GoogleAuthGuard)
+      .useValue({ canActivate: () => true })
+      .compile();
+
+    app = moduleRef.createNestApplication();
+    applyApiPrefix(app);
+    app.useGlobalPipes(
+      new ValidationPipe({
+        whitelist: true,
+        transform: true,
+        transformOptions: { enableImplicitConversion: true },
+      }),
+    );
+    app.useGlobalInterceptors(new SuccessResponseInterceptor());
+    app.useGlobalFilters(new HttpExceptionFilter());
+    await app.init();
+  });
+
+  afterAll(async () => {
+    try {
+      await app?.close();
+      await prisma?.user.deleteMany({
+        where: { email: { endsWith: domain } },
+      });
+    } finally {
+      await prisma?.$disconnect();
+    }
+  });
+
+  it.each([
+    ['Google', (email: string) => googleSignIn(email, `g-${email}`)],
+    ['Apple', (email: string) => appleSignIn(email, `a-${email}`)],
+  ])(
+    'locks the pre-registering attacker out when the owner signs in with %s',
+    async (_provider, ownerSignIn) => {
+      const email = nextEmail();
+      const attacker = await register(email);
+      expect((await authed(attacker.jwt)).status).toBe(200);
+      expect((await refresh(attacker.refreshToken)).status).toBe(201);
+
+      const owner = await ownerSignIn(email);
+      expect(owner.status).toBe(200);
+      expect(owner.body.data.user.email).toBe(email);
+      const ownerSession: Session = owner.body.data;
+
+      expect((await passwordLogin(email)).status).toBe(400);
+      expect((await refresh(attacker.refreshToken)).status).toBe(401);
+      expect((await authed(attacker.jwt)).status).toBe(401);
+
+      expect((await authed(ownerSession.jwt)).status).toBe(200);
+      expect((await refresh(ownerSession.refreshToken)).status).toBe(201);
+      const stored = await account(email);
+      expect(stored.isEmailVerified).toBe(true);
+      expect(stored.hasLocalPassword).toBe(false);
+    },
+  );
+
+  it('drops the PIN and push device tokens the attacker set before the owner linked', async () => {
+    const email = nextEmail();
+    await register(email);
+    const { id } = await account(email);
+    await prisma.user.update({
+      where: { id },
+      data: { pinHash: 'attacker' },
+    });
+    await prisma.deviceToken.create({
+      data: { userId: id, token: `fcm-${run}-${seq}`, platform: 'android' },
+    });
+
+    expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+    expect((await account(email)).pinHash).toBeNull();
+    expect(await prisma.deviceToken.count({ where: { userId: id } })).toBe(0);
+  });
+
+  it('unlinks a Google the registrant attached before when the owner links Apple', async () => {
+    const email = nextEmail();
+    await register(email);
+    const eve = { email: `eve${seq}@${domain}`, sub: `g-eve-${run}-${seq}` };
+    await prisma.user.update({
+      where: { email },
+      data: { googleId: eve.sub },
+    });
+
+    expect((await appleSignIn(email, `a-${email}`)).status).toBe(200);
+
+    const stored = await account(email);
+    expect(stored.appleId).toBe(`a-${email}`);
+    expect(stored.googleId).toBeNull();
+    const eveSignIn = await googleSignIn(eve.email, eve.sub);
+    expect(eveSignIn.status).toBe(200);
+    expect(eveSignIn.body.data.user.email).toBe(eve.email);
+  });
+
+  it('refuses to link a provider to an account whose email is not verified', async () => {
+    const email = nextEmail();
+    const attacker = await register(email);
+    verifyGoogle.mockResolvedValueOnce({
+      getPayload: () => ({ sub: `g-eve-${run}-${seq}`, email: 'eve@x.test' }),
+    });
+
+    const res = await http()
+      .post('/api/v1/auth/link/google')
+      .set(bearer(attacker.jwt))
+      .send({ id_token: 'google' });
+
+    expect(res.status).toBe(403);
+    expect((await account(email)).googleId).toBeNull();
+  });
+
+  it('lets a verified account link a provider under its live session', async () => {
+    const email = nextEmail();
+    const first = await register(email);
+    await prisma.user.update({
+      where: { email },
+      data: { isEmailVerified: true },
+    });
+    verifyGoogle.mockResolvedValueOnce({
+      getPayload: () => ({ sub: `g-own-${run}-${seq}`, email }),
+    });
+
+    const res = await http()
+      .post('/api/v1/auth/link/google')
+      .set(bearer(first.jwt))
+      .send({ id_token: 'google' });
+
+    expect(res.status).toBe(200);
+    expect((await account(email)).googleId).toBe(`g-own-${run}-${seq}`);
+  });
+
+  describe('a registrant request that waits out the owner takeover', () => {
+    const registrant = async () => {
+      const email = nextEmail();
+      const session = await register(email);
+      const { id } = await account(email);
+      return { email, id, session };
+    };
+
+    it('cannot link its provider after the takeover revoked its session', async () => {
+      const { email, id, session } = await registrant();
+      verifyGoogle.mockResolvedValueOnce({
+        getPayload: () => ({ sub: `g-late-${run}-${seq}`, email: 'x@y.z' }),
+      });
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/auth/link/google')
+          .set(bearer(session.jwt))
+          .send({ id_token: 'google' }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
       expect((await account(email)).googleId).toBeNull();
     });
 
-    it('neither links nor verifies the account when Google reports the email unverified', async () => {
-      const email = nextEmail();
-      const attacker = await register(email);
+    it('cannot change the password after the takeover revoked its session', async () => {
+      const { email, id, session } = await registrant();
+      const before = (await account(email)).passwordHash;
 
-      const res = await googleSignIn(email, `g-${email}`, false);
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/auth/change-password')
+          .set(bearer(session.jwt))
+          .send({ oldPassword: attackerPassword, newPassword: 'N3w#Attacker' }),
+      );
 
-      expect(res.status).toBe(401);
-      const stored = await account(email);
-      expect(stored.googleId).toBeNull();
-      expect(stored.isEmailVerified).toBe(false);
-      expect((await refresh(attacker.refreshToken)).status).toBe(201);
+      expect(res).toMatchObject({ status: 401 });
+      expect((await account(email)).passwordHash).toBe(before);
     });
 
-    it('keeps the password and other sessions of an already verified account', async () => {
+    it('cannot register a push device after the takeover revoked its session', async () => {
+      const { id, session } = await registrant();
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/devices/register')
+          .set(bearer(session.jwt))
+          .send({ token: `fcm-late-${run}-${seq}`, platform: 'android' }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect(await prisma.deviceToken.count({ where: { userId: id } })).toBe(0);
+    });
+
+    it('cannot set a PIN after the takeover revoked its session', async () => {
+      const { email, id, session } = await registrant();
+      await prisma.user.update({
+        where: { id },
+        data: { onboardingStatus: 'profile_setup' },
+      });
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/user/me/pin')
+          .set(bearer(session.jwt))
+          .send({ pin: '123456' }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect((await account(email)).pinHash).toBeNull();
+    });
+  });
+
+  it.each([
+    [
+      'changes the password',
+      (jwt: string) =>
+        http()
+          .post('/api/v1/auth/change-password')
+          .set(bearer(jwt))
+          .send({ oldPassword: attackerPassword, newPassword: 'N3w#Owner1' }),
+    ],
+    [
+      'registers a push device',
+      (jwt: string) =>
+        http()
+          .post('/api/v1/devices/register')
+          .set(bearer(jwt))
+          .send({ token: `fcm-live-${run}-${seq}`, platform: 'android' }),
+    ],
+  ] as const)('still %s under a live session', async (_action, send) => {
+    const email = nextEmail();
+    const session = await register(email);
+
+    const res = await send(session.jwt);
+
+    expect([200, 201]).toContain(res.status);
+  });
+
+  it('still sets a PIN under a live session at the PIN step', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    await prisma.user.update({
+      where: { email },
+      data: { onboardingStatus: 'profile_setup' },
+    });
+
+    const res = await http()
+      .post('/api/v1/user/me/pin')
+      .set(bearer(session.jwt))
+      .send({ pin: '123456' });
+
+    expect([200, 201]).toContain(res.status);
+    expect((await account(email)).pinHash).not.toBeNull();
+  });
+
+  it('refuses a verified-email link to an unverified account that carries no replacement password', async () => {
+    const email = nextEmail();
+    const attacker = await register(email);
+    const { id, passwordHash } = await account(email);
+    const repository = new PrismaAuthRepository(
+      prisma as unknown as PrismaService,
+    );
+
+    await expect(
+      repository.linkGoogleAccountIfUnset(id, `g-${email}`, {
+        verifiedEmail: email,
+      }),
+    ).resolves.toEqual({ count: 0 });
+
+    expect(await account(email)).toMatchObject({
+      googleId: null,
+      isEmailVerified: false,
+      passwordHash,
+    });
+    expect((await refresh(attacker.refreshToken)).status).toBe(201);
+  });
+
+  it("retires the registrant's cloned voices and uploads when the owner takes over", async () => {
+    const email = nextEmail();
+    await register(email);
+    const { id } = await account(email);
+    const voice = await prisma.voice.create({
+      data: { userId: id, name: 'eve', type: 'uploaded' },
+    });
+    const kid = await prisma.kid.create({
+      data: { parentId: id, name: 'Kid', preferredVoiceId: voice.id },
+    });
+    await prisma.user.update({
+      where: { id },
+      data: { preferredVoiceId: voice.id },
+    });
+    await prisma.userUsage.create({
+      data: {
+        userId: id,
+        currentMonth: '2026-12',
+        selectedSecondVoiceId: voice.id,
+      },
+    });
+    await prisma.userUpload.create({ data: { userId: id, bytes: 10 } });
+
+    expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+    expect(
+      await prisma.voice.findUniqueOrThrow({ where: { id: voice.id } }),
+    ).toMatchObject({ isDeleted: true });
+    expect((await account(email)).preferredVoiceId).toBeNull();
+    expect(
+      await prisma.kid.findUniqueOrThrow({ where: { id: kid.id } }),
+    ).toMatchObject({ preferredVoiceId: null, isDeleted: false });
+    expect(
+      await prisma.userUsage.findUniqueOrThrow({ where: { userId: id } }),
+    ).toMatchObject({ selectedSecondVoiceId: null });
+    expect(await prisma.userUpload.count({ where: { userId: id } })).toBe(0);
+  });
+
+  it.each([
+    ['account_created', 'email_verified'],
+    ['email_verified', 'email_verified'],
+    ['profile_setup', 'profile_setup'],
+    ['pin_setup', 'profile_setup'],
+  ] as const)(
+    'moves onboarding from %s to %s so the owner can set their own PIN',
+    async (from, to) => {
       const email = nextEmail();
-      const first = await register(email);
+      await register(email);
       await prisma.user.update({
         where: { email },
-        data: { isEmailVerified: true },
+        data: { onboardingStatus: from },
       });
 
       expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
 
-      expect((await passwordLogin(email)).status).toBe(200);
-      expect((await refresh(first.refreshToken)).status).toBe(201);
-      expect((await authed(first.jwt)).status).toBe(200);
+      expect((await account(email)).onboardingStatus).toBe(to);
+    },
+  );
+
+  it('neither links nor verifies the account when Google reports the email unverified', async () => {
+    const email = nextEmail();
+    const attacker = await register(email);
+
+    const res = await googleSignIn(email, `g-${email}`, false);
+
+    expect(res.status).toBe(401);
+    const stored = await account(email);
+    expect(stored.googleId).toBeNull();
+    expect(stored.isEmailVerified).toBe(false);
+    expect((await refresh(attacker.refreshToken)).status).toBe(201);
+  });
+
+  it('keeps the password and other sessions of an already verified account', async () => {
+    const email = nextEmail();
+    const first = await register(email);
+    await prisma.user.update({
+      where: { email },
+      data: { isEmailVerified: true },
     });
-  },
-);
+
+    expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+    expect((await passwordLogin(email)).status).toBe(200);
+    expect((await refresh(first.refreshToken)).status).toBe(201);
+    expect((await authed(first.jwt)).status).toBe(200);
+  });
+});

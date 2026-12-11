@@ -3,7 +3,16 @@ import type { DeviceToken, DevicePlatform, Prisma } from '@prisma/client';
 // ==================== Repository Interface ====================
 export interface IDeviceTokenRepository {
   // Find a device token by its unique token string
-  findUniqueByToken(token: string): Promise<DeviceToken | null>;
+  findUniqueByToken(
+    token: string,
+    tx?: Prisma.TransactionClient,
+  ): Promise<DeviceToken | null>;
+
+  lockUserForLiveSession(
+    userId: string,
+    sessionId: string,
+    tx: Prisma.TransactionClient,
+  ): Promise<void>;
 
   // Find the first non-deleted device token owned by a user with a given token
   findFirstByUserAndTokenNotDeleted(
@@ -55,6 +64,7 @@ export interface IDeviceTokenRepository {
   updateByToken(
     token: string,
     data: Prisma.DeviceTokenUncheckedUpdateInput,
+    tx?: Prisma.TransactionClient,
   ): Promise<DeviceToken>;
 
   // Update a device token by id

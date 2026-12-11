@@ -289,7 +289,6 @@ describe('OAuthService', () => {
         'google-owner',
         {
           verifiedEmail: 'test@example.com',
-          replacementPasswordHash: 'replacement-hash',
         },
       );
       expect(tokenService.createTokenPair).toHaveBeenCalled();
@@ -366,7 +365,6 @@ describe('OAuthService', () => {
             : authRepository.linkAppleAccountIfUnset,
         ).toHaveBeenCalledWith(unlinkedUser.id, `${provider}-new`, {
           verifiedEmail: 'test@example.com',
-          replacementPasswordHash: 'replacement-hash',
         });
         expect(authRepository.updateUserWithRelations).not.toHaveBeenCalled();
         expect(tokenService.createTokenPair).not.toHaveBeenCalled();
@@ -496,6 +494,27 @@ describe('OAuthService', () => {
     );
 
     it.each(['google', 'apple'] as const)(
+      'links %s to an already verified account without hashing a replacement password',
+      async (provider) => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
+          ...unlinkedUser,
+          isEmailVerified: true,
+        });
+
+        await verifiedProviderLogin(provider);
+
+        expect(passwordService.hashPassword).not.toHaveBeenCalled();
+        expect(
+          provider === 'google'
+            ? authRepository.linkGoogleAccountIfUnset
+            : authRepository.linkAppleAccountIfUnset,
+        ).toHaveBeenCalledWith(unlinkedUser.id, `${provider}-new`, {
+          verifiedEmail: 'test@example.com',
+        });
+      },
+    );
+
+    it.each(['google', 'apple'] as const)(
       'hands the %s link a fresh random password hash to replace an unverified registrant password',
       async (provider) => {
         authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
@@ -573,7 +592,6 @@ describe('OAuthService', () => {
         'apple-new',
         {
           verifiedEmail: 'test@example.com',
-          replacementPasswordHash: 'replacement-hash',
         },
       );
       expect(authRepository.linkGoogleAccountIfUnset).not.toHaveBeenCalled();
@@ -619,7 +637,6 @@ describe('OAuthService', () => {
         'google-owner',
         {
           verifiedEmail: 'mixed.case@example.com',
-          replacementPasswordHash: 'replacement-hash',
         },
       );
       expect(authRepository.createUser).not.toHaveBeenCalled();

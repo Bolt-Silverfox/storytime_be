@@ -8,6 +8,7 @@ import {
   ActivityLog,
   SupportTicket,
 } from '@prisma/client';
+import { lockUserForLiveSession } from '@/prisma/live-session';
 import { PrismaService } from '@/prisma/prisma.service';
 import { retireAvatarIfUnreferenced } from '@/avatar/retire-avatar';
 import {
@@ -95,6 +96,20 @@ export class PrismaUserRepository implements IUserRepository {
     return this.prisma.user.update({
       where: { id },
       data: data as Prisma.UserUpdateInput,
+    });
+  }
+
+  async setPinUnderLiveSession(
+    userId: string,
+    sessionId: string,
+    pinHash: string,
+  ): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      await lockUserForLiveSession(tx, userId, sessionId);
+      await tx.user.updateMany({
+        where: { id: userId, isDeleted: false },
+        data: { pinHash, onboardingStatus: 'pin_setup' },
+      });
     });
   }
 

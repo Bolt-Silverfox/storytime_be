@@ -173,15 +173,18 @@ export class OAuthService {
   }
 
   private async linkVerifiedProvider(
-    existing: Pick<User, 'id' | 'googleId' | 'appleId'>,
+    existing: Pick<User, 'id' | 'googleId' | 'appleId' | 'isEmailVerified'>,
     verifiedEmail: string,
     googleId: string | undefined,
     appleId: string | undefined,
   ): Promise<UserWithProfileAndAvatar | null> {
-    const linkAs = async (): Promise<VerifiedEmailLink> => ({
-      verifiedEmail,
-      replacementPasswordHash: await this.unguessablePasswordHash(),
-    });
+    const linkAs = async (): Promise<VerifiedEmailLink> =>
+      existing.isEmailVerified
+        ? { verifiedEmail }
+        : {
+            verifiedEmail,
+            replacementPasswordHash: await this.unguessablePasswordHash(),
+          };
     const linked =
       googleId && existing.googleId === null
         ? await this.linkUnlessTaken(async () =>

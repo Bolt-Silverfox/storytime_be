@@ -133,6 +133,11 @@ export interface IUserRepository {
       onboardingStatus: string;
     }>,
   ): Promise<User>;
+  setPinUnderLiveSession(
+    userId: string,
+    sessionId: string,
+    pinHash: string,
+  ): Promise<void>;
   updateActiveUserSimple(
     id: string,
     data: Partial<{

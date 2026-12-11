@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   accountIdsWithEmail,
@@ -16,6 +16,7 @@ import type {
   UserIP,
 } from '@prisma/client';
 import { OnboardingStatus, Prisma } from '@prisma/client';
+import { lockUserForLiveSession } from '../../prisma/live-session';
 import { isTokenExpired } from '../services/token-expiry';
 import { TokenType } from '../dto/auth.dto';
 import {
@@ -28,8 +29,14 @@ import {
   TokenWithUser,
   UserLinkedAccountInfo,
   ProviderLinkAuthority,
-  ProviderLinkSessionRevokedError,
 } from './auth.repository.interface';
+
+const ONBOARDING_AFTER_RECLAIM: Record<OnboardingStatus, OnboardingStatus> = {
+  [OnboardingStatus.account_created]: OnboardingStatus.email_verified,
+  [OnboardingStatus.email_verified]: OnboardingStatus.email_verified,
+  [OnboardingStatus.profile_setup]: OnboardingStatus.profile_setup,
+  [OnboardingStatus.pin_setup]: OnboardingStatus.profile_setup,
+};
 
 @Injectable()
 export class PrismaAuthRepository implements IAuthRepository {
@@ -262,11 +269,16 @@ export class PrismaAuthRepository implements IAuthRepository {
     if ('sessionId' in authority) {
       return this.prisma.$transaction(
         async (tx) => {
-          await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
-          const live = await tx.session.count({
-            where: { id: authority.sessionId, userId, isDeleted: false },
-          });
-          if (live === 0) throw new ProviderLinkSessionRevokedError();
+          const caller = await lockUserForLiveSession(
+            tx,
+            userId,
+            authority.sessionId,
+          );
+          if (!caller.isEmailVerified) {
+            throw new ForbiddenException(
+              'Verify your email before linking a sign-in provider',
+            );
+          }
           return tx.user.updateMany({ where, data: subject });
         },
         { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
@@ -275,8 +287,10 @@ export class PrismaAuthRepository implements IAuthRepository {
     const verified = authority;
     return this.prisma.$transaction(
       async (tx) => {
-        const [owner] = await tx.$queryRaw<{ isEmailVerified: boolean }[]>`
-          SELECT "isEmailVerified" FROM users
+        const [owner] = await tx.$queryRaw<
+          { isEmailVerified: boolean; onboardingStatus: OnboardingStatus }[]
+        >`
+          SELECT "isEmailVerified", "onboardingStatus" FROM users
           WHERE id = ${userId} AND lower(email) = lower(${verified.verifiedEmail})
           FOR UPDATE`;
         if (!owner) return { count: 0 };
@@ -285,6 +299,9 @@ export class PrismaAuthRepository implements IAuthRepository {
             where,
             data: { ...subject, isEmailVerified: true },
           });
+        }
+        if (verified.replacementPasswordHash === undefined) {
+          return { count: 0 };
         }
         const linked = await tx.user.updateMany({
           where,
@@ -295,16 +312,48 @@ export class PrismaAuthRepository implements IAuthRepository {
             passwordHash: verified.replacementPasswordHash,
             hasLocalPassword: false,
             pinHash: null,
+            onboardingStatus: ONBOARDING_AFTER_RECLAIM[owner.onboardingStatus],
           },
         });
         if (linked.count === 1) {
-          await tx.session.deleteMany({ where: { userId } });
-          await tx.deviceToken.deleteMany({ where: { userId } });
+          await this.revokeRegistrantFootholds(tx, userId);
         }
         return linked;
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
     );
+  }
+
+  private async revokeRegistrantFootholds(
+    tx: Prisma.TransactionClient,
+    userId: string,
+  ): Promise<void> {
+    await tx.session.deleteMany({ where: { userId } });
+    await tx.deviceToken.deleteMany({ where: { userId } });
+    const voices = await tx.voice.findMany({
+      where: { userId },
+      select: { id: true },
+    });
+    const voiceIds = voices.map(({ id }) => id);
+    if (voiceIds.length > 0) {
+      await tx.user.updateMany({
+        where: { id: userId, preferredVoiceId: { in: voiceIds } },
+        data: { preferredVoiceId: null },
+      });
+      await tx.kid.updateMany({
+        where: { parentId: userId, preferredVoiceId: { in: voiceIds } },
+        data: { preferredVoiceId: null },
+      });
+      await tx.userUsage.updateMany({
+        where: { userId, selectedSecondVoiceId: { in: voiceIds } },
+        data: { selectedSecondVoiceId: null },
+      });
+      await tx.voice.updateMany({
+        where: { id: { in: voiceIds }, isDeleted: false },
+        data: { isDeleted: true, deletedAt: new Date() },
+      });
+    }
+    await tx.userUpload.deleteMany({ where: { userId } });
   }
 
   // ==================== Session Operations ====================
@@ -576,6 +625,9 @@ export class PrismaAuthRepository implements IAuthRepository {
     return this.prisma.$transaction(
       async (prisma) => {
         const tx: IAuthRepositoryTransaction = {
+          lockUserForLiveSession: async (userId, sessionId) => {
+            await lockUserForLiveSession(prisma, userId, sessionId);
+          },
           consumeToken: async (id, expectedEmail) => {
             const [owner] = await prisma.$queryRaw<{ email: string }[]>`
             SELECT users.email FROM users JOIN tokens ON tokens."userId" = users.id

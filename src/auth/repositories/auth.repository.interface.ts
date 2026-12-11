@@ -53,12 +53,10 @@ export type LinkableProviderField = 'googleId' | 'appleId';
 // ==================== Repository Interface ====================
 export interface VerifiedEmailLink {
   verifiedEmail: string;
-  replacementPasswordHash: string;
+  replacementPasswordHash?: string;
 }
 
 export type ProviderLinkAuthority = VerifiedEmailLink | { sessionId: string };
-
-export class ProviderLinkSessionRevokedError extends Error {}
 
 export interface IAuthRepository {
   // User operations
@@ -225,6 +223,7 @@ export interface IAuthRepository {
 }
 
 export interface IAuthRepositoryTransaction {
+  lockUserForLiveSession(userId: string, sessionId: string): Promise<void>;
   consumeToken(id: string, expectedEmail?: string): Promise<boolean>;
   updateUser(id: string, data: { passwordHash: string }): Promise<User>;
   markEmailVerified(userId: string): Promise<void>;
