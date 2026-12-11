@@ -64,6 +64,16 @@ describe('PrismaAvatarRepository.replaceAndAssignUserAvatar', () => {
     expect(r.displacedPublicId).toBe('old');
   });
 
+  it('locks an admin caller and another target in id order before checking the session', async () => {
+    const { repo, calls } = build('old');
+    await repo.replaceAndAssignUserAvatar('u2', 'n', data, caller);
+    expect(calls[0]).toMatch(
+      /FROM users WHERE id IN \(\?, \?\) ORDER BY id FOR UPDATE/,
+    );
+    expect(calls[1]).toMatch(/FROM users.*FOR UPDATE/);
+    expect(calls[2]).toBe('session');
+  });
+
   it.each([
     ['no existing row', undefined],
     ['an existing row without an asset', null],

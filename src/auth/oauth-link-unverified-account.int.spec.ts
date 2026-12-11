@@ -1,6 +1,8 @@
+import * as bcrypt from 'bcryptjs';
 import { randomBytes } from 'crypto';
 import {
   INestApplication,
+  NotFoundException,
   UnauthorizedException,
   ValidationPipe,
 } from '@nestjs/common';
@@ -63,6 +65,10 @@ import { ElevenLabsTTSProvider } from '@/voice/providers/eleven-labs-tts.provide
 import { PrismaVoiceRepository } from '@/voice/repositories/prisma-voice.repository';
 import { VoiceLibraryService } from '@/voice/services/voice-library.service';
 import { VoiceResponseMapper } from '@/voice/services/voice-response.mapper';
+import { PrismaVoiceUserRepository } from '@/voice/repositories/prisma-user.repository';
+import { PrismaUserUsageRepository } from '@/voice/repositories/prisma-user-usage.repository';
+import { PrismaKidRepository } from '@/kid/repositories/prisma-kid.repository';
+import { JobEventType } from '@/notification/services/job-events.service';
 
 jest.mock('google-auth-library', () => ({
   OAuth2Client: jest.fn(),
@@ -165,7 +171,10 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
 
   const bearer = (jwt: string) => ({ Authorization: `Bearer ${jwt}` });
 
-  const openJobStream = async (jwt: string): Promise<JobStream> => {
+  const openJobStream = async (
+    jwt: string,
+    path = '/api/v1/events/jobs',
+  ): Promise<JobStream> => {
     const server = app.getHttpServer() as Server;
     if (!server.listening) {
       await new Promise<void>((resolve) =>
@@ -178,7 +187,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
         {
           host: '127.0.0.1',
           port,
-          path: '/api/v1/events/jobs',
+          path,
           headers: bearer(jwt),
         },
         (res) => {
@@ -212,7 +221,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
   };
 
   const waitUntilBlockedBy = async (holderPid: number) => {
-    const deadline = performance.now() + 5_000;
+    const deadline = performance.now() + 2_000;
     while (performance.now() < deadline) {
       const [{ waiting }] = await prisma.$queryRaw<{ waiting: bigint }[]>`
         SELECT count(*) AS waiting FROM pg_stat_activity
@@ -223,7 +232,11 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     throw new Error('the request never waited on the held user row');
   };
 
-  const racingTakeover = async <T>(userId: string, send: () => Promise<T>) => {
+  const racingTakeover = async <T>(
+    userId: string,
+    send: () => Promise<T>,
+    retiredVoiceIds: string[] = [],
+  ) => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
     let locked!: (pid: number) => void;
@@ -240,10 +253,32 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
           data: { isEmailVerified: true },
         });
         await tx.session.deleteMany({ where: { userId } });
+        if (retiredVoiceIds.length > 0) {
+          await tx.kid.updateMany({
+            where: {
+              parentId: userId,
+              preferredVoiceId: { in: retiredVoiceIds },
+            },
+            data: { preferredVoiceId: null },
+          });
+          await tx.userUsage.updateMany({
+            where: { userId, selectedSecondVoiceId: { in: retiredVoiceIds } },
+            data: { selectedSecondVoiceId: null },
+          });
+          await tx.voice.updateMany({
+            where: { id: { in: retiredVoiceIds } },
+            data: { isDeleted: true, deletedAt: new Date() },
+          });
+        }
       },
       { timeout: 15_000 },
     );
-    const holderPid = await rowLocked;
+    const holderPid = await Promise.race([
+      rowLocked,
+      takeover.then(() => {
+        throw new Error('the takeover finished without locking the user row');
+      }),
+    ]);
     const outcome = send().then(
       (value) => value,
       (error: unknown) => error,
@@ -392,6 +427,9 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       await app?.close();
       await prisma?.user.deleteMany({
         where: { email: { endsWith: domain } },
+      });
+      await prisma?.avatar.deleteMany({
+        where: { publicId: { startsWith: `avatars/${run}-` } },
       });
     } finally {
       await prisma?.$disconnect();
@@ -653,6 +691,98 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     });
   });
 
+  it('refuses to set a PIN for a user soft-deleted under a live session', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    const { id } = await account(email);
+    await prisma.user.update({ where: { id }, data: { isDeleted: true } });
+    const users = new PrismaUserRepository(prisma as unknown as PrismaService);
+
+    await expect(
+      users.setPinUnderLiveSession(id, sessionOf(session.jwt), 'hash'),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(
+      (await prisma.user.findUniqueOrThrow({ where: { id } })).pinHash,
+    ).toBeNull();
+  });
+
+  describe('a voice selection racing the takeover that retires the voice', () => {
+    const asPrisma = () => prisma as unknown as PrismaService;
+    const registrantVoice = async () => {
+      const email = nextEmail();
+      await register(email);
+      const { id } = await account(email);
+      const voice = await prisma.voice.create({
+        data: { userId: id, name: 'eve', type: 'uploaded', url: 'u' },
+      });
+      return { id, voiceId: voice.id };
+    };
+
+    it('lets the takeover retire the voice instead of deadlocking on the user preference', async () => {
+      const { id, voiceId } = await registrantVoice();
+
+      const outcome = await racingTakeover(
+        id,
+        () =>
+          new PrismaVoiceUserRepository(
+            asPrisma(),
+          ).updatePreferredVoiceWithInclude(id, voiceId),
+        [voiceId],
+      );
+
+      expect(outcome).toBeNull();
+      expect(
+        (await prisma.user.findUniqueOrThrow({ where: { id } }))
+          .preferredVoiceId,
+      ).toBeNull();
+    });
+
+    it('lets the takeover retire the voice instead of deadlocking on a kid preference', async () => {
+      const { id, voiceId } = await registrantVoice();
+      const kid = await prisma.kid.create({
+        data: { parentId: id, name: 'Kid' },
+      });
+
+      const outcome = await racingTakeover(
+        id,
+        () =>
+          new PrismaKidRepository(asPrisma()).update(kid.id, {
+            preferredVoiceId: voiceId,
+          }),
+        [voiceId],
+      );
+
+      expect(outcome).toBeInstanceOf(NotFoundException);
+      expect(
+        (await prisma.kid.findUniqueOrThrow({ where: { id: kid.id } }))
+          .preferredVoiceId,
+      ).toBeNull();
+    });
+
+    it('lets the takeover retire the voice instead of deadlocking on the second voice', async () => {
+      const { id, voiceId } = await registrantVoice();
+      await prisma.userUsage.create({
+        data: { userId: id, currentMonth: '2026-12' },
+      });
+
+      const outcome = await racingTakeover(
+        id,
+        () =>
+          new PrismaUserUsageRepository(asPrisma()).lockSecondVoiceIfNull(
+            id,
+            voiceId,
+          ),
+        [voiceId],
+      );
+
+      expect(outcome).toEqual({ count: 0 });
+      expect(
+        (await prisma.userUsage.findUniqueOrThrow({ where: { userId: id } }))
+          .selectedSecondVoiceId,
+      ).toBeNull();
+    });
+  });
+
   it('releases the clone, the file and the reservation when the owner takes over mid voice upload', async () => {
     const email = nextEmail();
     const session = await register(email);
@@ -739,29 +869,67 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     },
   );
 
-  it('ends the registrant job event stream once the owner takes over', async () => {
-    const email = nextEmail();
-    const registrant = await register(email);
-    const { id } = await account(email);
-    const before = `job-before-${run}-${seq}`;
-    const after = `job-after-${run}-${seq}`;
-    const stream = await openJobStream(registrant.jwt);
-    try {
-      expect(stream.status).toBe(200);
-      jobEvents.emitProgress(before, id, 'story', 10);
-      expect(await eventually(() => stream.received().includes(before))).toBe(
-        true,
+  it.each([
+    ['all job events', () => '/api/v1/events/jobs'],
+    ['one job', (job: string) => `/api/v1/events/jobs/${job}`],
+  ])(
+    'sends the registrant %s stream an error event and ends it once the owner takes over',
+    async (_stream, pathFor) => {
+      const email = nextEmail();
+      const registrant = await register(email);
+      const { id } = await account(email);
+      const job = `job-${run}-${seq}`;
+      const after = `after-${run}-${seq}`;
+      const stream = await openJobStream(registrant.jwt, pathFor(job));
+      try {
+        expect(stream.status).toBe(200);
+        jobEvents.emitProgress(job, id, 'story', 10, 'before');
+        expect(
+          await eventually(() => stream.received().includes('before')),
+        ).toBe(true);
+
+        expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+        jobEvents.emitProgress(job, id, 'story', 50, after);
+
+        expect(await within(2_000, stream.ended)).toBe(true);
+        expect(stream.received()).not.toContain(after);
+        expect(stream.received()).toMatch(
+          /event: error\nid: \d+\ndata: Session has been revoked\n\n$/,
+        );
+      } finally {
+        stream.close();
+      }
+    },
+  );
+
+  it.each([JobEventType.COMPLETED, JobEventType.FAILED])(
+    'ends a live single-job stream after delivering its %s event',
+    async (type) => {
+      const email = nextEmail();
+      const session = await register(email);
+      const { id } = await account(email);
+      const job = `job-${run}-${seq}`;
+      const stream = await openJobStream(
+        session.jwt,
+        `/api/v1/events/jobs/${job}`,
       );
+      try {
+        jobEvents.emit({
+          type,
+          jobId: job,
+          userId: id,
+          jobType: 'story',
+          timestamp: new Date(),
+        });
 
-      expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
-      jobEvents.emitProgress(after, id, 'story', 50);
-
-      expect(await within(2_000, stream.ended)).toBe(true);
-      expect(stream.received()).not.toContain(after);
-    } finally {
-      stream.close();
-    }
-  });
+        expect(await within(2_000, stream.ended)).toBe(true);
+        expect(stream.received()).toContain(`\\"type\\":\\"${type}\\"`);
+        expect(stream.received()).not.toContain('event: error');
+      } finally {
+        stream.close();
+      }
+    },
+  );
 
   it.each([
     [
@@ -780,13 +948,24 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
           .set(bearer(jwt))
           .send({ token: `fcm-live-${run}-${seq}`, platform: 'android' }),
     ],
-  ] as const)('still %s under a live session', async (_action, send) => {
+  ] as const)('still %s under a live session', async (action, send) => {
     const email = nextEmail();
     const session = await register(email);
 
     const res = await send(session.jwt);
 
     expect([200, 201]).toContain(res.status);
+    if (action === 'changes the password') {
+      const { passwordHash } = await account(email);
+      expect(await bcrypt.compare('N3w#Owner1', passwordHash)).toBe(true);
+    } else {
+      const { id } = await account(email);
+      expect(
+        await prisma.deviceToken.count({
+          where: { userId: id, token: `fcm-live-${run}-${seq}` },
+        }),
+      ).toBe(1);
+    }
   });
 
   it('still sets a PIN under a live session at the PIN step', async () => {
