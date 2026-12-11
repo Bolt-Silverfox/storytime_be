@@ -10,6 +10,7 @@ import { UserDto } from '../dto/auth.dto';
 import * as crypto from 'crypto';
 import { AUTH_REPOSITORY, IAuthRepository } from '../repositories';
 import { ResetCodeVersion, resetCodeDigest } from './reset-code-digest';
+import { SessionRevokedError } from '../../prisma/live-session';
 
 const REFRESH_TOKEN_EXPIRES_IN_DAYS = 7;
 
@@ -41,16 +42,29 @@ export class TokenService {
   /**
    * Create a new session and generate JWT + refresh token pair
    */
-  async createTokenPair(user: UserDto): Promise<TokenPair> {
+  async createTokenPair(
+    user: UserDto,
+    expectedPasswordHash?: string,
+  ): Promise<TokenPair> {
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + REFRESH_TOKEN_EXPIRES_IN_DAYS);
     const refreshToken = this.generateRefreshToken();
 
-    const session = await this.authRepository.createSession({
+    const data = {
       userId: user.id,
       token: this.hashToken(refreshToken),
       expiresAt,
-    });
+    };
+    const session =
+      expectedPasswordHash === undefined
+        ? await this.authRepository.createSession(data)
+        : await this.authRepository.createSessionIfPasswordUnchanged(
+            data,
+            expectedPasswordHash,
+          );
+    if (!session) {
+      throw new SessionRevokedError();
+    }
 
     // Every new Session is a successful login (password, OAuth, registration
     // auto-sign-in); refresh reuses a session and never gets here.

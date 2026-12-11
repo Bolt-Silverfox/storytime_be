@@ -133,6 +133,10 @@ export interface IAuthRepository {
     token: string;
     expiresAt: Date;
   }): Promise<Session>;
+  createSessionIfPasswordUnchanged(
+    data: { userId: string; token: string; expiresAt: Date },
+    passwordHash: string,
+  ): Promise<Session | null>;
   /**
    * Stamp User.lastLoginAt = now for an active (not suspended / deleted) user.
    * Callers treat this as best-effort.

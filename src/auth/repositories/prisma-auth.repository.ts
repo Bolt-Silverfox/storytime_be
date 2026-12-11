@@ -366,6 +366,21 @@ export class PrismaAuthRepository implements IAuthRepository {
     return this.prisma.session.create({ data });
   }
 
+  async createSessionIfPasswordUnchanged(
+    data: { userId: string; token: string; expiresAt: Date },
+    passwordHash: string,
+  ): Promise<Session | null> {
+    return this.prisma.$transaction(
+      async (tx) => {
+        const [user] = await tx.$queryRaw<{ passwordHash: string }[]>`
+          SELECT "passwordHash" FROM users WHERE id = ${data.userId} FOR UPDATE`;
+        if (user?.passwordHash !== passwordHash) return null;
+        return tx.session.create({ data });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
+  }
+
   async recordLastLogin(userId: string): Promise<void> {
     // updateMany so a missing / suspended / deleted user is a silent no-op, not a throw.
     await this.prisma.user.updateMany({
