@@ -6,6 +6,8 @@ import {
   UnauthorizedException,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import { Cache } from 'cache-manager';
 import { TokenService } from './token.service';
 import { PasswordService } from './password.service';
 import { OAuth2Client } from 'google-auth-library';
@@ -23,6 +25,7 @@ import {
   VerifiedEmailLink,
 } from '../repositories';
 import { errorKind } from '@/shared/utils/error-kind';
+import { CACHE_KEYS } from '@/shared/constants/cache-keys.constants';
 
 const isUniqueViolation = (error: unknown) =>
   error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -48,6 +51,7 @@ export class OAuthService {
     private readonly tokenService: TokenService,
     private readonly passwordService: PasswordService,
     private readonly configService: ConfigService,
+    @Inject(CACHE_MANAGER) private readonly cacheManager: Cache,
   ) {
     const clientId = this.configService.get<string>('GOOGLE_CLIENT_ID');
     if (clientId) {
@@ -203,7 +207,12 @@ export class OAuthService {
               ),
             )
           : false;
-    if (linked) return this.authRepository.findUserByIdWithProfile(existing.id);
+    if (linked) {
+      if (!existing.isEmailVerified) {
+        await this.cacheManager.del(CACHE_KEYS.USER_KIDS(existing.id));
+      }
+      return this.authRepository.findUserByIdWithProfile(existing.id);
+    }
     const holder = await this.findUserByProviderSubject(googleId, appleId);
     return holder?.id === existing.id ? holder : null;
   }

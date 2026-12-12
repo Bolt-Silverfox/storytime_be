@@ -1,5 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException, Logger } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { JwtService } from '@nestjs/jwt';
@@ -88,6 +89,7 @@ describe('lastLoginAt recording across login paths', () => {
           useValue: { sign: jest.fn().mockReturnValue('jwt') },
         },
         { provide: EventEmitter2, useValue: { emit: jest.fn() } },
+        { provide: CACHE_MANAGER, useValue: { del: jest.fn() } },
         {
           provide: ConfigService,
           useValue: {
