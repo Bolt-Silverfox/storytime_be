@@ -19,6 +19,7 @@ import { makeUser } from '@/shared/testing/prisma-fixtures';
 import { NotificationPreferenceService } from '@/notification/services/notification-preference.service';
 import { OAuth2Client } from 'google-auth-library';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { ConfigService } from '@nestjs/config';
 import { Prisma, Role } from '@prisma/client';
 
@@ -110,6 +111,7 @@ describe('OAuthService', () => {
         { provide: PasswordService, useValue: mockPasswordService },
         { provide: ConfigService, useValue: mockConfigService },
         { provide: CACHE_MANAGER, useValue: { del: jest.fn() } },
+        { provide: EventEmitter2, useValue: { emit: jest.fn() } },
         {
           provide: NotificationPreferenceService,
           useValue: mockNotificationPreferenceService,

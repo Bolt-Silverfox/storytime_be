@@ -7,6 +7,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Cache } from 'cache-manager';
 import { TokenService } from './token.service';
 import { PasswordService } from './password.service';
@@ -27,6 +28,7 @@ import {
 } from '../repositories';
 import { errorKind } from '@/shared/utils/error-kind';
 import { CACHE_KEYS } from '@/shared/constants/cache-keys.constants';
+import { AppEvents } from '@/shared/events';
 
 const isUniqueViolation = (error: unknown) =>
   error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -53,6 +55,7 @@ export class OAuthService {
     private readonly passwordService: PasswordService,
     private readonly configService: ConfigService,
     @Inject(CACHE_MANAGER) private readonly cacheManager: Cache,
+    private readonly eventEmitter: EventEmitter2,
   ) {
     const clientId = this.configService.get<string>('GOOGLE_CLIENT_ID');
     if (clientId) {
@@ -214,6 +217,12 @@ export class OAuthService {
           this.cacheManager.del(CACHE_KEYS.USER_KIDS(parentId)),
         ),
       );
+      if (linked.retiredVoiceIds?.length) {
+        this.eventEmitter.emit(AppEvents.USER_VOICES_RETIRED, {
+          userId: existing.id,
+          voiceIds: linked.retiredVoiceIds,
+        });
+      }
       return this.authRepository.findUserByIdWithProfile(existing.id);
     }
     const holder = await this.findUserByProviderSubject(googleId, appleId);

@@ -726,6 +726,7 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
         ).resolves.toEqual({
           count: 1,
           parentsWithClearedKidVoices: [],
+          retiredVoiceIds: [],
         });
 
         expect(await account()).toEqual({
@@ -817,7 +818,11 @@ d('PrismaAuthRepository reset tokens (scratch DB)', () => {
       });
       await expect(
         link(own('rt-owner'), `rt-owner@${domain}`),
-      ).resolves.toEqual({ count: 1, parentsWithClearedKidVoices: [] });
+      ).resolves.toEqual({
+        count: 1,
+        parentsWithClearedKidVoices: [],
+        retiredVoiceIds: [],
+      });
       expect(
         await prisma.user.findUniqueOrThrow({
           where: { id: own('rt-owner') },

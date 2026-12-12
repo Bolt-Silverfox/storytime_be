@@ -8,11 +8,12 @@ import {
 } from '@nestjs/common';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { ConfigService } from '@nestjs/config';
-import { EventEmitter2 } from '@nestjs/event-emitter';
+import { EventEmitter2, EventEmitterModule } from '@nestjs/event-emitter';
 import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
 import { PrismaClient } from '@prisma/client';
 import { createCache } from 'cache-manager';
+import { v2 as cloudinary } from 'cloudinary';
 import appleSigninAuth from 'apple-signin-auth';
 import { OAuth2Client } from 'google-auth-library';
 import { Server } from 'http';
@@ -70,6 +71,7 @@ import { PrismaUserUsageRepository } from '@/voice/repositories/prisma-user-usag
 import { PrismaKidRepository } from '@/kid/repositories/prisma-kid.repository';
 import { KidService } from '@/kid/kid.service';
 import { VoiceService } from '@/voice/voice.service';
+import { VoiceRetirementListener } from '@/voice/listeners/voice-retirement.listener';
 
 jest.mock('google-auth-library', () => ({
   OAuth2Client: jest.fn(),
@@ -116,6 +118,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     uploadImage: jest.fn(),
     uploadFile: jest.fn(),
     deleteImage: jest.fn(),
+    releaseRecorded: jest.fn(),
   };
   const elevenLabs = { addVoice: jest.fn(), deleteVoice: jest.fn() };
   let voiceLibrary: VoiceLibraryService;
@@ -250,7 +253,21 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       JWT_SECRET: `int-secret-${run}`,
     };
 
+    voiceLibrary = new VoiceLibraryService(
+      new PrismaVoiceRepository(prisma as unknown as PrismaService),
+      { get: () => undefined } as unknown as ConfigService,
+      {} as HttpService,
+      elevenLabs as unknown as ElevenLabsTTSProvider,
+      new VoiceResponseMapper(),
+      {} as CircuitBreakerService,
+      {
+        isPremiumUser: () => Promise.resolve(true),
+      } as unknown as SubscriptionService,
+      uploads as unknown as UploadService,
+    );
+
     const moduleRef = await Test.createTestingModule({
+      imports: [EventEmitterModule.forRoot()],
       controllers: [
         AuthController,
         DeviceController,
@@ -302,8 +319,9 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
             prisma as unknown as PrismaService,
           ),
         },
-        { provide: EventEmitter2, useValue: new EventEmitter2() },
         { provide: CACHE_MANAGER, useValue: cache },
+        { provide: VoiceLibraryService, useValue: voiceLibrary },
+        VoiceRetirementListener,
         {
           provide: ConfigService,
           useValue: { get: (k: string) => config[k] },
@@ -332,19 +350,6 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     app.useGlobalInterceptors(new SuccessResponseInterceptor());
     app.useGlobalFilters(new HttpExceptionFilter());
     await app.init();
-
-    voiceLibrary = new VoiceLibraryService(
-      new PrismaVoiceRepository(prisma as unknown as PrismaService),
-      { get: () => undefined } as unknown as ConfigService,
-      {} as HttpService,
-      elevenLabs as unknown as ElevenLabsTTSProvider,
-      new VoiceResponseMapper(),
-      {} as CircuitBreakerService,
-      {
-        isPremiumUser: () => Promise.resolve(true),
-      } as unknown as SubscriptionService,
-      uploads as unknown as UploadService,
-    );
   });
 
   beforeEach(() => {
@@ -362,6 +367,14 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       }),
     );
     uploads.deleteImage.mockReset().mockResolvedValue(undefined);
+    uploads.releaseRecorded
+      .mockReset()
+      .mockImplementation((publicId: string, userId: string) =>
+        new UploadService(prisma as unknown as PrismaService).releaseRecorded(
+          publicId,
+          userId,
+        ),
+      );
     elevenLabs.addVoice
       .mockReset()
       .mockImplementation(() => Promise.resolve(`el-${run}-${seq}`));
@@ -891,6 +904,98 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     expect((await refresh(attacker.refreshToken)).status).toBe(201);
   });
 
+  const registrantWithUploadedVoice = async () => {
+    const email = nextEmail();
+    await register(email);
+    const { id } = await account(email);
+    const publicId = `voices/${run}-retired-${seq}`;
+    const cloneId = `el-${run}-retired-${seq}`;
+    await prisma.voice.create({
+      data: {
+        userId: id,
+        name: 'eve',
+        type: 'uploaded',
+        url: `https://cdn.test/${publicId}.mp3`,
+        publicId,
+        elevenLabsVoiceId: cloneId,
+      },
+    });
+    await prisma.userUpload.create({
+      data: { userId: id, publicId, resourceType: 'video', bytes: 10 },
+    });
+    return { email, publicId, cloneId };
+  };
+
+  const CLEANUP_WAIT_LIMIT_MS = 5000;
+  const eventually = async (check: () => Promise<boolean>) => {
+    const deadline = Date.now() + CLEANUP_WAIT_LIMIT_MS;
+    while (!(await check())) {
+      if (Date.now() > deadline) {
+        throw new Error(
+          `the retired voice cleanup did not finish within ${CLEANUP_WAIT_LIMIT_MS}ms`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+
+  const ledgerRows = (publicId: string) =>
+    prisma.userUpload.count({ where: { publicId } });
+
+  it("deletes the registrant's voice sample and clone after the takeover commits", async () => {
+    const { email, publicId, cloneId } = await registrantWithUploadedVoice();
+    const destroy = jest
+      .spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'ok' });
+    try {
+      expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+      await eventually(async () => (await ledgerRows(publicId)) === 0);
+      await eventually(() =>
+        Promise.resolve(elevenLabs.deleteVoice.mock.calls.length > 0),
+      );
+      expect(destroy).toHaveBeenCalledWith(publicId, {
+        resource_type: 'video',
+      });
+      expect(elevenLabs.deleteVoice).toHaveBeenCalledWith(cloneId);
+    } finally {
+      destroy.mockRestore();
+    }
+  });
+
+  it("keeps the sample's ledger row when its delete fails after the takeover", async () => {
+    const { email, publicId } = await registrantWithUploadedVoice();
+    const destroy = jest
+      .spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'error' });
+    try {
+      expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+      await eventually(() => Promise.resolve(destroy.mock.calls.length > 0));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(await ledgerRows(publicId)).toBe(1);
+    } finally {
+      destroy.mockRestore();
+    }
+  });
+
+  it('completes the takeover without waiting for the voice cleanup', async () => {
+    const { email, publicId } = await registrantWithUploadedVoice();
+    const destroy = jest
+      .spyOn(cloudinary.uploader, 'destroy')
+      .mockReturnValue(new Promise(() => undefined));
+    try {
+      expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+      expect(await ledgerRows(publicId)).toBe(1);
+      expect(
+        await prisma.voice.findFirstOrThrow({ where: { publicId } }),
+      ).toMatchObject({ isDeleted: true });
+    } finally {
+      destroy.mockRestore();
+    }
+  });
+
   it("retires the registrant's cloned voices and uploads when the owner takes over", async () => {
     const email = nextEmail();
     await register(email);
@@ -913,6 +1018,9 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       },
     });
     await prisma.userUpload.create({ data: { userId: id, bytes: 10 } });
+    await prisma.userUpload.create({
+      data: { userId: id, publicId: `avatars/${run}-kept-${seq}`, bytes: 10 },
+    });
 
     expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
 

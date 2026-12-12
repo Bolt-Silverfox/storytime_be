@@ -24,6 +24,8 @@ export const AppEvents = {
   KID_CREATED: 'kid.created',
   KID_DELETED: 'kid.deleted',
 
+  USER_VOICES_RETIRED: 'user.voices_retired',
+
   // Story lifecycle events
   STORY_CREATED: 'story.created',
   STORY_COMPLETED: 'story.completed',
@@ -99,6 +101,11 @@ export interface KidDeletedEvent {
   kidId: string;
   parentId: string;
   deletedAt: Date;
+}
+
+export interface UserVoicesRetiredEvent {
+  userId: string;
+  voiceIds: string[];
 }
 
 // Story Events
@@ -268,6 +275,7 @@ export interface AppEventPayloads {
   [AppEvents.USER_PASSWORD_CHANGED]: UserPasswordChangedEvent;
   [AppEvents.KID_CREATED]: KidCreatedEvent;
   [AppEvents.KID_DELETED]: KidDeletedEvent;
+  [AppEvents.USER_VOICES_RETIRED]: UserVoicesRetiredEvent;
   [AppEvents.STORY_CREATED]: StoryCreatedEvent;
   [AppEvents.STORY_COMPLETED]: StoryCompletedEvent;
   [AppEvents.STORY_PROGRESS_UPDATED]: StoryProgressUpdatedEvent;
