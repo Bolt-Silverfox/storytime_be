@@ -228,6 +228,7 @@ export interface IAuthRepository {
 }
 
 export interface IAuthRepositoryTransaction {
+  lockUserForLiveSession(userId: string, sessionId: string): Promise<void>;
   consumeToken(id: string, expectedEmail?: string): Promise<boolean>;
   updateUser(id: string, data: { passwordHash: string }): Promise<User>;
   markEmailVerified(userId: string): Promise<void>;

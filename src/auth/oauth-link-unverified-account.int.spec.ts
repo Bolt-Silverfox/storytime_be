@@ -1,5 +1,10 @@
+import * as bcrypt from 'bcryptjs';
 import { randomBytes } from 'crypto';
-import { INestApplication, ValidationPipe } from '@nestjs/common';
+import {
+  INestApplication,
+  NotFoundException,
+  ValidationPipe,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { JwtService } from '@nestjs/jwt';
@@ -30,6 +35,20 @@ import { applyApiPrefix } from '@/shared/config/api-prefix';
 import { HttpExceptionFilter } from '@/shared/filters/http-exception.filter';
 import { AuthThrottleGuard } from '@/shared/guards/auth-throttle.guard';
 import { SuccessResponseInterceptor } from '@/shared/interceptors/success-response.interceptor';
+import { DeviceController } from '@/notification/device.controller';
+import { NotificationService } from '@/notification/notification.service';
+import {
+  DEVICE_TOKEN_REPOSITORY,
+  PrismaDeviceTokenRepository,
+} from '@/notification/repositories';
+import { DeviceTokenService } from '@/notification/services/device-token.service';
+import { AccessControlService } from '@/shared/access/access-control.service';
+import { UploadService } from '@/upload/upload.service';
+import { USER_REPOSITORY, PrismaUserRepository } from '@/user/repositories';
+import { UserDataExportService } from '@/user/services/user-data-export.service';
+import { UserPinService } from '@/user/services/user-pin.service';
+import { UserController } from '@/user/user.controller';
+import { UserService } from '@/user/user.service';
 
 jest.mock('google-auth-library', () => ({
   OAuth2Client: jest.fn(),
@@ -63,6 +82,11 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
   const verifyGoogle = jest.fn();
   const sendVerification = jest.fn();
   const verifyApple = appleSigninAuth.verifyIdToken as jest.Mock;
+  const uploads = {
+    uploadImage: jest.fn(),
+    uploadFile: jest.fn(),
+    deleteImage: jest.fn(),
+  };
 
   const http = () => request(app.getHttpServer() as Server);
   const nextEmail = () => `victim${(seq += 1)}@${domain}`;
@@ -173,7 +197,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     };
 
     const moduleRef = await Test.createTestingModule({
-      controllers: [AuthController],
+      controllers: [AuthController, DeviceController, UserController],
       providers: [
         AuthService,
         OAuthService,
@@ -193,6 +217,25 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
         },
         { provide: PrismaService, useValue: prisma },
         { provide: RedisService, useValue: { client: {} } },
+        DeviceTokenService,
+        {
+          provide: DEVICE_TOKEN_REPOSITORY,
+          useValue: new PrismaDeviceTokenRepository(
+            prisma as unknown as PrismaService,
+          ),
+        },
+        { provide: NotificationService, useValue: {} },
+        UserService,
+        {
+          provide: USER_REPOSITORY,
+          useValue: new PrismaUserRepository(
+            prisma as unknown as PrismaService,
+          ),
+        },
+        { provide: UserPinService, useValue: {} },
+        { provide: UploadService, useValue: uploads },
+        { provide: UserDataExportService, useValue: {} },
+        AccessControlService,
         { provide: EventEmitter2, useValue: new EventEmitter2() },
         {
           provide: ConfigService,
@@ -365,6 +408,68 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       expect(res).toMatchObject({ status: 401 });
       expect((await account(email)).googleId).toBeNull();
     });
+
+    it('cannot change the password after the takeover revoked its session', async () => {
+      const { email, id, session } = await registrant();
+      const before = (await account(email)).passwordHash;
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/auth/change-password')
+          .set(bearer(session.jwt))
+          .send({ oldPassword: attackerPassword, newPassword: 'N3w#Attacker' }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect((await account(email)).passwordHash).toBe(before);
+    });
+
+    it('cannot register a push device after the takeover revoked its session', async () => {
+      const { id, session } = await registrant();
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/devices/register')
+          .set(bearer(session.jwt))
+          .send({ token: `fcm-late-${run}-${seq}`, platform: 'android' }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect(await prisma.deviceToken.count({ where: { userId: id } })).toBe(0);
+    });
+
+    it('cannot set a PIN after the takeover revoked its session', async () => {
+      const { email, id, session } = await registrant();
+      await prisma.user.update({
+        where: { id },
+        data: { onboardingStatus: 'profile_setup' },
+      });
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/user/me/pin')
+          .set(bearer(session.jwt))
+          .send({ pin: '123456' }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect((await account(email)).pinHash).toBeNull();
+    });
+  });
+
+  it('refuses to set a PIN for a user soft-deleted under a live session', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    const { id } = await account(email);
+    await prisma.user.update({ where: { id }, data: { isDeleted: true } });
+    const users = new PrismaUserRepository(prisma as unknown as PrismaService);
+
+    await expect(
+      users.setPinUnderLiveSession(id, sessionOf(session.jwt), 'hash'),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(
+      (await prisma.user.findUniqueOrThrow({ where: { id } })).pinHash,
+    ).toBeNull();
   });
 
   it.each([
@@ -384,6 +489,60 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       ).rejects.toBeInstanceOf(SessionRevokedError);
     },
   );
+
+  it.each([
+    [
+      'changes the password',
+      (jwt: string) =>
+        http()
+          .post('/api/v1/auth/change-password')
+          .set(bearer(jwt))
+          .send({ oldPassword: attackerPassword, newPassword: 'N3w#Owner1' }),
+    ],
+    [
+      'registers a push device',
+      (jwt: string) =>
+        http()
+          .post('/api/v1/devices/register')
+          .set(bearer(jwt))
+          .send({ token: `fcm-live-${run}-${seq}`, platform: 'android' }),
+    ],
+  ] as const)('still %s under a live session', async (action, send) => {
+    const email = nextEmail();
+    const session = await register(email);
+
+    const res = await send(session.jwt);
+
+    expect([200, 201]).toContain(res.status);
+    if (action === 'changes the password') {
+      const { passwordHash } = await account(email);
+      expect(await bcrypt.compare('N3w#Owner1', passwordHash)).toBe(true);
+    } else {
+      const { id } = await account(email);
+      expect(
+        await prisma.deviceToken.count({
+          where: { userId: id, token: `fcm-live-${run}-${seq}` },
+        }),
+      ).toBe(1);
+    }
+  });
+
+  it('still sets a PIN under a live session at the PIN step', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    await prisma.user.update({
+      where: { email },
+      data: { onboardingStatus: 'profile_setup' },
+    });
+
+    const res = await http()
+      .post('/api/v1/user/me/pin')
+      .set(bearer(session.jwt))
+      .send({ pin: '123456' });
+
+    expect([200, 201]).toContain(res.status);
+    expect((await account(email)).pinHash).not.toBeNull();
+  });
 
   it('refuses a verified-email link to an unverified account that carries no replacement password', async () => {
     const email = nextEmail();

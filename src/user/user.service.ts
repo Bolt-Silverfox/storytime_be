@@ -463,7 +463,7 @@ export class UserService {
     return this.userRepository.createAndAssignAvatar(userId, url, publicId);
   }
 
-  async setPin(userId: string, pin: string) {
+  async setPin(userId: string, sessionId: string, pin: string) {
     if (!/^\d{6}$/.test(pin))
       throw new BadRequestException('PIN must be exactly 6 digits');
 
@@ -478,10 +478,7 @@ export class UserService {
 
     const hash = await hashPin(pin);
 
-    await this.userRepository.updateActiveUserSimple(userId, {
-      pinHash: hash,
-      onboardingStatus: 'pin_setup',
-    });
+    await this.userRepository.setPinUnderLiveSession(userId, sessionId, hash);
 
     return { success: true, message: 'PIN set successfully' };
   }
