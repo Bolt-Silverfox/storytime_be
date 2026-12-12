@@ -44,6 +44,7 @@ describe('OAuthService', () => {
   let service: OAuthService;
   let authRepository: jest.Mocked<IAuthRepository>;
   let tokenService: jest.Mocked<TokenService>;
+  let passwordService: { hashPassword: jest.Mock };
   let googleClient: { verifyIdToken: jest.Mock };
 
   const mockUser: UserWithProfileAndAvatar = {
@@ -79,7 +80,7 @@ describe('OAuthService', () => {
     };
 
     const mockPasswordService = {
-      hashPassword: jest.fn(),
+      hashPassword: jest.fn().mockResolvedValue('replacement-hash'),
     };
 
     const mockNotificationPreferenceService = {
@@ -117,6 +118,7 @@ describe('OAuthService', () => {
     service = module.get<OAuthService>(OAuthService);
     authRepository = module.get(AUTH_REPOSITORY);
     tokenService = module.get(TokenService);
+    passwordService = module.get(PasswordService);
   });
 
   const unlinkedUser = { ...mockUser, googleId: null, appleId: null };
@@ -285,7 +287,9 @@ describe('OAuthService', () => {
       expect(authRepository.linkGoogleAccountIfUnset).toHaveBeenCalledWith(
         mockUser.id,
         'google-owner',
-        { verifiedEmail: 'test@example.com' },
+        {
+          verifiedEmail: 'test@example.com',
+        },
       );
       expect(tokenService.createTokenPair).toHaveBeenCalled();
     });
@@ -383,6 +387,7 @@ describe('OAuthService', () => {
             : authRepository.linkAppleAccountIfUnset,
         ).toHaveBeenCalledWith(unlinkedUser.id, `${provider}-new`, {
           verifiedEmail: 'test@example.com',
+          replacementPasswordHash: 'replacement-hash',
         });
         expect(authRepository.updateUserWithRelations).not.toHaveBeenCalled();
         expect(authRepository.findUserByIdWithProfile).toHaveBeenCalledWith(
@@ -488,6 +493,92 @@ describe('OAuthService', () => {
       },
     );
 
+    it.each(['google', 'apple'] as const)(
+      'links %s to an already verified account without hashing a replacement password',
+      async (provider) => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
+          ...unlinkedUser,
+          isEmailVerified: true,
+        });
+
+        await verifiedProviderLogin(provider);
+
+        expect(passwordService.hashPassword).not.toHaveBeenCalled();
+        expect(
+          provider === 'google'
+            ? authRepository.linkGoogleAccountIfUnset
+            : authRepository.linkAppleAccountIfUnset,
+        ).toHaveBeenCalledWith(unlinkedUser.id, `${provider}-new`, {
+          verifiedEmail: 'test@example.com',
+        });
+      },
+    );
+
+    it.each(['google', 'apple'] as const)(
+      'hands the %s link a fresh random password hash to replace an unverified registrant password',
+      async (provider) => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
+          ...unlinkedUser,
+          isEmailVerified: false,
+        });
+
+        await verifiedProviderLogin(provider);
+
+        const [secret] = passwordService.hashPassword.mock.calls[0];
+        expect(secret).toMatch(/^[0-9a-f]{32}$/);
+        expect(
+          provider === 'google'
+            ? authRepository.linkGoogleAccountIfUnset
+            : authRepository.linkAppleAccountIfUnset,
+        ).toHaveBeenCalledWith(unlinkedUser.id, `${provider}-new`, {
+          verifiedEmail: 'test@example.com',
+          replacementPasswordHash: 'replacement-hash',
+        });
+      },
+    );
+
+    it('refuses to link an existing account when the web google redirect reports the email unverified', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
+        ...unlinkedUser,
+        isEmailVerified: false,
+      });
+
+      await expect(
+        service.handleGoogleOAuthPayload({
+          providerId: 'google-new',
+          email: 'test@example.com',
+          emailVerified: false,
+          provider: 'google',
+        }),
+      ).rejects.toEqual(linkRefused);
+
+      expect(authRepository.linkGoogleAccountIfUnset).not.toHaveBeenCalled();
+      expect(tokenService.createTokenPair).not.toHaveBeenCalled();
+    });
+
+    it('hands the web google redirect link a replacement password hash too', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
+        ...unlinkedUser,
+        isEmailVerified: false,
+      });
+
+      await service.handleGoogleOAuthPayload({
+        providerId: 'google-new',
+        email: 'test@example.com',
+        emailVerified: true,
+        provider: 'google',
+      });
+
+      expect(authRepository.linkGoogleAccountIfUnset).toHaveBeenCalledWith(
+        unlinkedUser.id,
+        'google-new',
+        {
+          verifiedEmail: 'test@example.com',
+          replacementPasswordHash: 'replacement-hash',
+        },
+      );
+    });
+
     it('links Apple to an account that has only a Google link', async () => {
       authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
         ...mockUser,
@@ -499,7 +590,9 @@ describe('OAuthService', () => {
       expect(authRepository.linkAppleAccountIfUnset).toHaveBeenCalledWith(
         mockUser.id,
         'apple-new',
-        { verifiedEmail: 'test@example.com' },
+        {
+          verifiedEmail: 'test@example.com',
+        },
       );
       expect(authRepository.linkGoogleAccountIfUnset).not.toHaveBeenCalled();
       expect(tokenService.createTokenPair).toHaveBeenCalled();
@@ -542,10 +635,39 @@ describe('OAuthService', () => {
       expect(authRepository.linkGoogleAccountIfUnset).toHaveBeenCalledWith(
         stored.id,
         'google-owner',
-        { verifiedEmail: 'mixed.case@example.com' },
+        {
+          verifiedEmail: 'mixed.case@example.com',
+        },
       );
       expect(authRepository.createUser).not.toHaveBeenCalled();
     });
+  });
+
+  it('refuses an unverified account found by subject even if the avatar write returns it verified', async () => {
+    googleClient.verifyIdToken.mockResolvedValue({
+      getPayload: () => ({
+        sub: 'google-123',
+        email: 'test@example.com',
+        email_verified: true,
+        picture: 'https://example.com/new.png',
+      }),
+    });
+    authRepository.findUserByGoogleId.mockResolvedValue({
+      ...mockUser,
+      isEmailVerified: false,
+    });
+    authRepository.findAvatarByUrl.mockResolvedValue({
+      id: 'avatar-new',
+    } as Awaited<ReturnType<IAuthRepository['findAvatarByUrl']>>);
+    authRepository.updateUserWithRelations.mockResolvedValue({
+      ...mockUser,
+      isEmailVerified: true,
+    });
+
+    await expect(service.loginWithGoogleIdToken('valid-token')).rejects.toThrow(
+      BadRequestException,
+    );
+    expect(tokenService.createTokenPair).not.toHaveBeenCalled();
   });
 
   describe('first-time sign-in without a verified provider email', () => {

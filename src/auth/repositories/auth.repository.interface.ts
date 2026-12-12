@@ -51,6 +51,13 @@ export interface UserLinkedAccountInfo extends UserLinkedProviderFields {
 export type LinkableProviderField = 'googleId' | 'appleId';
 
 // ==================== Repository Interface ====================
+export interface VerifiedEmailLink {
+  verifiedEmail: string;
+  replacementPasswordHash?: string;
+}
+
+export type ProviderLinkAuthority = VerifiedEmailLink | { sessionId: string };
+
 export interface IAuthRepository {
   // User operations
   findUserByEmail(email: string): Promise<User | null>;
@@ -71,6 +78,7 @@ export interface IAuthRepository {
     name: string;
     email: string;
     passwordHash: string;
+    hasLocalPassword?: boolean;
     role: string;
     onboardingStatus?: string;
     googleId?: string | null;
@@ -112,12 +120,12 @@ export interface IAuthRepository {
   linkGoogleAccountIfUnset(
     userId: string,
     googleId: string,
-    options?: { verifiedEmail?: string },
+    authority: ProviderLinkAuthority,
   ): Promise<{ count: number }>;
   linkAppleAccountIfUnset(
     userId: string,
     appleId: string,
-    options?: { verifiedEmail?: string },
+    authority: ProviderLinkAuthority,
   ): Promise<{ count: number }>;
 
   // Session operations
@@ -126,6 +134,10 @@ export interface IAuthRepository {
     token: string;
     expiresAt: Date;
   }): Promise<Session>;
+  createSessionIfPasswordUnchanged(
+    data: { userId: string; token: string; expiresAt: Date },
+    passwordHash: string,
+  ): Promise<Session | null>;
   /**
    * Stamp User.lastLoginAt = now for an active (not suspended / deleted) user.
    * Callers treat this as best-effort.

@@ -29,6 +29,13 @@ export interface OptionalAuthRequest extends Request {
   authUserData?: JwtPayload;
 }
 
+export const requireSessionId = (auth: JwtPayload): string => {
+  if (!auth.authSessionId) {
+    throw new UnauthorizedException('Invalid token');
+  }
+  return auth.authSessionId;
+};
+
 @Injectable()
 export class AuthSessionGuard implements CanActivate {
   private readonly logger = new Logger(AuthSessionGuard.name);

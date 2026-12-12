@@ -83,6 +83,7 @@ steps:
     environment:
       <<: [*corepack_env, *db_env]
       NODE_OPTIONS: --max-old-space-size=2048
+      OAUTH_LINK_SCRATCH_DATABASE_URL: postgresql://postgres:postgres@postgres:5432/storytime_test?connection_limit=5
     commands:
       - *pnpm
       - cp ci/woodpecker/ci.env .env

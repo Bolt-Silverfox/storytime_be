@@ -71,6 +71,7 @@ export class OnboardingService {
         email: data.email,
         passwordHash: hashedPassword,
         role: role.toString(),
+        hasLocalPassword: true,
         onboardingStatus: OnboardingStatus.account_created,
       });
     } catch (error) {
@@ -115,7 +116,10 @@ export class OnboardingService {
     });
     this.eventEmitter.emit('admin.sse.stats', { trigger: 'user_created' });
 
-    const tokenData = await this.tokenService.createTokenPair(user);
+    const tokenData = await this.tokenService.createTokenPair(
+      user,
+      hashedPassword,
+    );
 
     return {
       user: new UserDto({ ...user, numberOfKids: 0 }),
