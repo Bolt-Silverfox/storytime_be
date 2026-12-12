@@ -232,6 +232,37 @@ describeDb('voice references racing a voice delete (real Postgres)', () => {
     expect(await userPreference()).toBeNull();
   });
 
+  it("lets an account takeover retire a premium owner's voice while the owner deletes it", async () => {
+    await raw.userUsage.update({
+      where: { userId },
+      data: { selectedSecondVoiceId: voiceId },
+    });
+    let deletion: Promise<boolean> | undefined;
+
+    await raw.$transaction(async (tx) => {
+      const [{ pid }] = await tx.$queryRaw<
+        { pid: number }[]
+      >`SELECT pg_backend_pid() AS pid`;
+      await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
+      await tx.userUsage.updateMany({
+        where: { userId, selectedSecondVoiceId: voiceId },
+        data: { selectedSecondVoiceId: null },
+      });
+      deletion = voices.softDeleteOwnedIfUnreferenced(voiceId, userId, {
+        releaseOwnersFreeTierLock: true,
+      });
+      await untilBlockedByOrSettled(pid, deletion);
+      await tx.voice.updateMany({
+        where: { id: voiceId, isDeleted: false },
+        data: { isDeleted: true, deletedAt: new Date() },
+      });
+    });
+
+    expect(await deletion).toBe(false);
+    expect(await isDeleted(voiceId)).toBe(true);
+    expect(await freeTierLock()).toBeNull();
+  });
+
   it('never leaves a reference pointing at a deleted voice under concurrent writes and deletes', async () => {
     for (let round = 0; round < 5; round++) {
       const id = await newVoice();
