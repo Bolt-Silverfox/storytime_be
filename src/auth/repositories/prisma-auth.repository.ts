@@ -19,6 +19,7 @@ import { OnboardingStatus, Prisma } from '@prisma/client';
 import { lockUserForLiveSession } from '../../prisma/live-session';
 import { isTokenExpired } from '../services/token-expiry';
 import { TokenType } from '../dto/auth.dto';
+import { VoiceSourceType } from '@/voice/dto/voice.dto';
 import {
   IAuthRepository,
   IAuthRepositoryTransaction,
@@ -320,10 +321,7 @@ export class PrismaAuthRepository implements IAuthRepository {
         if (linked.count !== 1) return linked;
         return {
           count: linked.count,
-          parentsWithClearedKidVoices: await this.revokeRegistrantFootholds(
-            tx,
-            userId,
-          ),
+          ...(await this.revokeRegistrantFootholds(tx, userId)),
         };
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
@@ -333,12 +331,15 @@ export class PrismaAuthRepository implements IAuthRepository {
   private async revokeRegistrantFootholds(
     tx: Prisma.TransactionClient,
     userId: string,
-  ): Promise<string[]> {
+  ): Promise<{
+    parentsWithClearedKidVoices: string[];
+    retiredVoiceIds: string[];
+  }> {
     await tx.session.deleteMany({ where: { userId } });
     await tx.deviceToken.deleteMany({ where: { userId } });
     const voices = await tx.voice.findMany({
       where: { userId },
-      select: { id: true },
+      select: { id: true, type: true, isDeleted: true, publicId: true },
     });
     const voiceIds = voices.map(({ id }) => id);
     let kidsWithRetiredVoices: { parentId: string }[] = [];
@@ -364,8 +365,26 @@ export class PrismaAuthRepository implements IAuthRepository {
         data: { isDeleted: true, deletedAt: new Date() },
       });
     }
-    await tx.userUpload.deleteMany({ where: { userId } });
-    return [...new Set(kidsWithRetiredVoices.map(({ parentId }) => parentId))];
+    const samplePublicIds = voices.flatMap(({ publicId }) =>
+      publicId ? [publicId] : [],
+    );
+    await tx.userUpload.deleteMany({
+      where: {
+        userId,
+        OR: [{ publicId: null }, { publicId: { notIn: samplePublicIds } }],
+      },
+    });
+    return {
+      parentsWithClearedKidVoices: [
+        ...new Set(kidsWithRetiredVoices.map(({ parentId }) => parentId)),
+      ],
+      retiredVoiceIds: voices
+        .filter(
+          ({ type, isDeleted }) =>
+            !isDeleted && type === (VoiceSourceType.UPLOADED as string),
+        )
+        .map(({ id }) => id),
+    };
   }
 
   // ==================== Session Operations ====================

@@ -61,6 +61,7 @@ export type ProviderLinkAuthority = VerifiedEmailLink | { sessionId: string };
 export interface ProviderLinkResult {
   count: number;
   parentsWithClearedKidVoices?: string[];
+  retiredVoiceIds?: string[];
 }
 
 export interface IAuthRepository {

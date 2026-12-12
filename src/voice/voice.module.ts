@@ -45,6 +45,7 @@ import {
   PARAGRAPH_AUDIO_CACHE_REPOSITORY,
   PrismaParagraphAudioCacheRepository,
 } from './repositories';
+import { VoiceRetirementListener } from './listeners/voice-retirement.listener';
 
 @Module({
   imports: [
@@ -65,6 +66,7 @@ import {
     VoiceCatalogService,
     VoicePreferenceService,
     VoiceLibraryService,
+    VoiceRetirementListener,
     VoiceUsageService,
     VoiceIdResolverService,
     TextToSpeechService,
