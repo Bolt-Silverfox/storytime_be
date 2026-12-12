@@ -43,6 +43,36 @@ describe('VoicePreferenceService.setPreferredVoice', () => {
     );
   });
 
+  it("does not set another account's voice as the preference", async () => {
+    voiceRepository.findFirstByIdNotDeleted.mockResolvedValue({
+      ...voice,
+      userId: 'user-2',
+    });
+    userRepository.updatePreferredVoiceWithInclude.mockClear();
+
+    await expect(
+      service.setPreferredVoice('user-1', { voiceId: 'voice-1' }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(
+      userRepository.updatePreferredVoiceWithInclude,
+    ).not.toHaveBeenCalled();
+  });
+
+  it('sets a system voice found by id as the preference', async () => {
+    const system = { ...voice, userId: null, type: 'elevenlabs' };
+    voiceRepository.findFirstByIdNotDeleted.mockResolvedValue(system);
+    userRepository.updatePreferredVoiceWithInclude.mockResolvedValue({
+      id: 'user-1',
+      preferredVoice: system,
+    });
+
+    const result = await service.setPreferredVoice('user-1', {
+      voiceId: 'voice-1',
+    });
+
+    expect(result.id).toBe('voice-1');
+  });
+
   it('answers not found when the voice was deleted before the preference was written', async () => {
     userRepository.updatePreferredVoiceWithInclude.mockResolvedValue(null);
 
