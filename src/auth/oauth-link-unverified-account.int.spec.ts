@@ -1052,7 +1052,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
   };
 
   const CLEANUP_WAIT_LIMIT_MS = 5000;
-  const eventually = async (check: () => Promise<boolean>) => {
+  const untilCleanupDone = async (check: () => Promise<boolean>) => {
     const deadline = Date.now() + CLEANUP_WAIT_LIMIT_MS;
     while (!(await check())) {
       if (Date.now() > deadline) {
@@ -1075,8 +1075,8 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     try {
       expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
 
-      await eventually(async () => (await ledgerRows(publicId)) === 0);
-      await eventually(() =>
+      await untilCleanupDone(async () => (await ledgerRows(publicId)) === 0);
+      await untilCleanupDone(() =>
         Promise.resolve(elevenLabs.deleteVoice.mock.calls.length > 0),
       );
       expect(destroy).toHaveBeenCalledWith(publicId, {
@@ -1109,7 +1109,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     try {
       await googleSignIn(email, `g-${email}`);
 
-      await eventually(async () => (await ledgerRows(publicId)) === 0);
+      await untilCleanupDone(async () => (await ledgerRows(publicId)) === 0);
     } finally {
       cacheDel.mockRestore();
       destroy.mockRestore();
@@ -1124,7 +1124,9 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     try {
       expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
 
-      await eventually(() => Promise.resolve(destroy.mock.calls.length > 0));
+      await untilCleanupDone(() =>
+        Promise.resolve(destroy.mock.calls.length > 0),
+      );
       await new Promise((resolve) => setImmediate(resolve));
       expect(await ledgerRows(publicId)).toBe(1);
     } finally {
