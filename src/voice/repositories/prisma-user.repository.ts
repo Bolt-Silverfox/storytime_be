@@ -4,7 +4,10 @@ import type {
   IVoiceUserRepository,
   UserWithPreferredVoice,
 } from './user.repository.interface';
-import { lockLiveVoiceForReference } from './voice-row-lock';
+import {
+  lockLiveVoiceForReference,
+  lockUserBeforeVoice,
+} from './voice-row-lock';
 
 @Injectable()
 export class PrismaVoiceUserRepository implements IVoiceUserRepository {
@@ -15,6 +18,7 @@ export class PrismaVoiceUserRepository implements IVoiceUserRepository {
     voiceId: string,
   ): Promise<UserWithPreferredVoice | null> {
     return this.prisma.$transaction(async (tx) => {
+      await lockUserBeforeVoice(tx, userId);
       if (!(await lockLiveVoiceForReference(tx, voiceId))) {
         return null;
       }

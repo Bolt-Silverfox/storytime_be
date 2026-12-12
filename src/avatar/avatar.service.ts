@@ -355,7 +355,8 @@ export class AvatarService {
   async uploadAndAssignUserAvatar(
     userId: string,
     file: Express.Multer.File,
-    owner?: UploadOwner,
+    owner: UploadOwner,
+    sessionId: string,
   ) {
     const user = await this.avatarRepository.findUserWithAvatar(userId);
 
@@ -369,7 +370,10 @@ export class AvatarService {
       file,
       owner,
       (name, data) =>
-        this.avatarRepository.replaceAndAssignUserAvatar(userId, name, data),
+        this.avatarRepository.replaceAndAssignUserAvatar(userId, name, data, {
+          userId: owner.userId,
+          sessionId,
+        }),
     );
     await this.releaseReplacedAvatar(replaced.previous, replaced);
     return this.withoutCredentials(replaced.user);
@@ -378,7 +382,8 @@ export class AvatarService {
   async uploadAndAssignKidAvatar(
     kidId: string,
     file: Express.Multer.File,
-    owner?: UploadOwner,
+    owner: UploadOwner,
+    sessionId: string,
   ) {
     const kid = await this.avatarRepository.findKidWithAvatar(kidId);
 
@@ -392,7 +397,10 @@ export class AvatarService {
       file,
       owner,
       (name, data) =>
-        this.avatarRepository.replaceAndAssignKidAvatar(kidId, name, data),
+        this.avatarRepository.replaceAndAssignKidAvatar(kidId, name, data, {
+          userId: owner.userId,
+          sessionId,
+        }),
     );
     await this.releaseReplacedAvatar(replaced.previous, replaced);
     return replaced.kid;

@@ -95,12 +95,26 @@ describeDb('retireAvatarIfUnreferenced (real Postgres)', () => {
   describe('replaceAndAssignUserAvatar', () => {
     const repo = new PrismaAvatarRepository(prisma as never);
     const pid = (name: string) => `${tag}_${name}`;
-    const replace = (userId: string, name: string, publicId: string) =>
-      repo.replaceAndAssignUserAvatar(userId, name, {
-        url: `${tag}_url_${n++}`,
-        publicId,
-        isSystemAvatar: false,
+    const replace = async (
+      userId: string,
+      name: string,
+      publicId: string,
+      callerId = userId,
+    ) => {
+      const session = await prisma.session.create({
+        data: {
+          userId: callerId,
+          token: `${tag}_session_${n++}`,
+          expiresAt: new Date(Date.now() + 60_000),
+        },
       });
+      return repo.replaceAndAssignUserAvatar(
+        userId,
+        name,
+        { url: `${tag}_url_${n++}`, publicId, isSystemAvatar: false },
+        { userId: callerId, sessionId: session.id },
+      );
+    };
 
     it('creates the row, assigns it and reports no displaced asset', async () => {
       const user = await makeUser();
@@ -126,8 +140,8 @@ describeDb('retireAvatarIfUnreferenced (real Postgres)', () => {
       const name = `${tag}_roll_${n++}`;
       const first = await replace(user.id, name, pid('p1'));
       await expect(
-        replace(`${tag}_missing`, name, pid('p2')),
-      ).rejects.toBeDefined();
+        replace(`${tag}_missing`, name, pid('p2'), user.id),
+      ).rejects.toMatchObject({ code: 'P2025' });
       const row = await prisma.avatar.findUnique({ where: { name } });
       expect(row?.publicId).toBe(pid('p1'));
       const reloaded = await prisma.user.findUnique({

@@ -7,6 +7,11 @@ export class SessionRevokedError extends UnauthorizedException {
   }
 }
 
+export interface LiveSessionRef {
+  userId: string;
+  sessionId: string;
+}
+
 export async function isSessionLive(
   client: Prisma.TransactionClient | PrismaClient,
   userId: string,

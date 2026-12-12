@@ -235,6 +235,7 @@ export class UserController {
     if (!file) {
       throw new BadRequestException('No file provided');
     }
+    const sessionId = requireSessionId(req.authUserData);
     const uploadResult = await this.uploadService.uploadImage(
       file,
       'avatars',
@@ -244,6 +245,7 @@ export class UserController {
     try {
       assigned = await this.userService.createAndAssignAvatar(
         req.authUserData.userId,
+        sessionId,
         uploadResult.secure_url,
         uploadResult.public_id,
       );
