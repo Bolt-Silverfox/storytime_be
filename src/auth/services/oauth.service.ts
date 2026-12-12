@@ -212,17 +212,17 @@ export class OAuthService {
             )
           : null;
     if (linked) {
-      await Promise.all(
-        (linked.parentsWithClearedKidVoices ?? []).map((parentId) =>
-          this.cacheManager.del(CACHE_KEYS.USER_KIDS(parentId)),
-        ),
-      );
       if (linked.retiredVoiceIds?.length) {
         this.eventEmitter.emit(AppEvents.USER_VOICES_RETIRED, {
           userId: existing.id,
           voiceIds: linked.retiredVoiceIds,
         });
       }
+      await Promise.all(
+        (linked.parentsWithClearedKidVoices ?? []).map((parentId) =>
+          this.cacheManager.del(CACHE_KEYS.USER_KIDS(parentId)),
+        ),
+      );
       return this.authRepository.findUserByIdWithProfile(existing.id);
     }
     const holder = await this.findUserByProviderSubject(googleId, appleId);

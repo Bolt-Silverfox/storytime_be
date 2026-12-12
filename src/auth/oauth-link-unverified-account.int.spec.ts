@@ -963,6 +963,34 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     }
   });
 
+  it('still deletes the retired voice sample when the kid list cache cannot be cleared', async () => {
+    const { email, publicId } = await registrantWithUploadedVoice();
+    const { id } = await account(email);
+    await prisma.kid.create({
+      data: {
+        parentId: id,
+        name: 'Kid',
+        preferredVoiceId: (
+          await prisma.voice.findFirstOrThrow({ where: { publicId } })
+        ).id,
+      },
+    });
+    const destroy = jest
+      .spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'ok' });
+    const cacheDel = jest
+      .spyOn(cache, 'del')
+      .mockRejectedValue(new Error('cache unavailable'));
+    try {
+      await googleSignIn(email, `g-${email}`);
+
+      await eventually(async () => (await ledgerRows(publicId)) === 0);
+    } finally {
+      cacheDel.mockRestore();
+      destroy.mockRestore();
+    }
+  });
+
   it("keeps the sample's ledger row when its delete fails after the takeover", async () => {
     const { email, publicId } = await registrantWithUploadedVoice();
     const destroy = jest
