@@ -61,6 +61,7 @@ export class VoicePreferenceService {
 
     const result =
       voice &&
+      (voice.userId === null || voice.userId === userId) &&
       (await this.userRepository.updatePreferredVoiceWithInclude(
         userId,
         voice.id,
