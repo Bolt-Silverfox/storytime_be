@@ -78,6 +78,7 @@ export interface IAuthRepository {
     name: string;
     email: string;
     passwordHash: string;
+    hasLocalPassword?: boolean;
     role: string;
     onboardingStatus?: string;
     googleId?: string | null;

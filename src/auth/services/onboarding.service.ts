@@ -71,6 +71,7 @@ export class OnboardingService {
         email: data.email,
         passwordHash: hashedPassword,
         role: role.toString(),
+        hasLocalPassword: true,
         onboardingStatus: OnboardingStatus.account_created,
       });
     } catch (error) {
