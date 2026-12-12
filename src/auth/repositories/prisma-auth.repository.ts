@@ -338,15 +338,15 @@ export class PrismaAuthRepository implements IAuthRepository {
     const voiceIds = voices.map(({ id }) => id);
     if (voiceIds.length > 0) {
       await tx.user.updateMany({
-        where: { id: userId, preferredVoiceId: { in: voiceIds } },
+        where: { preferredVoiceId: { in: voiceIds } },
         data: { preferredVoiceId: null },
       });
       await tx.kid.updateMany({
-        where: { parentId: userId, preferredVoiceId: { in: voiceIds } },
+        where: { preferredVoiceId: { in: voiceIds } },
         data: { preferredVoiceId: null },
       });
       await tx.userUsage.updateMany({
-        where: { userId, selectedSecondVoiceId: { in: voiceIds } },
+        where: { selectedSecondVoiceId: { in: voiceIds } },
         data: { selectedSecondVoiceId: null },
       });
       await tx.voice.updateMany({
