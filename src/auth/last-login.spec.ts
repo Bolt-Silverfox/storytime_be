@@ -50,6 +50,7 @@ describe('lastLoginAt recording across login paths', () => {
     createUser: jest.fn(),
     countKidsByParentId: jest.fn(),
     createSession: jest.fn(),
+    createSessionIfPasswordUnchanged: jest.fn(),
     findSessionByToken: jest.fn(),
     recordLastLogin: jest.fn(),
   };
@@ -65,6 +66,9 @@ describe('lastLoginAt recording across login paths', () => {
     jest.resetAllMocks();
     jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     repo.createSession.mockResolvedValue(makeSession({ id: 'sess-1' }));
+    repo.createSessionIfPasswordUnchanged.mockResolvedValue(
+      makeSession({ id: 'sess-1' }),
+    );
     repo.recordLastLogin.mockResolvedValue(undefined);
     repo.countKidsByParentId.mockResolvedValue(0);
     googleClient = { verifyIdToken: jest.fn() };
