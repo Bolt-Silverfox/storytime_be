@@ -6,6 +6,8 @@ import {
   UnauthorizedException,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import { Cache } from 'cache-manager';
 import { TokenService } from './token.service';
 import { PasswordService } from './password.service';
 import { OAuth2Client } from 'google-auth-library';
@@ -19,10 +21,12 @@ import {
   AUTH_REPOSITORY,
   EmailAlreadyRegisteredError,
   IAuthRepository,
+  ProviderLinkResult,
   UserWithProfileAndAvatar,
   VerifiedEmailLink,
 } from '../repositories';
 import { errorKind } from '@/shared/utils/error-kind';
+import { CACHE_KEYS } from '@/shared/constants/cache-keys.constants';
 
 const isUniqueViolation = (error: unknown) =>
   error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -48,6 +52,7 @@ export class OAuthService {
     private readonly tokenService: TokenService,
     private readonly passwordService: PasswordService,
     private readonly configService: ConfigService,
+    @Inject(CACHE_MANAGER) private readonly cacheManager: Cache,
   ) {
     const clientId = this.configService.get<string>('GOOGLE_CLIENT_ID');
     if (clientId) {
@@ -202,8 +207,15 @@ export class OAuthService {
                 await linkAs(),
               ),
             )
-          : false;
-    if (linked) return this.authRepository.findUserByIdWithProfile(existing.id);
+          : null;
+    if (linked) {
+      await Promise.all(
+        (linked.parentsWithClearedKidVoices ?? []).map((parentId) =>
+          this.cacheManager.del(CACHE_KEYS.USER_KIDS(parentId)),
+        ),
+      );
+      return this.authRepository.findUserByIdWithProfile(existing.id);
+    }
     const holder = await this.findUserByProviderSubject(googleId, appleId);
     return holder?.id === existing.id ? holder : null;
   }
@@ -215,12 +227,13 @@ export class OAuthService {
   }
 
   private async linkUnlessTaken(
-    link: () => Promise<{ count: number }>,
-  ): Promise<boolean> {
+    link: () => Promise<ProviderLinkResult>,
+  ): Promise<ProviderLinkResult | null> {
     try {
-      return (await link()).count === 1;
+      const linked = await link();
+      return linked.count === 1 ? linked : null;
     } catch (error) {
-      if (isUniqueViolation(error)) return false;
+      if (isUniqueViolation(error)) return null;
       throw error;
     }
   }

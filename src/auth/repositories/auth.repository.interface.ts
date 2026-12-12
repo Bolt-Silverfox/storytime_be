@@ -58,6 +58,11 @@ export interface VerifiedEmailLink {
 
 export type ProviderLinkAuthority = VerifiedEmailLink | { sessionId: string };
 
+export interface ProviderLinkResult {
+  count: number;
+  parentsWithClearedKidVoices?: string[];
+}
+
 export interface IAuthRepository {
   // User operations
   findUserByEmail(email: string): Promise<User | null>;
@@ -121,12 +126,12 @@ export interface IAuthRepository {
     userId: string,
     googleId: string,
     authority: ProviderLinkAuthority,
-  ): Promise<{ count: number }>;
+  ): Promise<ProviderLinkResult>;
   linkAppleAccountIfUnset(
     userId: string,
     appleId: string,
     authority: ProviderLinkAuthority,
-  ): Promise<{ count: number }>;
+  ): Promise<ProviderLinkResult>;
 
   // Session operations
   createSession(data: {

@@ -29,6 +29,7 @@ import {
   TokenWithUser,
   UserLinkedAccountInfo,
   ProviderLinkAuthority,
+  ProviderLinkResult,
 } from './auth.repository.interface';
 
 const ONBOARDING_AFTER_RECLAIM: Record<OnboardingStatus, OnboardingStatus> = {
@@ -235,7 +236,7 @@ export class PrismaAuthRepository implements IAuthRepository {
     userId: string,
     googleId: string,
     authority: ProviderLinkAuthority,
-  ): Promise<{ count: number }> {
+  ): Promise<ProviderLinkResult> {
     return this.linkProviderIfUnset(
       userId,
       { googleId: null },
@@ -249,7 +250,7 @@ export class PrismaAuthRepository implements IAuthRepository {
     userId: string,
     appleId: string,
     authority: ProviderLinkAuthority,
-  ): Promise<{ count: number }> {
+  ): Promise<ProviderLinkResult> {
     return this.linkProviderIfUnset(
       userId,
       { appleId: null },
@@ -265,7 +266,7 @@ export class PrismaAuthRepository implements IAuthRepository {
     subject: { googleId: string } | { appleId: string },
     otherProviderCleared: { googleId: null } | { appleId: null },
     authority: ProviderLinkAuthority,
-  ): Promise<{ count: number }> {
+  ): Promise<ProviderLinkResult> {
     const where = { id: userId, isDeleted: false, ...unset };
     if ('sessionId' in authority) {
       return this.prisma.$transaction(
@@ -316,10 +317,14 @@ export class PrismaAuthRepository implements IAuthRepository {
             onboardingStatus: ONBOARDING_AFTER_RECLAIM[owner.onboardingStatus],
           },
         });
-        if (linked.count === 1) {
-          await this.revokeRegistrantFootholds(tx, userId);
-        }
-        return linked;
+        if (linked.count !== 1) return linked;
+        return {
+          count: linked.count,
+          parentsWithClearedKidVoices: await this.revokeRegistrantFootholds(
+            tx,
+            userId,
+          ),
+        };
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
     );
@@ -328,7 +333,7 @@ export class PrismaAuthRepository implements IAuthRepository {
   private async revokeRegistrantFootholds(
     tx: Prisma.TransactionClient,
     userId: string,
-  ): Promise<void> {
+  ): Promise<string[]> {
     await tx.session.deleteMany({ where: { userId } });
     await tx.deviceToken.deleteMany({ where: { userId } });
     const voices = await tx.voice.findMany({
@@ -336,17 +341,22 @@ export class PrismaAuthRepository implements IAuthRepository {
       select: { id: true },
     });
     const voiceIds = voices.map(({ id }) => id);
+    let kidsWithRetiredVoices: { parentId: string }[] = [];
     if (voiceIds.length > 0) {
       await tx.user.updateMany({
-        where: { id: userId, preferredVoiceId: { in: voiceIds } },
+        where: { preferredVoiceId: { in: voiceIds } },
         data: { preferredVoiceId: null },
       });
+      kidsWithRetiredVoices = await tx.kid.findMany({
+        where: { preferredVoiceId: { in: voiceIds } },
+        select: { parentId: true },
+      });
       await tx.kid.updateMany({
-        where: { parentId: userId, preferredVoiceId: { in: voiceIds } },
+        where: { preferredVoiceId: { in: voiceIds } },
         data: { preferredVoiceId: null },
       });
       await tx.userUsage.updateMany({
-        where: { userId, selectedSecondVoiceId: { in: voiceIds } },
+        where: { selectedSecondVoiceId: { in: voiceIds } },
         data: { selectedSecondVoiceId: null },
       });
       await tx.voice.updateMany({
@@ -355,6 +365,7 @@ export class PrismaAuthRepository implements IAuthRepository {
       });
     }
     await tx.userUpload.deleteMany({ where: { userId } });
+    return [...new Set(kidsWithRetiredVoices.map(({ parentId }) => parentId))];
   }
 
   // ==================== Session Operations ====================
