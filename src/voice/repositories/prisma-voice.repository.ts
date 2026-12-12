@@ -7,7 +7,7 @@ import { lockUserBeforeVoice, lockVoiceForDelete } from './voice-row-lock';
 import { VoiceSourceType } from '../dto/voice.dto';
 import { PENDING_VOICE_GRACE_MS } from '../voice.constants';
 
-const HIDE_PENDING_UPLOADS: Prisma.VoiceWhereInput = {
+export const HIDE_PENDING_UPLOADS: Prisma.VoiceWhereInput = {
   NOT: { type: 'uploaded', url: null },
 };
 

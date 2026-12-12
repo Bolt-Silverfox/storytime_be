@@ -11,6 +11,7 @@ import {
   lockLiveVoiceForReference,
   lockUserBeforeVoice,
 } from '@/voice/repositories/voice-row-lock';
+import { HIDE_PENDING_UPLOADS } from '@/voice/repositories/prisma-voice.repository';
 
 const kidRelationsBasic = {
   avatar: true,
@@ -166,8 +167,8 @@ export class PrismaKidRepository implements IKidRepository {
   }
 
   async findVoiceById(voiceId: string): Promise<Voice | null> {
-    return this.prisma.voice.findUnique({
-      where: { id: voiceId, isDeleted: false },
+    return this.prisma.voice.findFirst({
+      where: { id: voiceId, isDeleted: false, ...HIDE_PENDING_UPLOADS },
     });
   }
 
