@@ -25,6 +25,7 @@ import {
   SessionRevokedError,
 } from '@/prisma/live-session';
 import { RedisService } from '@/redis/redis.service';
+import { FakeRedisClient } from '@/shared/testing/fake-redis';
 import { applyApiPrefix } from '@/shared/config/api-prefix';
 import { HttpExceptionFilter } from '@/shared/filters/http-exception.filter';
 import { AuthThrottleGuard } from '@/shared/guards/auth-throttle.guard';
@@ -168,6 +169,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     const config: Record<string, string> = {
       GOOGLE_CLIENT_ID: 'google-client',
       APPLE_CLIENT_ID: 'apple-client',
+      JWT_SECRET: `int-secret-${run}`,
     };
 
     const moduleRef = await Test.createTestingModule({
@@ -478,5 +480,66 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     expect(res.status).toBe(401);
     const { id } = await account(email);
     expect(await prisma.session.count({ where: { userId: id } })).toBe(1);
+  });
+
+  it('lists the email sign-in method for a fresh registration', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+
+    const res = await authed(session.jwt);
+
+    expect(res.status).toBe(200);
+    expect(
+      res.body.data.data.map(({ provider }: { provider: string }) => provider),
+    ).toEqual(['email']);
+  });
+
+  it('restores the email sign-in method once the owner resets the password of a reclaimed account', async () => {
+    app.get<RedisService, { client: unknown }>(RedisService).client =
+      new FakeRedisClient();
+    const email = nextEmail();
+    await register(email);
+    expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+    const codes: string[] = [];
+    const capture = ({ resetToken }: { resetToken: string }) =>
+      codes.push(resetToken);
+    const events = app.get(EventEmitter2);
+    events.on('password.reset_requested', capture);
+    try {
+      expect(
+        (
+          await http()
+            .post('/api/v1/auth/request-password-reset')
+            .send({ email })
+        ).status,
+      ).toBe(200);
+    } finally {
+      events.off('password.reset_requested', capture);
+    }
+
+    const reset = await http()
+      .post('/api/v1/auth/reset-password')
+      .send({ token: codes[0], email, newPassword: 'N3w#Owner1' });
+    const owner: Session = (await googleSignIn(email, `g-${email}`)).body.data;
+    const linked = await authed(owner.jwt);
+    const unlink = await http()
+      .delete('/api/v1/auth/unlink/google')
+      .set(bearer(owner.jwt));
+
+    expect(reset.status).toBe(200);
+    expect(
+      linked.body.data.data.map(
+        ({ provider }: { provider: string }) => provider,
+      ),
+    ).toEqual(['email', 'google']);
+    expect(unlink.status).toBe(200);
+    expect((await account(email)).googleId).toBeNull();
+    expect(
+      (
+        await http()
+          .post('/api/v1/auth/login')
+          .send({ email, password: 'N3w#Owner1' })
+      ).status,
+    ).toBe(200);
   });
 });

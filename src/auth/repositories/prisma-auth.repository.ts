@@ -140,6 +140,7 @@ export class PrismaAuthRepository implements IAuthRepository {
     name: string;
     email: string;
     passwordHash: string;
+    hasLocalPassword?: boolean;
     role: string;
     onboardingStatus?: string;
     googleId?: string | null;
@@ -628,7 +629,10 @@ export class PrismaAuthRepository implements IAuthRepository {
             return count > 0;
           },
           updateUser: async (id, data) => {
-            return prisma.user.update({ where: { id }, data });
+            return prisma.user.update({
+              where: { id },
+              data: { ...data, hasLocalPassword: true },
+            });
           },
           markEmailVerified: async (userId) => {
             const current = await prisma.user.findUnique({
