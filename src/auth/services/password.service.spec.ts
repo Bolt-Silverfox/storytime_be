@@ -129,6 +129,7 @@ describe('PasswordService', () => {
       touchUserIP: jest.fn(),
     };
     resetTx = {
+      lockUserForLiveSession: jest.fn(),
       consumeToken: jest.fn().mockResolvedValue(true),
       updateUser: jest.fn((id: string, data: { passwordHash: string }) =>
         mockAuthRepository.updateUser!(id, data),
@@ -3692,6 +3693,7 @@ describe('PasswordService', () => {
       authRepository.findUserById.mockResolvedValue(mockUser);
       authRepository.transaction.mockImplementation(async (fn) => {
         const tx: jest.Mocked<IAuthRepositoryTransaction> = {
+          lockUserForLiveSession: jest.fn(),
           consumeToken: jest.fn(),
           updateUser: jest.fn().mockResolvedValue(makeUser()),
           deleteAllUserSessions: jest.fn(),
@@ -3720,6 +3722,7 @@ describe('PasswordService', () => {
       authRepository.findUserById.mockResolvedValue(mockUser);
       authRepository.transaction.mockImplementation(async (fn) => {
         const tx: jest.Mocked<IAuthRepositoryTransaction> = {
+          lockUserForLiveSession: jest.fn(),
           consumeToken: jest.fn(),
           updateUser: jest.fn().mockResolvedValue(makeUser()),
           deleteAllUserSessions: jest.fn(),
@@ -3809,6 +3812,7 @@ describe('PasswordService', () => {
       const mockTxDeleteOtherSessions = jest.fn().mockResolvedValue(undefined);
       authRepository.transaction.mockImplementation(async (fn) => {
         const tx: jest.Mocked<IAuthRepositoryTransaction> = {
+          lockUserForLiveSession: jest.fn(),
           consumeToken: jest.fn(),
           updateUser: mockTxUpdateUser,
           deleteAllUserSessions: jest.fn(),

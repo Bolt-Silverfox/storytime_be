@@ -21,6 +21,7 @@ import {
 import {
   AuthSessionGuard,
   AuthenticatedRequest,
+  requireSessionId,
 } from '@/shared/guards/auth.guard';
 import { DeviceTokenService } from './services/device-token.service';
 import { NotificationService } from './notification.service';
@@ -106,6 +107,7 @@ export class DeviceController {
   ) {
     return this.deviceTokenService.registerDeviceToken(
       req.authUserData.userId,
+      requireSessionId(req.authUserData),
       dto,
     );
   }

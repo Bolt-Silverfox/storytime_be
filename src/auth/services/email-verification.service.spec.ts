@@ -73,6 +73,7 @@ describe('EmailVerificationService', () => {
     liveTokens = new Map([[mockTokenRecord.id, mockTokenRecord.expiresAt]]);
     verifiedUsers = [];
     verifyTx = {
+      lockUserForLiveSession: jest.fn(),
       consumeToken: jest.fn(async (id: string) => {
         await new Promise((resolve) => setImmediate(resolve));
         const expiresAt = liveTokens.get(id);

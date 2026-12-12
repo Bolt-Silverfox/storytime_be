@@ -626,6 +626,7 @@ export class PasswordService implements OnModuleDestroy {
 
     // Update password and invalidate other sessions atomically
     await this.authRepository.transaction(async (tx) => {
+      await tx.lockUserForLiveSession(userId, currentSessionId);
       await tx.updateUser(userId, { passwordHash: hashedPassword });
       await tx.deleteOtherSessions(userId, currentSessionId);
     });

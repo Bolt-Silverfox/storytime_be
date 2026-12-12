@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
+import { lockUserForLiveSession } from '@/prisma/live-session';
 import type { IDeviceTokenRepository } from './device-token.repository.interface';
 import type { DeviceToken, DevicePlatform, Prisma } from '@prisma/client';
 
@@ -7,10 +8,21 @@ import type { DeviceToken, DevicePlatform, Prisma } from '@prisma/client';
 export class PrismaDeviceTokenRepository implements IDeviceTokenRepository {
   constructor(private readonly prisma: PrismaService) {}
 
-  async findUniqueByToken(token: string): Promise<DeviceToken | null> {
-    return this.prisma.deviceToken.findUnique({
+  async findUniqueByToken(
+    token: string,
+    tx?: Prisma.TransactionClient,
+  ): Promise<DeviceToken | null> {
+    return (tx ?? this.prisma).deviceToken.findUnique({
       where: { token },
     });
+  }
+
+  async lockUserForLiveSession(
+    userId: string,
+    sessionId: string,
+    tx: Prisma.TransactionClient,
+  ): Promise<void> {
+    await lockUserForLiveSession(tx, userId, sessionId);
   }
 
   async findFirstByUserAndTokenNotDeleted(
@@ -133,8 +145,9 @@ export class PrismaDeviceTokenRepository implements IDeviceTokenRepository {
   async updateByToken(
     token: string,
     data: Prisma.DeviceTokenUncheckedUpdateInput,
+    tx?: Prisma.TransactionClient,
   ): Promise<DeviceToken> {
-    return this.prisma.deviceToken.update({
+    return (tx ?? this.prisma).deviceToken.update({
       where: { token },
       data,
     });
