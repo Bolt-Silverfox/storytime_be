@@ -21,6 +21,7 @@ import {
   AUTH_REPOSITORY,
   EmailAlreadyRegisteredError,
   IAuthRepository,
+  ProviderLinkResult,
   UserWithProfileAndAvatar,
   VerifiedEmailLink,
 } from '../repositories';
@@ -206,11 +207,13 @@ export class OAuthService {
                 await linkAs(),
               ),
             )
-          : false;
+          : null;
     if (linked) {
-      if (!existing.isEmailVerified) {
-        await this.cacheManager.del(CACHE_KEYS.USER_KIDS(existing.id));
-      }
+      await Promise.all(
+        (linked.parentsWithClearedKidVoices ?? []).map((parentId) =>
+          this.cacheManager.del(CACHE_KEYS.USER_KIDS(parentId)),
+        ),
+      );
       return this.authRepository.findUserByIdWithProfile(existing.id);
     }
     const holder = await this.findUserByProviderSubject(googleId, appleId);
@@ -224,12 +227,13 @@ export class OAuthService {
   }
 
   private async linkUnlessTaken(
-    link: () => Promise<{ count: number }>,
-  ): Promise<boolean> {
+    link: () => Promise<ProviderLinkResult>,
+  ): Promise<ProviderLinkResult | null> {
     try {
-      return (await link()).count === 1;
+      const linked = await link();
+      return linked.count === 1 ? linked : null;
     } catch (error) {
-      if (isUniqueViolation(error)) return false;
+      if (isUniqueViolation(error)) return null;
       throw error;
     }
   }

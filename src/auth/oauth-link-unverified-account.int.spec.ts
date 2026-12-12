@@ -967,6 +967,41 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     ).toMatchObject({ selectedSecondVoiceId: null });
   });
 
+  it("does not serve another account a cached kid list naming the registrant's retired voice", async () => {
+    const email = nextEmail();
+    await register(email);
+    const { id } = await account(email);
+    const voice = await prisma.voice.create({
+      data: {
+        userId: id,
+        name: 'eve',
+        type: 'uploaded',
+        elevenLabsVoiceId: `el-${run}-${seq}`,
+      },
+    });
+    const other = await prisma.user.create({
+      data: { email: nextEmail(), passwordHash: 'x' },
+    });
+    const otherKid = await prisma.kid.create({
+      data: { parentId: other.id, name: 'Kid', preferredVoiceId: voice.id },
+    });
+    const kids = new KidService(
+      new PrismaKidRepository(prisma as unknown as PrismaService),
+      {} as VoiceService,
+      cache,
+      new EventEmitter2(),
+    );
+    expect(await kids.findAllByUser(other.id)).toEqual([
+      expect.objectContaining({ preferredVoiceId: voice.elevenLabsVoiceId }),
+    ]);
+
+    expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+    expect(await kids.findAllByUser(other.id)).toEqual([
+      expect.objectContaining({ id: otherKid.id, preferredVoiceId: null }),
+    ]);
+  });
+
   it("does not serve the owner a cached kid list naming the registrant's retired voice", async () => {
     const email = nextEmail();
     await register(email);
