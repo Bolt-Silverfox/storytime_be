@@ -95,9 +95,6 @@ describeDb('kid voice references (real Postgres)', () => {
       where: { parent: { email: { startsWith: tag } } },
     });
     await prisma.user.deleteMany({ where: { email: { startsWith: tag } } });
-    await prisma.voice.deleteMany({
-      where: { userId: null, name: 'Dad', url: 'https://cdn/v.mp3' },
-    });
     await app?.close();
     await prisma.$disconnect();
   });
