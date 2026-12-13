@@ -149,6 +149,7 @@ describeDb(
         stream.resume();
         return stream;
       }) as never);
+      jest.spyOn(cloudinary.uploader, 'remove_tag').mockResolvedValue({});
 
       let takeover: Promise<unknown> | undefined;
       let upload: Promise<unknown> | undefined;
