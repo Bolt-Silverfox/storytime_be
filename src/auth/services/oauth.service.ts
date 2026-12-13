@@ -30,6 +30,8 @@ import { errorKind } from '@/shared/utils/error-kind';
 import { CACHE_KEYS } from '@/shared/constants/cache-keys.constants';
 import { AppEvents } from '@/shared/events';
 
+const KID_LIST_INVALIDATION_WAIT_MS = 1000;
+
 const isUniqueViolation = (error: unknown) =>
   error instanceof Prisma.PrismaClientKnownRequestError &&
   error.code === 'P2002';
@@ -218,15 +220,39 @@ export class OAuthService {
           voiceIds: linked.retiredVoiceIds,
         });
       }
-      await Promise.all(
-        (linked.parentsWithClearedKidVoices ?? []).map((parentId) =>
-          this.cacheManager.del(CACHE_KEYS.USER_KIDS(parentId)),
-        ),
-      );
+      await this.invalidateKidLists(linked.parentsWithClearedKidVoices ?? []);
       return this.authRepository.findUserByIdWithProfile(existing.id);
     }
     const holder = await this.findUserByProviderSubject(googleId, appleId);
     return holder?.id === existing.id ? holder : null;
+  }
+
+  private async invalidateKidLists(parentIds: string[]): Promise<void> {
+    if (parentIds.length === 0) return;
+    const deletions = Promise.allSettled(
+      parentIds.map((parentId) =>
+        this.cacheManager.del(CACHE_KEYS.USER_KIDS(parentId)),
+      ),
+    ).then((results) => {
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          this.logger.warn(
+            `Kid list cache not cleared after a takeover: ${errorKind(result.reason)}`,
+          );
+        }
+      }
+    });
+    let timer: NodeJS.Timeout | undefined;
+    const bound = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        this.logger.warn(
+          `Kid list cache clearing still pending after ${KID_LIST_INVALIDATION_WAIT_MS}ms; continuing the sign-in`,
+        );
+        resolve();
+      }, KID_LIST_INVALIDATION_WAIT_MS);
+    });
+    await Promise.race([deletions, bound]);
+    clearTimeout(timer);
   }
 
   private unguessablePasswordHash(): Promise<string> {
