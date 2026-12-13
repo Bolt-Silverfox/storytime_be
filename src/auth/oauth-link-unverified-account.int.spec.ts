@@ -1019,6 +1019,11 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       expect(
         await prisma.voice.findFirstOrThrow({ where: { publicId } }),
       ).toMatchObject({ isDeleted: true });
+      await eventually(() =>
+        Promise.resolve(
+          destroy.mock.calls.some(([destroyed]) => destroyed === publicId),
+        ),
+      );
     } finally {
       destroy.mockRestore();
     }
