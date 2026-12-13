@@ -59,7 +59,10 @@ describe('OAuthService', () => {
     avatar: null,
   };
 
+  const sharedStore = { get: jest.fn(), set: jest.fn() };
+
   beforeEach(async () => {
+    sharedStore.set.mockReset().mockResolvedValue(true);
     const mockAuthRepository = {
       findUserByGoogleId: jest.fn(),
       findUserByAppleId: jest.fn(),
@@ -110,7 +113,7 @@ describe('OAuthService', () => {
         { provide: TokenService, useValue: mockTokenService },
         { provide: PasswordService, useValue: mockPasswordService },
         { provide: ConfigService, useValue: mockConfigService },
-        { provide: CACHE_MANAGER, useValue: { del: jest.fn() } },
+        { provide: CACHE_MANAGER, useValue: { stores: [sharedStore] } },
         { provide: EventEmitter2, useValue: { emit: jest.fn() } },
         {
           provide: NotificationPreferenceService,
@@ -296,6 +299,46 @@ describe('OAuthService', () => {
         },
       );
       expect(tokenService.createTokenPair).toHaveBeenCalled();
+    });
+
+    it('warns when the takeover cannot invalidate a kid list', async () => {
+      googleClient.verifyIdToken.mockResolvedValue({
+        getPayload: () => ({
+          sub: 'google-owner',
+          email: 'test@example.com',
+          email_verified: true,
+        }),
+      });
+      authRepository.findUserByGoogleId.mockResolvedValue(null);
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(
+        unlinkedUser,
+      );
+      authRepository.linkGoogleAccountIfUnset.mockResolvedValue({
+        count: 1,
+        parentsWithClearedKidVoices: ['parent-1'],
+      });
+      authRepository.updateUserWithRelations.mockResolvedValue(mockUser);
+      authRepository.countKidsByParentId.mockResolvedValue(0);
+      tokenService.createTokenPair.mockResolvedValue({
+        jwt: 'jwt-token',
+        refreshToken: 'refresh-token',
+      });
+      sharedStore.set.mockResolvedValue(false);
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation(() => undefined);
+
+      try {
+        await service.loginWithGoogleIdToken('valid-token');
+
+        expect(warn).toHaveBeenCalledWith(
+          expect.stringContaining(
+            'Kid list cache not cleared after a takeover',
+          ),
+        );
+      } finally {
+        warn.mockRestore();
+      }
     });
   });
 

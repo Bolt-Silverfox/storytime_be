@@ -101,10 +101,7 @@ export class KidService {
       return cached;
     }
 
-    const kids = await this.kidRepository.findAllByParentId(userId);
-
-    // Map every kid through the transformer
-    const result = kids.map((k: KidWithRelations) => this.transformKid(k));
+    const result = await this.loadKidList(userId);
 
     // Cache for 5 minutes
     if (cacheKey) {
@@ -112,6 +109,11 @@ export class KidService {
     }
 
     return result;
+  }
+
+  private async loadKidList(userId: string) {
+    const kids = await this.kidRepository.findAllByParentId(userId);
+    return kids.map((k: KidWithRelations) => this.transformKid(k));
   }
 
   private async writeCachedKidList(
@@ -265,9 +267,9 @@ export class KidService {
     await this.kidRepository.createMany(userId, kidData);
 
     // Invalidate user's kids cache after bulk creation
-    await invalidateKidList(this.cacheManager, userId);
+    const invalidated = await invalidateKidList(this.cacheManager, userId);
 
     // Fetch them back to return full structures
-    return this.findAllByUser(userId);
+    return invalidated ? this.findAllByUser(userId) : this.loadKidList(userId);
   }
 }

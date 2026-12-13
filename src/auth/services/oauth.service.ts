@@ -230,9 +230,11 @@ export class OAuthService {
   private async invalidateKidLists(parentIds: string[]): Promise<void> {
     if (parentIds.length === 0) return;
     const deletions = Promise.allSettled(
-      parentIds.map((parentId) =>
-        invalidateKidList(this.cacheManager, parentId),
-      ),
+      parentIds.map(async (parentId) => {
+        if (!(await invalidateKidList(this.cacheManager, parentId))) {
+          throw new Error('generation not stored');
+        }
+      }),
     ).then((results) => {
       for (const result of results) {
         if (result.status === 'rejected') {
