@@ -74,11 +74,19 @@ export class UploadService {
     upload: (mark?: PendingMark) => Promise<UploadApiResponse>,
   ): Promise<UploadApiResponse> {
     if (!owner) return upload();
-    const reservationId = await this.reserve(
-      owner.userId,
-      incomingBytes,
-      !!owner.exempt,
-    );
+    let reservationId: string;
+    try {
+      reservationId = await this.reserve(
+        owner.userId,
+        incomingBytes,
+        !!owner.exempt,
+      );
+    } catch (error) {
+      if (await this.sessionRevoked(owner)) {
+        throw new SessionRevokedError();
+      }
+      throw error;
+    }
     let result: UploadApiResponse;
     try {
       result = await upload({

@@ -241,6 +241,40 @@ describeDb('user_uploads (real Postgres)', () => {
         'Image upload failed: cdn down',
       );
     });
+
+    const overQuota = () =>
+      raw.userUpload.create({
+        data: { userId, bytes: 150 * MB, pending: false },
+      });
+
+    it('answers session revoked when the session was revoked before the upload hit the quota', async () => {
+      await overQuota();
+      await raw.session.deleteMany({ where: { userId } });
+
+      await expect(
+        service.uploadImage(file(120 * MB), 'avatars', { userId, sessionId }),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+    });
+
+    it('keeps the quota error under a live session', async () => {
+      await overQuota();
+
+      await expect(
+        service.uploadImage(file(120 * MB), 'avatars', { userId, sessionId }),
+      ).rejects.toBeInstanceOf(PayloadTooLargeException);
+    });
+
+    it('keeps the quota error when the session lookup fails', async () => {
+      await overQuota();
+      await raw.session.deleteMany({ where: { userId } });
+      jest
+        .spyOn(prisma.session, 'count')
+        .mockRejectedValue(new Error('database unavailable'));
+
+      await expect(
+        service.uploadImage(file(120 * MB), 'avatars', { userId, sessionId }),
+      ).rejects.toBeInstanceOf(PayloadTooLargeException);
+    });
   });
 
   it('carries the session of the caller into the upload owner', () => {
