@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { JwtPayload } from '@/shared/guards/auth.guard';
 import { PrismaService } from '@/prisma/prisma.service';
+import { isSessionLive, SessionRevokedError } from '@/prisma/live-session';
 import { MAX_USER_UPLOAD_BYTES } from '@/shared/constants/upload.constants';
 import {
   v2 as cloudinary,
@@ -28,6 +29,7 @@ export const describeError = (error: unknown): string =>
 export interface UploadOwner {
   userId: string;
   exempt?: boolean;
+  sessionId?: string;
 }
 
 interface PendingMark {
@@ -38,6 +40,7 @@ interface PendingMark {
 export const uploadOwner = (auth: JwtPayload): UploadOwner => ({
   userId: auth.userId,
   exempt: auth.userRole === 'admin',
+  sessionId: auth.authSessionId,
 });
 
 @Injectable()
@@ -110,10 +113,23 @@ export class UploadService {
       } else {
         await this.keepAsRecorded(reservationId, result);
       }
+      if (await this.sessionRevoked(owner)) {
+        throw new SessionRevokedError();
+      }
       throw error;
     }
     void this.clearPendingTag(result.public_id, result.resource_type);
     return result;
+  }
+
+  private async sessionRevoked({
+    userId,
+    sessionId,
+  }: UploadOwner): Promise<boolean> {
+    if (!sessionId) return false;
+    return !(await isSessionLive(this.prisma, userId, sessionId).catch(
+      () => true,
+    ));
   }
 
   private async clearPendingTag(
