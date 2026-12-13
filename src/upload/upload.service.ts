@@ -90,6 +90,9 @@ export class UploadService {
       });
     } catch (error) {
       await this.releaseReservation(reservationId);
+      if (await this.sessionRevoked(owner)) {
+        throw new SessionRevokedError();
+      }
       throw error;
     }
     try {

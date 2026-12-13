@@ -2,6 +2,7 @@ import * as bcrypt from 'bcryptjs';
 import { randomBytes } from 'crypto';
 import {
   INestApplication,
+  InternalServerErrorException,
   NotFoundException,
   UnauthorizedException,
   ValidationPipe,
@@ -37,6 +38,7 @@ import {
 import { RedisService } from '@/redis/redis.service';
 import { FakeRedisClient } from '@/shared/testing/fake-redis';
 import { applyApiPrefix } from '@/shared/config/api-prefix';
+import { CACHE_KEYS } from '@/shared/constants/cache-keys.constants';
 import { HttpExceptionFilter } from '@/shared/filters/http-exception.filter';
 import { AuthThrottleGuard } from '@/shared/guards/auth-throttle.guard';
 import { SuccessResponseInterceptor } from '@/shared/interceptors/success-response.interceptor';
@@ -833,6 +835,47 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     expect(await prisma.voice.count({ where: { userId: id } })).toBe(0);
   });
 
+  it('answers 401 when the owner takes over mid voice upload and cloning then fails', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    const { id } = await account(email);
+    elevenLabs.addVoice.mockImplementation(async () => {
+      await googleSignIn(email, `g-${email}`);
+      throw new Error('clone rejected');
+    });
+
+    await expect(
+      voiceLibrary.uploadVoiceFile(
+        { userId: id },
+        sessionOf(session.jwt),
+        voiceFile,
+        { name: 'Eve' },
+      ),
+    ).rejects.toBeInstanceOf(SessionRevokedError);
+
+    expect(uploads.deleteImage).toHaveBeenCalledWith(
+      `voices/${run}-${seq}`,
+      'video',
+    );
+    expect(await prisma.voice.count({ where: { userId: id } })).toBe(0);
+  });
+
+  it('keeps the cloning error when cloning fails under a live session', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    const { id } = await account(email);
+    elevenLabs.addVoice.mockRejectedValue(new Error('clone rejected'));
+
+    await expect(
+      voiceLibrary.uploadVoiceFile(
+        { userId: id },
+        sessionOf(session.jwt),
+        voiceFile,
+        { name: 'Eve' },
+      ),
+    ).rejects.toBeInstanceOf(InternalServerErrorException);
+  });
+
   it('still uploads a voice under a live session', async () => {
     const email = nextEmail();
     const session = await register(email);
@@ -1103,15 +1146,20 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     const destroy = jest
       .spyOn(cloudinary.uploader, 'destroy')
       .mockResolvedValue({ result: 'ok' });
-    const cacheDel = jest
-      .spyOn(cache, 'del')
+    const generationWrite = jest
+      .spyOn(cache.stores[cache.stores.length - 1], 'set')
       .mockRejectedValue(new Error('cache unavailable'));
     try {
       expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+      expect(generationWrite).toHaveBeenCalledWith(
+        CACHE_KEYS.USER_KIDS_GENERATION(id),
+        expect.any(String),
+        expect.any(Number),
+      );
 
       await untilCleanupDone(async () => (await ledgerRows(publicId)) === 0);
     } finally {
-      cacheDel.mockRestore();
+      generationWrite.mockRestore();
       destroy.mockRestore();
     }
   });
@@ -1131,15 +1179,20 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     const destroy = jest
       .spyOn(cloudinary.uploader, 'destroy')
       .mockResolvedValue({ result: 'ok' });
-    const cacheDel = jest
-      .spyOn(cache, 'del')
+    const generationWrite = jest
+      .spyOn(cache.stores[cache.stores.length - 1], 'set')
       .mockReturnValue(new Promise(() => undefined));
     try {
       expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+      expect(generationWrite).toHaveBeenCalledWith(
+        CACHE_KEYS.USER_KIDS_GENERATION(id),
+        expect.any(String),
+        expect.any(Number),
+      );
 
       await untilCleanupDone(async () => (await ledgerRows(publicId)) === 0);
     } finally {
-      cacheDel.mockRestore();
+      generationWrite.mockRestore();
       destroy.mockRestore();
     }
   });
