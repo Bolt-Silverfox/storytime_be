@@ -24,6 +24,7 @@ import { MAX_CUSTOM_VOICES_PER_USER, VOICE_CONFIG } from '../voice.constants';
 import { ElevenLabsTTSProvider } from '../providers/eleven-labs-tts.provider';
 import { VoiceResponseMapper } from './voice-response.mapper';
 import { VOICE_REPOSITORY, IVoiceRepository } from '../repositories';
+import { SessionRevokedError } from '@/prisma/live-session';
 import { withResilience } from '@/shared/resilience';
 import { CircuitBreakerService } from '@/shared/services/circuit-breaker.service';
 import type { Voice } from '@prisma/client';
@@ -125,6 +126,11 @@ export class VoiceLibraryService {
           `Failed to release reserved voice ${reserved.id}: ${e instanceof Error ? e.message : String(e)}`,
         );
       });
+      if (
+        !(await this.voiceRepository.isSessionLive(caller).catch(() => true))
+      ) {
+        throw new SessionRevokedError();
+      }
       throw error;
     }
   }

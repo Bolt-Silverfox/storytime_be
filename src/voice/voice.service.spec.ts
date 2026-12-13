@@ -38,6 +38,7 @@ const mockVoiceRepository: Record<keyof IVoiceRepository, jest.Mock> = {
   findElevenLabsIdById: jest.fn(),
   createUploadedVoiceWithinCap: jest.fn(),
   completeUploadedVoice: jest.fn(),
+  isSessionLive: jest.fn().mockResolvedValue(true),
   updateVoice: jest.fn(),
   hardDeleteVoice: jest.fn(),
   findByIdAndUser: jest.fn(),

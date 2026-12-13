@@ -1,3 +1,4 @@
+import { SessionRevokedError } from '@/prisma/live-session';
 import { Test, TestingModule } from '@nestjs/testing';
 import {
   ConflictException,
@@ -34,6 +35,7 @@ const mockVoiceRepository: Record<keyof IVoiceRepository, jest.Mock> = {
   findElevenLabsIdById: jest.fn(),
   createUploadedVoiceWithinCap: jest.fn(),
   completeUploadedVoice: jest.fn(),
+  isSessionLive: jest.fn().mockResolvedValue(true),
   updateVoice: jest.fn(),
   hardDeleteVoice: jest.fn(),
   findByIdAndUser: jest.fn(),
@@ -210,6 +212,7 @@ describe('VoiceLibraryService', () => {
         elevenLabsVoiceId: 'el-1',
       });
       mockVoiceRepository.hardDeleteVoice.mockResolvedValue(undefined);
+      mockVoiceRepository.isSessionLive.mockResolvedValue(true);
     });
 
     it('rejects a non-premium user with 403 before any upload, clone or write', async () => {
@@ -345,6 +348,30 @@ describe('VoiceLibraryService', () => {
       ).rejects.toThrow('Voice cloning failed');
 
       expect(mockVoiceRepository.hardDeleteVoice).toHaveBeenCalledWith('v1');
+    });
+
+    it('answers session revoked when the clone fails after the session was revoked', async () => {
+      mockElevenLabsProvider.addVoice.mockRejectedValue(new Error('boom'));
+      mockVoiceRepository.isSessionLive.mockResolvedValue(false);
+
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+
+      expect(mockVoiceRepository.isSessionLive).toHaveBeenCalledWith({
+        userId: 'user-1',
+        sessionId: 'session-1',
+      });
+      expect(mockVoiceRepository.hardDeleteVoice).toHaveBeenCalledWith('v1');
+    });
+
+    it('keeps the clone failure when the session lookup fails', async () => {
+      mockElevenLabsProvider.addVoice.mockRejectedValue(new Error('boom'));
+      mockVoiceRepository.isSessionLive.mockRejectedValue(new Error('db down'));
+
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toThrow(InternalServerErrorException);
     });
 
     it('charges an admin upload as exempt from the upload quota', async () => {
