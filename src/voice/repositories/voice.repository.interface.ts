@@ -1,4 +1,5 @@
 import type { Voice, Prisma } from '@prisma/client';
+import type { LiveSessionRef } from '@/prisma/live-session';
 
 // ==================== Repository Interface ====================
 export interface IVoiceRepository {
@@ -13,10 +14,16 @@ export interface IVoiceRepository {
   // Atomically create an uploaded voice only if the user holds fewer than
   // `cap` completed or recently reserved uploaded voices; returns null when at the cap
   createUploadedVoiceWithinCap(
-    userId: string,
+    caller: LiveSessionRef,
     data: Prisma.VoiceUncheckedCreateInput,
     cap: number,
   ): Promise<Voice | null>;
+
+  completeUploadedVoice(
+    caller: LiveSessionRef,
+    id: string,
+    data: Prisma.VoiceUncheckedUpdateInput,
+  ): Promise<Voice>;
 
   updateVoice(
     id: string,

@@ -237,11 +237,12 @@ export class PrismaUserRepository implements IUserRepository {
 
   async createAndAssignAvatar(
     userId: string,
+    sessionId: string,
     url: string,
     publicId: string,
   ): Promise<{ user: UserWithAvatar; retiredPublicId: string | null }> {
     return this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
+      await lockUserForLiveSession(tx, userId, sessionId);
       const user = await tx.user.findUnique({
         where: { id: userId, isDeleted: false },
         select: { avatarId: true },

@@ -33,6 +33,7 @@ const mockVoiceRepository: Record<keyof IVoiceRepository, jest.Mock> = {
   findVoiceIdElevenLabsPairs: jest.fn(),
   findElevenLabsIdById: jest.fn(),
   createUploadedVoiceWithinCap: jest.fn(),
+  completeUploadedVoice: jest.fn(),
   updateVoice: jest.fn(),
   hardDeleteVoice: jest.fn(),
   findByIdAndUser: jest.fn(),
@@ -203,7 +204,7 @@ describe('VoiceLibraryService', () => {
       mockElevenLabsProvider.deleteVoice.mockResolvedValue(undefined);
       mockUploadService.deleteImage.mockResolvedValue(undefined);
       mockElevenLabsProvider.addVoice.mockResolvedValue('el-1');
-      mockVoiceRepository.updateVoice.mockResolvedValue({
+      mockVoiceRepository.completeUploadedVoice.mockResolvedValue({
         ...reserved,
         url: 'https://cdn/x.mp3',
         elevenLabsVoiceId: 'el-1',
@@ -214,9 +215,9 @@ describe('VoiceLibraryService', () => {
     it('rejects a non-premium user with 403 before any upload, clone or write', async () => {
       mockSubscriptionService.isPremiumUser.mockResolvedValue(false);
 
-      await expect(service.uploadVoiceFile(owner, file, dto)).rejects.toThrow(
-        ForbiddenException,
-      );
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toThrow(ForbiddenException);
 
       expect(
         mockVoiceRepository.createUploadedVoiceWithinCap,
@@ -226,21 +227,30 @@ describe('VoiceLibraryService', () => {
     });
 
     it('reserves a slot under the premium cap, then uploads, clones and stores the voice', async () => {
-      const result = await service.uploadVoiceFile(owner, file, dto);
+      const result = await service.uploadVoiceFile(
+        owner,
+        'session-1',
+        file,
+        dto,
+      );
 
       expect(
         mockVoiceRepository.createUploadedVoiceWithinCap,
       ).toHaveBeenCalledWith(
-        'user-1',
+        { userId: 'user-1', sessionId: 'session-1' },
         expect.objectContaining({ userId: 'user-1', name: 'Dad' }),
         MAX_CUSTOM_VOICES_PER_USER,
       );
       expect(mockUploadService.uploadFile).toHaveBeenCalledWith(file, owner);
-      expect(mockVoiceRepository.updateVoice).toHaveBeenCalledWith('v1', {
-        url: 'https://cdn/x.mp3',
-        publicId: 'storytime/x',
-        elevenLabsVoiceId: 'el-1',
-      });
+      expect(mockVoiceRepository.completeUploadedVoice).toHaveBeenCalledWith(
+        { userId: 'user-1', sessionId: 'session-1' },
+        'v1',
+        {
+          url: 'https://cdn/x.mp3',
+          publicId: 'storytime/x',
+          elevenLabsVoiceId: 'el-1',
+        },
+      );
       expect(result.cloudinary).toEqual({
         url: 'https://cdn/x.mp3',
         publicId: 'storytime/x',
@@ -251,9 +261,9 @@ describe('VoiceLibraryService', () => {
     it('returns 403 and does not upload when the cap is already reached', async () => {
       mockVoiceRepository.createUploadedVoiceWithinCap.mockResolvedValue(null);
 
-      await expect(service.uploadVoiceFile(owner, file, dto)).rejects.toThrow(
-        ForbiddenException,
-      );
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toThrow(ForbiddenException);
 
       expect(mockUploadService.uploadFile).not.toHaveBeenCalled();
       expect(mockElevenLabsProvider.addVoice).not.toHaveBeenCalled();
@@ -262,16 +272,16 @@ describe('VoiceLibraryService', () => {
     it('deletes the Cloudinary file and the reserved row when the clone fails', async () => {
       mockElevenLabsProvider.addVoice.mockRejectedValue(new Error('boom'));
 
-      await expect(service.uploadVoiceFile(owner, file, dto)).rejects.toThrow(
-        InternalServerErrorException,
-      );
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toThrow(InternalServerErrorException);
 
       expect(mockUploadService.deleteImage).toHaveBeenCalledWith(
         'storytime/x',
         'video',
       );
       expect(mockVoiceRepository.hardDeleteVoice).toHaveBeenCalledWith('v1');
-      expect(mockVoiceRepository.updateVoice).not.toHaveBeenCalled();
+      expect(mockVoiceRepository.completeUploadedVoice).not.toHaveBeenCalled();
       expect(mockElevenLabsProvider.deleteVoice).not.toHaveBeenCalled();
     });
 
@@ -283,9 +293,9 @@ describe('VoiceLibraryService', () => {
       });
       mockElevenLabsProvider.addVoice.mockRejectedValue(new Error('boom'));
 
-      await expect(service.uploadVoiceFile(owner, file, dto)).rejects.toThrow(
-        InternalServerErrorException,
-      );
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toThrow(InternalServerErrorException);
 
       expect(mockUploadService.deleteImage).toHaveBeenCalledWith(
         'storytime/x',
@@ -295,11 +305,11 @@ describe('VoiceLibraryService', () => {
 
     it('deletes the cloned ElevenLabs voice, the file and the row when saving the voice fails', async () => {
       const failure = new Error('db down');
-      mockVoiceRepository.updateVoice.mockRejectedValue(failure);
+      mockVoiceRepository.completeUploadedVoice.mockRejectedValue(failure);
 
-      await expect(service.uploadVoiceFile(owner, file, dto)).rejects.toBe(
-        failure,
-      );
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toBe(failure);
 
       expect(mockElevenLabsProvider.deleteVoice).toHaveBeenCalledWith('el-1');
       expect(mockUploadService.deleteImage).toHaveBeenCalledWith(
@@ -311,15 +321,15 @@ describe('VoiceLibraryService', () => {
 
     it('logs and still reports the original error when deleting the cloned voice fails', async () => {
       const failure = new Error('db down');
-      mockVoiceRepository.updateVoice.mockRejectedValue(failure);
+      mockVoiceRepository.completeUploadedVoice.mockRejectedValue(failure);
       mockElevenLabsProvider.deleteVoice.mockRejectedValue(
         new Error('elevenlabs down'),
       );
       const logged = jest.spyOn(Logger.prototype, 'error').mockImplementation();
 
-      await expect(service.uploadVoiceFile(owner, file, dto)).rejects.toBe(
-        failure,
-      );
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toBe(failure);
 
       expect(logged).toHaveBeenCalledWith(expect.stringContaining('el-1'));
       expect(mockVoiceRepository.hardDeleteVoice).toHaveBeenCalledWith('v1');
@@ -330,9 +340,9 @@ describe('VoiceLibraryService', () => {
       mockElevenLabsProvider.addVoice.mockRejectedValue(new Error('boom'));
       mockUploadService.deleteImage.mockRejectedValue(new Error('cdn down'));
 
-      await expect(service.uploadVoiceFile(owner, file, dto)).rejects.toThrow(
-        'Voice cloning failed',
-      );
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toThrow('Voice cloning failed');
 
       expect(mockVoiceRepository.hardDeleteVoice).toHaveBeenCalledWith('v1');
     });
@@ -340,7 +350,7 @@ describe('VoiceLibraryService', () => {
     it('charges an admin upload as exempt from the upload quota', async () => {
       const admin = { userId: 'admin-1', exempt: true };
 
-      await service.uploadVoiceFile(admin, file, dto);
+      await service.uploadVoiceFile(admin, 'session-a', file, dto);
 
       expect(mockUploadService.uploadFile).toHaveBeenCalledWith(file, admin);
     });
@@ -351,7 +361,7 @@ describe('VoiceLibraryService', () => {
       );
 
       await expect(
-        service.uploadVoiceFile(owner, file, dto),
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
       ).rejects.toBeInstanceOf(PayloadTooLargeException);
 
       expect(mockElevenLabsProvider.addVoice).not.toHaveBeenCalled();
@@ -362,7 +372,9 @@ describe('VoiceLibraryService', () => {
     it('releases the reserved row when the Cloudinary upload itself fails', async () => {
       mockUploadService.uploadFile.mockRejectedValue(new Error('cdn down'));
 
-      await expect(service.uploadVoiceFile(owner, file, dto)).rejects.toThrow();
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toThrow();
 
       expect(mockVoiceRepository.hardDeleteVoice).toHaveBeenCalledWith('v1');
       expect(mockUploadService.deleteImage).not.toHaveBeenCalled();

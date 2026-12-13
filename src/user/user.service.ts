@@ -459,8 +459,18 @@ export class UserService {
     return this.userRepository.updateParentAvatar(userId, body.avatarId);
   }
 
-  async createAndAssignAvatar(userId: string, url: string, publicId: string) {
-    return this.userRepository.createAndAssignAvatar(userId, url, publicId);
+  async createAndAssignAvatar(
+    userId: string,
+    sessionId: string,
+    url: string,
+    publicId: string,
+  ) {
+    return this.userRepository.createAndAssignAvatar(
+      userId,
+      sessionId,
+      url,
+      publicId,
+    );
   }
 
   async setPin(userId: string, sessionId: string, pin: string) {

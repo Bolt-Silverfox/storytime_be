@@ -19,9 +19,21 @@ describe('PrismaVoiceRepository.createUploadedVoiceWithinCap', () => {
     type: 'uploaded',
   };
 
+  const caller = (userId: string) => ({ userId, sessionId: `s-${userId}` });
+
   function build(count: number) {
     const calls: string[] = [];
     const tx = {
+      $queryRaw: jest.fn().mockImplementation(() => {
+        calls.push('lock-user');
+        return Promise.resolve([{ isEmailVerified: false }]);
+      }),
+      session: {
+        count: jest.fn().mockImplementation(() => {
+          calls.push('session');
+          return Promise.resolve(1);
+        }),
+      },
       $executeRaw: jest.fn().mockImplementation(() => {
         calls.push('lock');
         return Promise.resolve(1);
@@ -54,17 +66,28 @@ describe('PrismaVoiceRepository.createUploadedVoiceWithinCap', () => {
   it('takes the per-user lock before counting and creating', async () => {
     const { repo, calls } = build(1);
 
-    const result = await repo.createUploadedVoiceWithinCap('user-1', data, 3);
+    const result = await repo.createUploadedVoiceWithinCap(
+      caller('user-1'),
+      data,
+      3,
+    );
 
-    expect(calls).toEqual(['lock', 'sweep', 'count', 'create']);
+    expect(calls).toEqual([
+      'lock-user',
+      'session',
+      'lock',
+      'sweep',
+      'count',
+      'create',
+    ]);
     expect(result).toEqual(expect.objectContaining({ id: 'v1' }));
   });
 
   it('keys the advisory lock on the user id', async () => {
     const { repo, tx } = build(0);
 
-    await repo.createUploadedVoiceWithinCap('user-1', data, 3);
-    await repo.createUploadedVoiceWithinCap('user-2', data, 3);
+    await repo.createUploadedVoiceWithinCap(caller('user-1'), data, 3);
+    await repo.createUploadedVoiceWithinCap(caller('user-2'), data, 3);
 
     const keys = tx.$executeRaw.mock.calls.map(
       (call: unknown[]) => call[1] as string,
@@ -75,7 +98,7 @@ describe('PrismaVoiceRepository.createUploadedVoiceWithinCap', () => {
   it('counts completed voices and pending ones inside the grace window only', async () => {
     const { repo, tx } = build(0);
 
-    await repo.createUploadedVoiceWithinCap('user-1', data, 3);
+    await repo.createUploadedVoiceWithinCap(caller('user-1'), data, 3);
 
     expect(tx.voice.count).toHaveBeenCalledWith({
       where: {
@@ -90,7 +113,7 @@ describe('PrismaVoiceRepository.createUploadedVoiceWithinCap', () => {
   it('sweeps only this user stale pending uploads before counting', async () => {
     const { repo, tx } = build(0);
 
-    await repo.createUploadedVoiceWithinCap('user-1', data, 3);
+    await repo.createUploadedVoiceWithinCap(caller('user-1'), data, 3);
 
     expect(tx.voice.deleteMany).toHaveBeenCalledWith({
       where: {
@@ -105,7 +128,11 @@ describe('PrismaVoiceRepository.createUploadedVoiceWithinCap', () => {
   it('creates the reservation when the user is one below the cap', async () => {
     const { repo, tx } = build(2);
 
-    const result = await repo.createUploadedVoiceWithinCap('user-1', data, 3);
+    const result = await repo.createUploadedVoiceWithinCap(
+      caller('user-1'),
+      data,
+      3,
+    );
 
     expect(tx.voice.create).toHaveBeenCalledWith({ data });
     expect(result).toEqual(expect.objectContaining({ id: 'v1' }));
@@ -114,7 +141,11 @@ describe('PrismaVoiceRepository.createUploadedVoiceWithinCap', () => {
   it('returns null and creates nothing when the user is at the cap', async () => {
     const { repo, tx } = build(3);
 
-    const result = await repo.createUploadedVoiceWithinCap('user-1', data, 3);
+    const result = await repo.createUploadedVoiceWithinCap(
+      caller('user-1'),
+      data,
+      3,
+    );
 
     expect(result).toBeNull();
     expect(tx.voice.create).not.toHaveBeenCalled();
@@ -124,7 +155,7 @@ describe('PrismaVoiceRepository.createUploadedVoiceWithinCap', () => {
     const { repo, tx } = build(0);
 
     expect(
-      await repo.createUploadedVoiceWithinCap('user-1', data, 0),
+      await repo.createUploadedVoiceWithinCap(caller('user-1'), data, 0),
     ).toBeNull();
     expect(tx.voice.create).not.toHaveBeenCalled();
   });
