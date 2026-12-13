@@ -165,10 +165,17 @@ export class VoiceLibraryService {
         'This voice is still selected. Choose another voice before deleting it.',
       );
     }
+    let releaseFailure: Error | undefined;
     const released =
       !!voice.publicId &&
-      (await this.uploadService.releaseRecorded(voice.publicId, userId));
+      (await this.uploadService
+        .releaseRecorded(voice.publicId, userId)
+        .catch((error: Error) => {
+          releaseFailure = error;
+          return false;
+        }));
     const cloneDeleted = await this.deleteClone(voice, userId);
+    if (releaseFailure) throw releaseFailure;
     if (!wasActive && !released && !cloneDeleted) {
       throw new NotFoundException('Voice not found');
     }
