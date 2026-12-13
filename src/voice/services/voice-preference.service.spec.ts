@@ -81,3 +81,52 @@ describe('VoicePreferenceService.setPreferredVoice', () => {
     ).rejects.toBeInstanceOf(NotFoundException);
   });
 });
+
+describe('VoicePreferenceService.assertSelectableVoice', () => {
+  const voiceRepository = {
+    findFirstByIdNotDeleted: jest.fn(),
+    findSystemVoiceByElevenLabsId: jest.fn(),
+  };
+  const service = new VoicePreferenceService(
+    voiceRepository as unknown as IVoiceRepository,
+    {} as IVoiceUserRepository,
+    new VoiceResponseMapper(),
+  );
+
+  it("rejects another account's voice", async () => {
+    voiceRepository.findFirstByIdNotDeleted.mockResolvedValue({
+      id: 'voice-1',
+      userId: 'user-2',
+    });
+
+    await expect(
+      service.assertSelectableVoice('user-1', 'voice-1'),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it("accepts the caller's own voice and system voices", async () => {
+    voiceRepository.findFirstByIdNotDeleted.mockResolvedValueOnce({
+      id: 'voice-1',
+      userId: 'user-1',
+    });
+    voiceRepository.findFirstByIdNotDeleted.mockResolvedValueOnce({
+      id: 'voice-2',
+      userId: null,
+    });
+
+    await expect(
+      service.assertSelectableVoice('user-1', 'voice-1'),
+    ).resolves.toBeUndefined();
+    await expect(
+      service.assertSelectableVoice('user-1', 'voice-2'),
+    ).resolves.toBeUndefined();
+  });
+
+  it('accepts a system voice key whose row is seeded only when the voice is locked', async () => {
+    voiceRepository.findSystemVoiceByElevenLabsId.mockResolvedValue(null);
+
+    await expect(
+      service.assertSelectableVoice('user-1', 'NIMBUS'),
+    ).resolves.toBeUndefined();
+  });
+});
