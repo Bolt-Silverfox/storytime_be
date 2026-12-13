@@ -4,7 +4,11 @@ import { PassThrough } from 'stream';
 import { v2 as cloudinary } from 'cloudinary';
 import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { UploadService, uploadOwner } from './upload.service';
+import {
+  RESERVATION_CONTEXT_KEY,
+  UploadService,
+  uploadOwner,
+} from './upload.service';
 import { OrphanedUploadReconciler } from './orphaned-upload-reconciler.service';
 
 jest.mock('@/shared/constants/upload.constants', () => ({
@@ -210,6 +214,47 @@ describeDb('user_uploads (real Postgres)', () => {
     expect(destroy).toHaveBeenLastCalledWith(publicId, {
       resource_type: 'video',
     });
+    expect(await raw.userUpload.count({ where: { publicId } })).toBe(0);
+  });
+
+  it('leaves a still-tagged owed upload to the owed pass, which destroys it once and drops its row', async () => {
+    const publicId = `${tag}_tagged_${counter}`;
+    const row = await raw.userUpload.create({
+      data: {
+        userId,
+        publicId,
+        resourceType: 'image',
+        bytes: MB,
+        pending: true,
+        createdAt: new Date(Date.now() - 2 * 60 * 60_000),
+      },
+    });
+    jest.spyOn(cloudinary.api, 'resources_by_tag').mockImplementation(((
+      _tag: string,
+      opts: { resource_type: string },
+    ) =>
+      Promise.resolve({
+        resources:
+          opts.resource_type === 'image'
+            ? [
+                {
+                  public_id: publicId,
+                  resource_type: 'image',
+                  created_at: new Date(
+                    Date.now() - 3 * 60 * 60_000,
+                  ).toISOString(),
+                  context: { custom: { [RESERVATION_CONTEXT_KEY]: row.id } },
+                },
+              ]
+            : [],
+      })) as never);
+    const destroy = jest
+      .spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'ok' });
+
+    await new OrphanedUploadReconciler(prisma, service).reconcile();
+
+    expect(destroy.mock.calls.filter((c) => c[0] === publicId)).toHaveLength(1);
     expect(await raw.userUpload.count({ where: { publicId } })).toBe(0);
   });
 

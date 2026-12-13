@@ -184,7 +184,7 @@ export class OrphanedUploadReconciler {
       });
     }
     const recorded = await this.prisma.userUpload.findFirst({
-      where: { publicId, pending: false },
+      where: { publicId },
       select: { id: true },
     });
     if (recorded) {
