@@ -51,7 +51,14 @@ export class KidController {
   @ApiBody({ type: [CreateKidDto] })
   async createKids(
     @Request() req: AuthenticatedRequest,
-    @Body(new ParseArrayPipe({ items: CreateKidDto })) dtos: CreateKidDto[],
+    @Body(
+      new ParseArrayPipe({
+        items: CreateKidDto,
+        whitelist: true,
+        forbidNonWhitelisted: true,
+      }),
+    )
+    dtos: CreateKidDto[],
   ) {
     return this.kidService.createKids(req.authUserData.userId, dtos);
   }
