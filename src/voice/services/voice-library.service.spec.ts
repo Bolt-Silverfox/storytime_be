@@ -229,6 +229,28 @@ describe('VoiceLibraryService', () => {
       expect(mockElevenLabsProvider.addVoice).not.toHaveBeenCalled();
     });
 
+    it('answers session revoked instead of 403 to a non-premium caller whose session was revoked', async () => {
+      mockSubscriptionService.isPremiumUser.mockResolvedValue(false);
+      mockVoiceRepository.isSessionLive.mockResolvedValue(false);
+
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+      expect(mockVoiceRepository.isSessionLive).toHaveBeenCalledWith({
+        userId: 'user-1',
+        sessionId: 'session-1',
+      });
+    });
+
+    it('keeps the 403 for a non-premium caller when the session lookup fails', async () => {
+      mockSubscriptionService.isPremiumUser.mockResolvedValue(false);
+      mockVoiceRepository.isSessionLive.mockRejectedValue(new Error('db down'));
+
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
     it('reserves a slot under the premium cap, then uploads, clones and stores the voice', async () => {
       const result = await service.uploadVoiceFile(
         owner,

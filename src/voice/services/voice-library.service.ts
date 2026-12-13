@@ -24,7 +24,7 @@ import { MAX_CUSTOM_VOICES_PER_USER, VOICE_CONFIG } from '../voice.constants';
 import { ElevenLabsTTSProvider } from '../providers/eleven-labs-tts.provider';
 import { VoiceResponseMapper } from './voice-response.mapper';
 import { VOICE_REPOSITORY, IVoiceRepository } from '../repositories';
-import { SessionRevokedError } from '@/prisma/live-session';
+import { LiveSessionRef, SessionRevokedError } from '@/prisma/live-session';
 import { withResilience } from '@/shared/resilience';
 import { CircuitBreakerService } from '@/shared/services/circuit-breaker.service';
 import type { Voice } from '@prisma/client';
@@ -61,8 +61,10 @@ export class VoiceLibraryService {
     cloudinary: { url: string; publicId: string };
   }> {
     const { userId } = owner;
+    const caller = { userId, sessionId };
     const isPremium = await this.subscriptionService.isPremiumUser(userId);
     if (!isPremium && FREE_TIER_LIMITS.VOICES.CUSTOM_SLOTS <= 0) {
+      await this.throwIfSessionRevoked(caller);
       throw new ForbiddenException(
         'Custom voices are available on premium plans only.',
       );
@@ -71,7 +73,6 @@ export class VoiceLibraryService {
       ? MAX_CUSTOM_VOICES_PER_USER
       : FREE_TIER_LIMITS.VOICES.CUSTOM_SLOTS;
 
-    const caller = { userId, sessionId };
     const reserved = await this.voiceRepository.createUploadedVoiceWithinCap(
       caller,
       { userId, name: dto.name, type: VoiceSourceType.UPLOADED },
@@ -126,12 +127,14 @@ export class VoiceLibraryService {
           `Failed to release reserved voice ${reserved.id}: ${e instanceof Error ? e.message : String(e)}`,
         );
       });
-      if (
-        !(await this.voiceRepository.isSessionLive(caller).catch(() => true))
-      ) {
-        throw new SessionRevokedError();
-      }
+      await this.throwIfSessionRevoked(caller);
       throw error;
+    }
+  }
+
+  private async throwIfSessionRevoked(caller: LiveSessionRef): Promise<void> {
+    if (!(await this.voiceRepository.isSessionLive(caller).catch(() => true))) {
+      throw new SessionRevokedError();
     }
   }
 

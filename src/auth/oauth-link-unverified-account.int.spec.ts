@@ -171,11 +171,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     throw new Error('the request never waited on the held user row');
   };
 
-  const racingTakeover = async <T>(
-    userId: string,
-    send: () => Promise<T>,
-    retiredVoiceIds: string[] = [],
-  ) => {
+  const racingTakeover = async <T>(userId: string, send: () => Promise<T>) => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
     let locked!: (pid: number) => void;
@@ -192,23 +188,6 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
           data: { isEmailVerified: true },
         });
         await tx.session.deleteMany({ where: { userId } });
-        if (retiredVoiceIds.length > 0) {
-          await tx.kid.updateMany({
-            where: {
-              parentId: userId,
-              preferredVoiceId: { in: retiredVoiceIds },
-            },
-            data: { preferredVoiceId: null },
-          });
-          await tx.userUsage.updateMany({
-            where: { userId, selectedSecondVoiceId: { in: retiredVoiceIds } },
-            data: { selectedSecondVoiceId: null },
-          });
-          await tx.voice.updateMany({
-            where: { id: { in: retiredVoiceIds } },
-            data: { isDeleted: true, deletedAt: new Date() },
-          });
-        }
       },
       { timeout: 15_000 },
     );
@@ -607,6 +586,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
         (await prisma.kid.findUniqueOrThrow({ where: { id: kid.id } }))
           .avatarId,
       ).toBeNull();
+      expect(uploads.deleteImage).toHaveBeenCalledWith(`avatars/${run}-${seq}`);
     });
 
     it('cannot reserve a voice upload after the takeover revoked its session', async () => {
