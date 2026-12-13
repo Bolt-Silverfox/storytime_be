@@ -1,6 +1,9 @@
+import { PassThrough } from 'stream';
+import { v2 as cloudinary } from 'cloudinary';
 import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { PrismaAvatarRepository } from '@/avatar/repositories/prisma-avatar.repository';
+import { UploadService } from '@/upload/upload.service';
 import { PrismaAuthRepository } from './prisma-auth.repository';
 
 const describeDb = process.env.DATABASE_URL ? describe : describe.skip;
@@ -12,8 +15,11 @@ describeDb(
     const raw = new PrismaClient();
     const auth = new PrismaAuthRepository(prisma);
     const avatars = new PrismaAvatarRepository(prisma);
+    const uploads = new UploadService(prisma);
     const tag = `tko_${Date.now()}`;
     const WAIT_LIMIT_MS = 5000;
+
+    afterEach(() => jest.restoreAllMocks());
 
     afterAll(async () => {
       await raw.user.updateMany({
@@ -106,6 +112,74 @@ describeDb(
         (await raw.user.findUniqueOrThrow({ where: { id: admin.id } }))
           .preferredVoiceId,
       ).toBeNull();
+    });
+
+    it('completes both when an upload sweeps a stale reservation while the takeover runs', async () => {
+      const registrant = await raw.user.create({
+        data: { email: `${tag}_stale@example.com`, passwordHash: 'x' },
+      });
+      await raw.session.create({
+        data: {
+          userId: registrant.id,
+          token: `${tag}_stale_session`,
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      });
+      await raw.userUpload.create({
+        data: {
+          userId: registrant.id,
+          bytes: 10,
+          pending: true,
+          createdAt: new Date(Date.now() - 16 * 60_000),
+        },
+      });
+      jest.spyOn(cloudinary.uploader, 'upload_stream').mockImplementation(((
+        _o: unknown,
+        cb: (e: unknown, r?: unknown) => void,
+      ) => {
+        const stream = new PassThrough();
+        stream.on('finish', () =>
+          cb(undefined, {
+            public_id: `${tag}_stale_upload`,
+            resource_type: 'image',
+            secure_url: 'u',
+            bytes: 10,
+          }),
+        );
+        stream.resume();
+        return stream;
+      }) as never);
+
+      let takeover: Promise<unknown> | undefined;
+      let upload: Promise<unknown> | undefined;
+      await raw.$transaction(async (gate) => {
+        const [{ pid }] = await gate.$queryRaw<
+          { pid: number }[]
+        >`SELECT pg_backend_pid() AS pid`;
+        await gate.$queryRaw`SELECT id FROM sessions WHERE "userId" = ${registrant.id} FOR UPDATE`;
+        takeover = auth.linkGoogleAccountIfUnset(
+          registrant.id,
+          `g-${tag}-stale`,
+          {
+            verifiedEmail: registrant.email,
+            replacementPasswordHash: 'replaced',
+          },
+        );
+        takeover.catch(() => undefined);
+        const takeoverPid = await backendBlockedBy(pid);
+        upload = uploads.uploadImage(
+          { buffer: Buffer.from('x'), size: 10 } as Express.Multer.File,
+          'avatars',
+          { userId: registrant.id },
+        );
+        upload.catch(() => undefined);
+        await backendBlockedBy(takeoverPid);
+      });
+
+      await expect(takeover).resolves.toMatchObject({ count: 1 });
+      await expect(upload).resolves.toMatchObject({
+        public_id: `${tag}_stale_upload`,
+      });
     });
   },
 );

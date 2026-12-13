@@ -192,6 +192,7 @@ export class UploadService {
   ): Promise<string> {
     return this.prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`user_upload:${userId}`}))`;
+      await tx.$executeRaw`SELECT id FROM users WHERE id = ${userId} FOR KEY SHARE`;
       await tx.userUpload.deleteMany({
         where: {
           userId,
