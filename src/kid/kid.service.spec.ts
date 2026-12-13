@@ -149,6 +149,32 @@ describe('KidService', () => {
       }
     });
 
+    it.each([
+      ['reading', () => mockSharedStore.get],
+      ['creating', () => mockSharedStore.set],
+    ])(
+      'reads the kids from the database without the cache when %s the list generation never finishes',
+      async (_step, hanging) => {
+        jest.useFakeTimers();
+        try {
+          const kids = [
+            { id: 'kid-1', parentId: 'user-1', preferredVoiceId: null },
+          ];
+          repo.findAllByParentId.mockResolvedValue(kids);
+          hanging().mockReturnValue(new Promise(() => undefined));
+
+          const read = service.findAllByUser('user-1');
+          await jest.advanceTimersByTimeAsync(1000);
+
+          await expect(read).resolves.toEqual(kids);
+          expect(mockCacheManager.get).not.toHaveBeenCalled();
+          expect(mockCacheManager.set).not.toHaveBeenCalled();
+        } finally {
+          jest.useRealTimers();
+        }
+      },
+    );
+
     it('should return cached kids when present', async () => {
       const cached = [{ id: 'kid-cached' }];
       mockSharedStore.get.mockResolvedValue('generation-1');
@@ -348,6 +374,34 @@ describe('KidService', () => {
           expect.objectContaining({ name: dtos[1].name, parentId: userId }),
         ]),
       );
+    });
+
+    it('returns the kids from the database when the kid list cannot be invalidated', async () => {
+      const dbKids = [
+        { id: 'kid-1', parentId: 'user-1', preferredVoiceId: null },
+      ];
+      repo.findUserByIdNotDeleted.mockResolvedValue({ id: 'user-1' });
+      repo.createMany.mockResolvedValue(dbKids);
+      repo.findAllByParentId.mockResolvedValue(dbKids);
+      mockSharedStore.get.mockResolvedValue('generation-1');
+      mockSharedStore.set.mockResolvedValue(false);
+      mockCacheManager.get.mockResolvedValue([]);
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation(() => undefined);
+
+      try {
+        await expect(
+          service.createKids('user-1', [
+            { name: 'Kid 1', ageRange: '5-8', avatarId: 'avatar-1' },
+          ]),
+        ).resolves.toEqual(dbKids);
+        expect(warn).toHaveBeenCalledWith(
+          'Kid list cache not invalidated: the shared cache refused the new generation',
+        );
+      } finally {
+        warn.mockRestore();
+      }
     });
 
     it('should throw NotFoundException when parent is missing', async () => {
