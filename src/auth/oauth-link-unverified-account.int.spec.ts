@@ -2,6 +2,7 @@ import * as bcrypt from 'bcryptjs';
 import { randomBytes } from 'crypto';
 import {
   INestApplication,
+  InternalServerErrorException,
   NotFoundException,
   UnauthorizedException,
   ValidationPipe,
@@ -769,6 +770,47 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       'video',
     );
     expect(await prisma.voice.count({ where: { userId: id } })).toBe(0);
+  });
+
+  it('answers 401 when the owner takes over mid voice upload and cloning then fails', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    const { id } = await account(email);
+    elevenLabs.addVoice.mockImplementation(async () => {
+      await googleSignIn(email, `g-${email}`);
+      throw new Error('clone rejected');
+    });
+
+    await expect(
+      voiceLibrary.uploadVoiceFile(
+        { userId: id },
+        sessionOf(session.jwt),
+        voiceFile,
+        { name: 'Eve' },
+      ),
+    ).rejects.toBeInstanceOf(SessionRevokedError);
+
+    expect(uploads.deleteImage).toHaveBeenCalledWith(
+      `voices/${run}-${seq}`,
+      'video',
+    );
+    expect(await prisma.voice.count({ where: { userId: id } })).toBe(0);
+  });
+
+  it('keeps the cloning error when cloning fails under a live session', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    const { id } = await account(email);
+    elevenLabs.addVoice.mockRejectedValue(new Error('clone rejected'));
+
+    await expect(
+      voiceLibrary.uploadVoiceFile(
+        { userId: id },
+        sessionOf(session.jwt),
+        voiceFile,
+        { name: 'Eve' },
+      ),
+    ).rejects.toBeInstanceOf(InternalServerErrorException);
   });
 
   it('still uploads a voice under a live session', async () => {

@@ -49,6 +49,7 @@ describeDb('user_uploads (real Postgres)', () => {
       stream.resume();
       return stream;
     }) as never);
+    jest.spyOn(cloudinary.uploader, 'remove_tag').mockResolvedValue({});
   });
 
   afterEach(async () => {
@@ -211,6 +212,34 @@ describeDb('user_uploads (real Postgres)', () => {
           await raw.userUpload.deleteMany({ where: { userId, pending: true } });
         }),
       ).rejects.toBeInstanceOf(SessionRevokedError);
+    });
+
+    const failedUploadWhile = (cancel: () => Promise<unknown>) => {
+      jest.spyOn(cloudinary.uploader, 'upload_stream').mockImplementation(((
+        _o: unknown,
+        cb: (e: unknown, r?: unknown) => void,
+      ) => {
+        const stream = new PassThrough();
+        stream.on('finish', () => {
+          void cancel().then(() => cb(new Error('cdn down')));
+        });
+        stream.resume();
+        return stream;
+      }) as never);
+      return service.uploadImage(file(MB), 'avatars', { userId, sessionId });
+    };
+
+    it('answers session revoked when the upload fails after a takeover revoked the session', async () => {
+      await expect(
+        failedUploadWhile(() => raw.session.deleteMany({ where: { userId } })),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+      expect(await raw.userUpload.count({ where: { userId } })).toBe(0);
+    });
+
+    it('keeps the upload error when the upload fails under a live session', async () => {
+      await expect(failedUploadWhile(() => Promise.resolve())).rejects.toThrow(
+        'Image upload failed: cdn down',
+      );
     });
   });
 
