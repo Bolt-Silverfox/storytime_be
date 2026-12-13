@@ -110,7 +110,7 @@ describeDb('kid voice references (real Postgres)', () => {
     ]);
   });
 
-  it("does not create a kid pointing at another account's voice", async () => {
+  it('rejects preferredVoiceId when creating kids, since it is not a documented field', async () => {
     const otherVoice = await voiceOf(await newUser());
 
     const res = await http()
