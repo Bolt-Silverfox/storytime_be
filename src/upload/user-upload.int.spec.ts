@@ -178,6 +178,41 @@ describeDb('user_uploads (real Postgres)', () => {
     expect(await raw.userUpload.count({ where: { publicId } })).toBe(0);
   });
 
+  it('retries the sample of a deleted voice whose first destroy failed', async () => {
+    const publicId = `${tag}_sample_${counter}`;
+    await raw.voice.create({
+      data: {
+        userId,
+        name: 'Dad',
+        type: 'uploaded',
+        url: `https://res.cloudinary.com/x/video/upload/${publicId}.mp3`,
+        publicId,
+        isDeleted: true,
+        deletedAt: new Date(),
+      },
+    });
+    await raw.userUpload.create({
+      data: { userId, publicId, resourceType: 'video', bytes: MB },
+    });
+    jest
+      .spyOn(cloudinary.api, 'resources_by_tag')
+      .mockResolvedValue({ resources: [] } as never);
+    const destroy = jest
+      .spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValueOnce({ result: 'error' })
+      .mockResolvedValue({ result: 'ok' });
+    await expect(service.releaseRecorded(publicId, userId)).rejects.toThrow();
+
+    await new OrphanedUploadReconciler(prisma, service).reconcile(
+      Date.now() + 2 * 60 * 60_000,
+    );
+
+    expect(destroy).toHaveBeenLastCalledWith(publicId, {
+      resource_type: 'video',
+    });
+    expect(await raw.userUpload.count({ where: { publicId } })).toBe(0);
+  });
+
   it('keeps publicId unique and cascades on user delete', async () => {
     await raw.userUpload.create({
       data: { userId, publicId: `${tag}_dup`, bytes: 1 },
