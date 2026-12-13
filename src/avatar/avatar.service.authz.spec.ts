@@ -1,4 +1,5 @@
 import { PayloadTooLargeException } from '@nestjs/common';
+import { SessionRevokedError } from '@/prisma/live-session';
 import { AvatarService } from './avatar.service';
 import { HASH_SENTINELS } from '@/shared/testing/authz-harness';
 
@@ -105,6 +106,26 @@ describe('AvatarService user responses', () => {
     ])('passes it through for a %s', async (_label, run) => {
       upload.uploadImage.mockRejectedValueOnce(quota());
       await expect(run()).rejects.toBeInstanceOf(PayloadTooLargeException);
+    });
+  });
+
+  describe('a session revoked during the upload answers 401, not a generic 400', () => {
+    it.each([
+      [
+        'user avatar',
+        () => service.uploadAndAssignUserAvatar('u1', {} as never, owner, 's1'),
+      ],
+      [
+        'kid avatar',
+        () => service.uploadAndAssignKidAvatar('k1', {} as never, owner, 's1'),
+      ],
+      [
+        'create avatar',
+        () => service.createAvatar({ name: 'x' }, {} as never, false),
+      ],
+    ])('passes it through for a %s', async (_label, run) => {
+      upload.uploadImage.mockRejectedValueOnce(new SessionRevokedError());
+      await expect(run()).rejects.toBeInstanceOf(SessionRevokedError);
     });
   });
 
