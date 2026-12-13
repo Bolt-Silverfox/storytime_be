@@ -345,7 +345,7 @@ export class PrismaAuthRepository implements IAuthRepository {
     await tx.deviceToken.deleteMany({ where: { userId } });
     const voices = await tx.voice.findMany({
       where: { userId },
-      select: { id: true, type: true, isDeleted: true },
+      select: { id: true, type: true },
     });
     const voiceIds = voices.map(({ id }) => id);
     let kidsWithRetiredVoices: { parentId: string }[] = [];
@@ -377,10 +377,7 @@ export class PrismaAuthRepository implements IAuthRepository {
         ...new Set(kidsWithRetiredVoices.map(({ parentId }) => parentId)),
       ],
       retiredVoiceIds: voices
-        .filter(
-          ({ type, isDeleted }) =>
-            !isDeleted && type === (VoiceSourceType.UPLOADED as string),
-        )
+        .filter(({ type }) => type === (VoiceSourceType.UPLOADED as string))
         .map(({ id }) => id),
     };
   }

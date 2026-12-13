@@ -1019,6 +1019,24 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     }
   });
 
+  it('deletes the sample of a voice the registrant deleted before the takeover when its earlier release failed', async () => {
+    const { email, publicId } = await registrantWithUploadedVoice();
+    await prisma.voice.updateMany({
+      where: { publicId },
+      data: { isDeleted: true, deletedAt: new Date() },
+    });
+    const destroy = jest
+      .spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'ok' });
+    try {
+      expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+      await eventually(async () => (await ledgerRows(publicId)) === 0);
+    } finally {
+      destroy.mockRestore();
+    }
+  });
+
   it("keeps the sample's ledger row when its delete fails after the takeover", async () => {
     const { email, publicId } = await registrantWithUploadedVoice();
     const destroy = jest
