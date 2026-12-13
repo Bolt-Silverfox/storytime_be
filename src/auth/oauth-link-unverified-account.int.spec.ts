@@ -1029,7 +1029,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     }
   });
 
-  it("retires the registrant's cloned voices and uploads when the owner takes over", async () => {
+  it("retires the registrant's cloned voices and upload reservations when the owner takes over", async () => {
     const email = nextEmail();
     await register(email);
     const { id } = await account(email);
@@ -1050,9 +1050,12 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
         selectedSecondVoiceId: voice.id,
       },
     });
-    await prisma.userUpload.create({ data: { userId: id, bytes: 10 } });
     await prisma.userUpload.create({
-      data: { userId: id, publicId: `avatars/${run}-kept-${seq}`, bytes: 10 },
+      data: { userId: id, bytes: 10, pending: true },
+    });
+    const keptAvatar = `avatars/${run}-kept-${seq}`;
+    await prisma.userUpload.create({
+      data: { userId: id, publicId: keptAvatar, bytes: 10 },
     });
 
     expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
@@ -1067,7 +1070,12 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     expect(
       await prisma.userUsage.findUniqueOrThrow({ where: { userId: id } }),
     ).toMatchObject({ selectedSecondVoiceId: null });
-    expect(await prisma.userUpload.count({ where: { userId: id } })).toBe(0);
+    expect(
+      await prisma.userUpload.findMany({
+        where: { userId: id },
+        select: { publicId: true, pending: true },
+      }),
+    ).toEqual([{ publicId: keptAvatar, pending: false }]);
   });
 
   it("clears other accounts' references to the registrant's retired voice", async () => {
