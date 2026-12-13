@@ -258,6 +258,37 @@ describeDb('user_uploads (real Postgres)', () => {
     expect(await raw.userUpload.count({ where: { publicId } })).toBe(0);
   });
 
+  it('keeps a deletion owed again during the owed pass pending, even when the claimed one is in use', async () => {
+    const publicId = `${tag}_reowed_${counter}`;
+    await raw.userUpload.create({
+      data: {
+        userId,
+        publicId,
+        resourceType: 'image',
+        bytes: MB,
+        pending: true,
+        createdAt: new Date(Date.now() - 2 * 60 * 60_000),
+      },
+    });
+    jest
+      .spyOn(cloudinary.api, 'resources_by_tag')
+      .mockResolvedValue({ resources: [] } as never);
+    jest
+      .spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'error' });
+    jest.spyOn(service, 'isInUse').mockImplementation(async (id) => {
+      await service.deleteImage(id).catch(() => undefined);
+      return true;
+    });
+
+    await new OrphanedUploadReconciler(prisma, service).reconcile(
+      Date.now() - 1000,
+    );
+
+    const row = await raw.userUpload.findUniqueOrThrow({ where: { publicId } });
+    expect(row.pending).toBe(true);
+  });
+
   it('keeps publicId unique and cascades on user delete', async () => {
     await raw.userUpload.create({
       data: { userId, publicId: `${tag}_dup`, bytes: 1 },
