@@ -98,6 +98,41 @@ describe('KidService', () => {
       expect(repo.findAllByParentId).toHaveBeenCalledWith(userId);
     });
 
+    it('reads the kids from the database when the cache cannot be read', async () => {
+      const kids = [
+        { id: 'kid-1', parentId: 'user-1', preferredVoiceId: null },
+      ];
+      repo.findAllByParentId.mockResolvedValue(kids);
+      mockCacheManager.get.mockRejectedValueOnce(new Error('cache down'));
+
+      await expect(service.findAllByUser('user-1')).resolves.toEqual(kids);
+    });
+
+    it('reads the kids from the database when the cached list cannot be read', async () => {
+      const kids = [
+        { id: 'kid-1', parentId: 'user-1', preferredVoiceId: null },
+      ];
+      repo.findAllByParentId.mockResolvedValue(kids);
+      mockCacheManager.get
+        .mockResolvedValueOnce('generation-1')
+        .mockRejectedValueOnce(new Error('cache down'));
+
+      await expect(service.findAllByUser('user-1')).resolves.toEqual(kids);
+    });
+
+    it('still answers when the kid list cannot be cached', async () => {
+      const kids = [
+        { id: 'kid-1', parentId: 'user-1', preferredVoiceId: null },
+      ];
+      repo.findAllByParentId.mockResolvedValue(kids);
+      mockCacheManager.get.mockResolvedValue(null);
+      mockCacheManager.set
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(new Error('cache down'));
+
+      await expect(service.findAllByUser('user-1')).resolves.toEqual(kids);
+    });
+
     it('should return cached kids when present', async () => {
       const cached = [{ id: 'kid-cached' }];
       mockCacheManager.get.mockResolvedValue(cached);

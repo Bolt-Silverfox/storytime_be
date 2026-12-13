@@ -1229,6 +1229,59 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     ]);
   });
 
+  it('does not let a kid list read from before the takeover refill the cache after it', async () => {
+    const email = nextEmail();
+    await register(email);
+    const { id } = await account(email);
+    const voice = await prisma.voice.create({
+      data: {
+        userId: id,
+        name: 'eve',
+        type: 'uploaded',
+        elevenLabsVoiceId: `el-${run}-${seq}`,
+      },
+    });
+    const kid = await prisma.kid.create({
+      data: { parentId: id, name: 'Kid', preferredVoiceId: voice.id },
+    });
+    const repository = new PrismaKidRepository(
+      prisma as unknown as PrismaService,
+    );
+    const kids = new KidService(
+      repository,
+      {} as VoiceService,
+      cache,
+      new EventEmitter2(),
+    );
+    const readKids = repository.findAllByParentId.bind(repository);
+    let readFinished!: () => void;
+    const finishedReading = new Promise<void>((resolve) => {
+      readFinished = resolve;
+    });
+    let resume!: () => void;
+    const resumed = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    jest
+      .spyOn(repository, 'findAllByParentId')
+      .mockImplementationOnce(async (parentId: string) => {
+        const rows = await readKids(parentId);
+        readFinished();
+        await resumed;
+        return rows;
+      });
+
+    const staleRead = kids.findAllByUser(id);
+    await finishedReading;
+    expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+    resume();
+    await staleRead;
+
+    expect(await kids.findAllByUser(id)).toEqual([
+      expect.objectContaining({ id: kid.id, preferredVoiceId: null }),
+    ]);
+  });
+
   it.each([
     ['account_created', 'email_verified'],
     ['email_verified', 'email_verified'],

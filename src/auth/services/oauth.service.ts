@@ -27,7 +27,7 @@ import {
   VerifiedEmailLink,
 } from '../repositories';
 import { errorKind } from '@/shared/utils/error-kind';
-import { CACHE_KEYS } from '@/shared/constants/cache-keys.constants';
+import { invalidateKidList } from '@/kid/kid-list-cache';
 import { AppEvents } from '@/shared/events';
 
 const KID_LIST_INVALIDATION_WAIT_MS = 1000;
@@ -231,7 +231,7 @@ export class OAuthService {
     if (parentIds.length === 0) return;
     const deletions = Promise.allSettled(
       parentIds.map((parentId) =>
-        this.cacheManager.del(CACHE_KEYS.USER_KIDS(parentId)),
+        invalidateKidList(this.cacheManager, parentId),
       ),
     ).then((results) => {
       for (const result of results) {

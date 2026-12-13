@@ -30,6 +30,7 @@ export const CACHE_KEYS = {
   USER_PREFERENCES: (userId: string) => `user:${userId}:preferences`,
   KID_PROFILE: (kidId: string) => `kid:${kidId}:profile`,
   USER_KIDS: (userId: string) => `user:${userId}:kids`,
+  USER_KIDS_GENERATION: (userId: string) => `user:${userId}:kids:generation`,
 
   // Subscription caches
   SUBSCRIPTION_STATUS: (userId: string) => `subscription:status:${userId}`,

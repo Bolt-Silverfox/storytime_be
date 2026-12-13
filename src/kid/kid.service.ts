@@ -20,6 +20,7 @@ import {
   CACHE_TTL_MS,
 } from '@/shared/constants/cache-keys.constants';
 import { AppEvents, KidCreatedEvent, KidDeletedEvent } from '@/shared/events';
+import { currentKidListKey, invalidateKidList } from './kid-list-cache';
 
 @Injectable()
 export class KidService {
@@ -40,7 +41,7 @@ export class KidService {
   ): Promise<void> {
     await Promise.all([
       this.cacheManager.del(CACHE_KEYS.KID_PROFILE(kidId)),
-      this.cacheManager.del(CACHE_KEYS.USER_KIDS(userId)),
+      invalidateKidList(this.cacheManager, userId),
     ]);
   }
 
@@ -91,8 +92,8 @@ export class KidService {
    */
   async findAllByUser(userId: string) {
     // Check cache first
-    const cacheKey = CACHE_KEYS.USER_KIDS(userId);
-    const cached = await this.cacheManager.get(cacheKey);
+    const cacheKey = await currentKidListKey(this.cacheManager, userId);
+    const cached = cacheKey && (await this.readCachedKidList(cacheKey));
     if (cached) {
       return cached;
     }
@@ -103,9 +104,30 @@ export class KidService {
     const result = kids.map((k: KidWithRelations) => this.transformKid(k));
 
     // Cache for 5 minutes
-    await this.cacheManager.set(cacheKey, result, CACHE_TTL_MS.USER_DATA);
+    if (cacheKey) {
+      await this.writeCachedKidList(cacheKey, result);
+    }
 
     return result;
+  }
+
+  private async readCachedKidList(cacheKey: string): Promise<unknown> {
+    try {
+      return await this.cacheManager.get(cacheKey);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async writeCachedKidList(
+    cacheKey: string,
+    kids: unknown,
+  ): Promise<void> {
+    try {
+      await this.cacheManager.set(cacheKey, kids, CACHE_TTL_MS.USER_DATA);
+    } catch {
+      return;
+    }
   }
 
   async findOne(kidId: string, userId: string) {
@@ -244,7 +266,7 @@ export class KidService {
     await this.kidRepository.createMany(userId, kidData);
 
     // Invalidate user's kids cache after bulk creation
-    await this.cacheManager.del(CACHE_KEYS.USER_KIDS(userId));
+    await invalidateKidList(this.cacheManager, userId);
 
     // Fetch them back to return full structures
     return this.findAllByUser(userId);
