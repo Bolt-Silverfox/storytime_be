@@ -13,6 +13,8 @@ import {
 const RESOURCE_TYPES = ['image', 'video', 'raw'] as const;
 const MIN_ASSET_AGE_MS = 2 * STALE_RESERVATION_MS;
 const PAGE_SIZE = 500;
+const OWED_RETRY_MS = 60 * 60_000;
+const OWED_BATCH = 50;
 
 type Outcome = 'destroyed' | 'cleared' | 'kept';
 
@@ -23,6 +25,13 @@ interface TaggedAsset {
   resource_type: string;
   created_at: string;
   context?: { custom?: Record<string, string> };
+}
+
+interface OwedUpload {
+  id: string;
+  publicId: string | null;
+  resourceType: string | null;
+  createdAt: Date;
 }
 
 @Injectable()
@@ -65,12 +74,80 @@ export class OrphanedUploadReconciler {
         }
       }
     }
+    await this.settleOwedDeletions(now, summary);
     if (summary.destroyed + summary.cleared + summary.kept + summary.failed) {
       this.logger.log(
         `Orphaned upload reconciliation: ${JSON.stringify(summary)}`,
       );
     }
     return summary;
+  }
+
+  private async settleOwedDeletions(
+    now: number,
+    summary: ReconcileSummary,
+  ): Promise<void> {
+    let owed: OwedUpload[];
+    try {
+      owed = await this.prisma.userUpload.findMany({
+        where: {
+          pending: true,
+          publicId: { not: null },
+          createdAt: { lt: new Date(now - OWED_RETRY_MS) },
+        },
+        select: {
+          id: true,
+          publicId: true,
+          resourceType: true,
+          createdAt: true,
+        },
+        orderBy: { createdAt: 'asc' },
+        take: OWED_BATCH,
+      });
+    } catch (error) {
+      this.logger.error(
+        `Could not list uploads owed a deletion: ${describeError(error)}`,
+      );
+      return;
+    }
+    for (const row of owed) {
+      try {
+        const outcome = await this.settleOwed(row, now);
+        if (outcome) summary[outcome]++;
+      } catch (error) {
+        summary.failed++;
+        this.logger.error(
+          `Could not delete owed asset "${row.publicId}": ${describeError(error)}`,
+        );
+      }
+    }
+  }
+
+  private async settleOwed(
+    row: OwedUpload,
+    now: number,
+  ): Promise<Outcome | null> {
+    const publicId = row.publicId as string;
+    const { count } = await this.prisma.userUpload.updateMany({
+      where: { id: row.id, pending: true, createdAt: row.createdAt },
+      data: { createdAt: new Date(now) },
+    });
+    if (count === 0) return null;
+    if (await this.uploads.isInUse(publicId)) {
+      await this.prisma.userUpload.updateMany({
+        where: { id: row.id, pending: true },
+        data: { pending: false },
+      });
+      return 'kept';
+    }
+    const { result } = (await cloudinary.uploader.destroy(publicId, {
+      resource_type: row.resourceType ?? 'image',
+    })) as { result?: string };
+    if (result !== 'ok' && result !== 'not found') {
+      throw new Error(`Cloudinary answered "${result}" to the destroy`);
+    }
+    await this.prisma.userUpload.deleteMany({ where: { id: row.id } });
+    return 'destroyed';
   }
 
   private async listPending(resourceType: string): Promise<TaggedAsset[]> {

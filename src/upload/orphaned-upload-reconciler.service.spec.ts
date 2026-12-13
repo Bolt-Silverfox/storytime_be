@@ -13,9 +13,16 @@ type Row = {
   publicId: string | null;
   bytes: number;
   pending: boolean;
+  resourceType?: string | null;
+  createdAt?: Date;
 };
 
-type Where = { id?: string; publicId?: string; pending?: boolean };
+type Where = {
+  id?: string;
+  publicId?: string | { not: null };
+  pending?: boolean;
+  createdAt?: Date | { lt: Date };
+};
 
 type Asset = {
   public_id: string;
@@ -30,10 +37,21 @@ const minutesAgo = (n: number) => new Date(NOW - n * MINUTE).toISOString();
 
 function fakePrisma() {
   const rows: Row[] = [];
+  const matchesPublicId = (r: Row, w: Where) =>
+    w.publicId === undefined ||
+    (typeof w.publicId === 'object'
+      ? r.publicId !== null
+      : r.publicId === w.publicId);
+  const matchesCreatedAt = (r: Row, w: Where) =>
+    w.createdAt === undefined ||
+    (w.createdAt instanceof Date
+      ? r.createdAt?.getTime() === w.createdAt.getTime()
+      : (r.createdAt?.getTime() ?? 0) < w.createdAt.lt.getTime());
   const matches = (r: Row, w: Where) =>
     (w.id === undefined || r.id === w.id) &&
-    (w.publicId === undefined || r.publicId === w.publicId) &&
-    (w.pending === undefined || r.pending === w.pending);
+    matchesPublicId(r, w) &&
+    (w.pending === undefined || r.pending === w.pending) &&
+    matchesCreatedAt(r, w);
   return {
     rows,
     avatar: { count: jest.fn().mockResolvedValue(0) },
@@ -42,6 +60,25 @@ function fakePrisma() {
     userUpload: {
       findFirst: jest.fn(({ where }: { where: Where }) =>
         Promise.resolve(rows.find((r) => matches(r, where)) ?? null),
+      ),
+      findMany: jest.fn(({ where, take }: { where: Where; take: number }) =>
+        Promise.resolve(
+          rows
+            .filter((r) => matches(r, where))
+            .sort(
+              (a, b) =>
+                (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0),
+            )
+            .slice(0, take)
+            .map((r) => ({ ...r })),
+        ),
+      ),
+      updateMany: jest.fn(
+        ({ where, data }: { where: Where; data: Partial<Row> }) => {
+          const hit = rows.filter((r) => matches(r, where));
+          hit.forEach((r) => Object.assign(r, data));
+          return Promise.resolve({ count: hit.length });
+        },
       ),
       deleteMany: jest.fn(({ where }: { where: Where }) => {
         const before = rows.length;
@@ -353,5 +390,133 @@ describe('OrphanedUploadReconciler', () => {
 
     expect(destroy).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledWith(expect.stringContaining('rate limited'));
+  });
+  describe('uploads owed a deletion', () => {
+    const owed = (id: string, ageMinutes: number): Row => ({
+      id,
+      userId: 'u1',
+      publicId: `asset-${id}`,
+      resourceType: 'video',
+      bytes: 5,
+      pending: true,
+      createdAt: new Date(NOW - ageMinutes * MINUTE),
+    });
+
+    it('destroys an owed upload older than an hour and drops its row', async () => {
+      prisma.rows.push(owed('o1', 61));
+
+      const summary = await reconciler.reconcile(NOW);
+
+      expect(destroy).toHaveBeenCalledWith('asset-o1', {
+        resource_type: 'video',
+      });
+      expect(prisma.rows).toHaveLength(0);
+      expect(summary).toEqual({ destroyed: 1, cleared: 0, kept: 0, failed: 0 });
+    });
+
+    it('leaves an owed upload younger than an hour alone', async () => {
+      prisma.rows.push(owed('o1', 59));
+
+      const summary = await reconciler.reconcile(NOW);
+
+      expect(destroy).not.toHaveBeenCalled();
+      expect(prisma.rows).toHaveLength(1);
+      expect(summary).toEqual({ destroyed: 0, cleared: 0, kept: 0, failed: 0 });
+    });
+
+    it('records an owed upload again instead of destroying it while something points at it', async () => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      prisma.avatar.count.mockResolvedValue(1);
+      prisma.rows.push(owed('o1', 61));
+
+      const summary = await reconciler.reconcile(NOW);
+
+      expect(destroy).not.toHaveBeenCalled();
+      expect(prisma.rows).toEqual([
+        expect.objectContaining({ id: 'o1', pending: false }),
+      ]);
+      expect(summary).toEqual({ destroyed: 0, cleared: 0, kept: 1, failed: 0 });
+    });
+
+    it('checks for use only after it has claimed the row', async () => {
+      prisma.rows.push(owed('o1', 61));
+      let claimedAtCheck: boolean | undefined;
+      prisma.avatar.count.mockImplementation(() => {
+        claimedAtCheck = prisma.rows[0].createdAt?.getTime() === NOW;
+        return Promise.resolve(0);
+      });
+
+      await reconciler.reconcile(NOW);
+
+      expect(claimedAtCheck).toBe(true);
+    });
+
+    it('counts an owed asset Cloudinary no longer has as destroyed', async () => {
+      destroy.mockResolvedValue({ result: 'not found' });
+      prisma.rows.push(owed('o1', 61));
+
+      const summary = await reconciler.reconcile(NOW);
+
+      expect(prisma.rows).toHaveLength(0);
+      expect(summary).toEqual({ destroyed: 1, cleared: 0, kept: 0, failed: 0 });
+    });
+
+    it('keeps the row for a later run when the destroy fails, and carries on', async () => {
+      const error = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      destroy
+        .mockResolvedValueOnce({ result: 'error' })
+        .mockResolvedValueOnce({ result: 'ok' });
+      prisma.rows.push(owed('o1', 62), owed('o2', 61));
+
+      const summary = await reconciler.reconcile(NOW);
+
+      expect(prisma.rows).toEqual([
+        expect.objectContaining({
+          id: 'o1',
+          pending: true,
+          createdAt: new Date(NOW),
+        }),
+      ]);
+      expect(summary).toEqual({ destroyed: 1, cleared: 0, kept: 0, failed: 1 });
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('asset-o1'));
+    });
+
+    it('skips an owed upload another instance claimed first', async () => {
+      prisma.rows.push(owed('o1', 61));
+      prisma.userUpload.updateMany.mockResolvedValueOnce({ count: 0 });
+
+      const summary = await reconciler.reconcile(NOW);
+
+      expect(destroy).not.toHaveBeenCalled();
+      expect(prisma.rows).toHaveLength(1);
+      expect(summary).toEqual({ destroyed: 0, cleared: 0, kept: 0, failed: 0 });
+    });
+
+    it('destroys at most 50 owed uploads in one run', async () => {
+      for (let i = 0; i < 51; i++) prisma.rows.push(owed(`o${i}`, 61 + i));
+
+      await reconciler.reconcile(NOW);
+
+      expect(destroy).toHaveBeenCalledTimes(50);
+      expect(destroy).not.toHaveBeenCalledWith('asset-o0', expect.anything());
+    });
+
+    it('still settles tagged assets when the owed rows cannot be read', async () => {
+      const error = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      prisma.userUpload.findMany.mockRejectedValue(new Error('db down'));
+      tagged.push(asset('orphan', 45));
+
+      await expect(reconciler.reconcile(NOW)).resolves.toEqual({
+        destroyed: 1,
+        cleared: 0,
+        kept: 0,
+        failed: 0,
+      });
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('db down'));
+    });
   });
 });

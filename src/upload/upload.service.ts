@@ -206,6 +206,7 @@ export class UploadService {
       await tx.userUpload.deleteMany({
         where: {
           userId,
+          publicId: null,
           pending: true,
           createdAt: { lt: new Date(Date.now() - STALE_RESERVATION_MS) },
         },
@@ -441,6 +442,7 @@ export class UploadService {
       await this.prisma.userUpload.deleteMany({ where: { publicId } });
     } catch (error) {
       this.logger.error('Cloudinary delete error:', error);
+      await this.oweDeletion(publicId);
       if (error instanceof InternalServerErrorException) {
         throw error;
       }
@@ -448,6 +450,19 @@ export class UploadService {
         `Delete failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
       );
     }
+  }
+
+  private async oweDeletion(publicId: string): Promise<void> {
+    await this.prisma.userUpload
+      .updateMany({
+        where: { publicId },
+        data: { pending: true, createdAt: new Date() },
+      })
+      .catch((error: unknown) =>
+        this.logger.error(
+          `Failed to keep asset "${publicId}" owed for deletion: ${describeError(error)}`,
+        ),
+      );
   }
 
   async uploadAudioBuffer(buffer: Buffer, filename: string): Promise<string> {
