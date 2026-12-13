@@ -113,7 +113,7 @@ describe('UserController responses never carry credential hashes', () => {
     expect(upload.uploadImage).toHaveBeenCalledWith(
       expect.anything(),
       'avatars',
-      { userId: ALICE, exempt: false },
+      { userId: ALICE, exempt: false, sessionId: `session-${ALICE}` },
     );
     expectNoCredentials(res.body);
   });
