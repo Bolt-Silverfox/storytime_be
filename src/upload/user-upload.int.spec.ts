@@ -1,9 +1,10 @@
 import { PayloadTooLargeException } from '@nestjs/common';
+import { SessionRevokedError } from '@/prisma/live-session';
 import { PassThrough } from 'stream';
 import { v2 as cloudinary } from 'cloudinary';
 import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { UploadService } from './upload.service';
+import { UploadService, uploadOwner } from './upload.service';
 
 jest.mock('@/shared/constants/upload.constants', () => ({
   ...jest.requireActual('@/shared/constants/upload.constants'),
@@ -118,5 +119,80 @@ describeDb('user_uploads (real Postgres)', () => {
     ).rejects.toMatchObject({ code: 'P2002' });
     await raw.user.delete({ where: { id: userId } });
     expect(await raw.userUpload.count({ where: { userId } })).toBe(0);
+  });
+
+  describe('when the reservation is cancelled while the file uploads', () => {
+    let sessionId: string;
+
+    beforeEach(async () => {
+      sessionId = (
+        await raw.session.create({
+          data: {
+            userId,
+            token: `${tag}_session_${counter}`,
+            expiresAt: new Date(Date.now() + 60_000),
+          },
+        })
+      ).id;
+      jest
+        .spyOn(cloudinary.uploader, 'destroy')
+        .mockResolvedValue({ result: 'ok' });
+    });
+
+    const uploadWhile = (cancel: () => Promise<unknown>) => {
+      jest.spyOn(cloudinary.uploader, 'upload_stream').mockImplementation(((
+        _o: unknown,
+        cb: (e: unknown, r?: unknown) => void,
+      ) => {
+        const stream = new PassThrough();
+        stream.on('finish', () => {
+          void cancel().then(() =>
+            cb(undefined, {
+              public_id: `${tag}_cancelled_${counter}`,
+              resource_type: 'image',
+              secure_url: 'u',
+              bytes: MB,
+            }),
+          );
+        });
+        stream.resume();
+        return stream;
+      }) as never);
+      return service.uploadImage(file(MB), 'avatars', { userId, sessionId });
+    };
+
+    it('answers session revoked when a takeover revoked the session', async () => {
+      await expect(
+        uploadWhile(async () => {
+          await raw.session.deleteMany({ where: { userId } });
+          await raw.userUpload.deleteMany({ where: { userId, pending: true } });
+        }),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+      expect(cloudinary.uploader.destroy).toHaveBeenCalledWith(
+        `${tag}_cancelled_${counter}`,
+        { resource_type: 'image' },
+      );
+      expect(await raw.userUpload.count({ where: { userId } })).toBe(0);
+    });
+
+    it('keeps the original error when the session is still live', async () => {
+      await expect(
+        uploadWhile(() =>
+          raw.userUpload.deleteMany({ where: { userId, pending: true } }),
+        ),
+      ).rejects.toMatchObject({ code: 'P2025' });
+    });
+  });
+
+  it('carries the session of the caller into the upload owner', () => {
+    expect(
+      uploadOwner({
+        userId: 'u-1',
+        userRole: 'user',
+        email: 'a@b.c',
+        expiry: 0,
+        authSessionId: 's-1',
+      }),
+    ).toEqual({ userId: 'u-1', exempt: false, sessionId: 's-1' });
   });
 });
