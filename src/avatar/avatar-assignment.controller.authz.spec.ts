@@ -108,7 +108,7 @@ describe('AvatarAssignmentController authorization', () => {
     expect(avatars.uploadAndAssignUserAvatar).toHaveBeenLastCalledWith(
       ALICE,
       expect.anything(),
-      { userId: ALICE, exempt: false },
+      { userId: ALICE, exempt: false, sessionId: `session-${ALICE}` },
       `session-${ALICE}`,
     );
     await http()
@@ -119,7 +119,7 @@ describe('AvatarAssignmentController authorization', () => {
     expect(avatars.uploadAndAssignUserAvatar).toHaveBeenLastCalledWith(
       ALICE,
       expect.anything(),
-      { userId: ALICE, exempt: false },
+      { userId: ALICE, exempt: false, sessionId: `session-${ALICE}` },
       `session-${ALICE}`,
     );
   });
@@ -155,7 +155,7 @@ describe('AvatarAssignmentController authorization', () => {
     expect(avatars.uploadAndAssignKidAvatar).toHaveBeenLastCalledWith(
       ALICE_KID,
       expect.objectContaining({ mimetype: 'image/png' }),
-      { userId: ALICE, exempt: false },
+      { userId: ALICE, exempt: false, sessionId: `session-${ALICE}` },
       `session-${ALICE}`,
     );
     await http()
@@ -167,7 +167,7 @@ describe('AvatarAssignmentController authorization', () => {
     expect(avatars.uploadAndAssignKidAvatar).toHaveBeenLastCalledWith(
       BOB_KID,
       expect.anything(),
-      { userId: ADMIN, exempt: true },
+      { userId: ADMIN, exempt: true, sessionId: `session-${ADMIN}` },
       `session-${ADMIN}`,
     );
   });
