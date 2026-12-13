@@ -254,6 +254,7 @@ export class VoiceController {
     // Lock voice for free users who haven't locked one yet.
     // Must happen before setPreferredVoice to prevent out-of-sync state.
     if (!access.isPremium && !access.lockedVoiceId) {
+      await this.voiceService.assertSelectableVoice(userId, body.voiceId);
       const locked = await this.voiceQuotaService.lockFreeUserVoice(
         userId,
         body.voiceId,

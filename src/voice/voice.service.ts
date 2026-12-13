@@ -61,6 +61,10 @@ export class VoiceService {
     return this.preference.setPreferredVoice(userId, dto);
   }
 
+  assertSelectableVoice(userId: string, voiceId: string): Promise<void> {
+    return this.preference.assertSelectableVoice(userId, voiceId);
+  }
+
   // --- Get the preferred voice for a user ---
   getPreferredVoice(userId: string): Promise<VoiceResponseDto> {
     return this.preference.getPreferredVoice(userId);
