@@ -5,6 +5,7 @@ import {
   ConflictException,
   NotFoundException,
   ForbiddenException,
+  Logger,
 } from '@nestjs/common';
 import { KidService } from './kid.service';
 import { KID_REPOSITORY } from './repositories/kid.repository.interface';
@@ -30,10 +31,16 @@ const mockVoiceService = {
   findOrCreateElevenLabsVoice: jest.fn(),
 };
 
+const mockSharedStore = {
+  get: jest.fn(),
+  set: jest.fn(),
+};
+
 const mockCacheManager = {
   get: jest.fn().mockResolvedValue(null),
   set: jest.fn(),
   del: jest.fn(),
+  stores: [mockSharedStore],
 };
 
 const mockEventEmitter = {
@@ -59,6 +66,8 @@ describe('KidService', () => {
     repo = module.get(KID_REPOSITORY);
     jest.clearAllMocks();
     mockCacheManager.get.mockResolvedValue(null);
+    mockSharedStore.get.mockResolvedValue(undefined);
+    mockSharedStore.set.mockResolvedValue(true);
     repo.countParentRecommendations.mockResolvedValue(0);
   });
 
@@ -98,26 +107,26 @@ describe('KidService', () => {
       expect(repo.findAllByParentId).toHaveBeenCalledWith(userId);
     });
 
-    it('reads the kids from the database when the cache cannot be read', async () => {
+    it('reads the kids from the database without caching them when the shared cache is down', async () => {
       const kids = [
         { id: 'kid-1', parentId: 'user-1', preferredVoiceId: null },
       ];
       repo.findAllByParentId.mockResolvedValue(kids);
-      mockCacheManager.get.mockRejectedValueOnce(new Error('cache down'));
+      mockSharedStore.set.mockResolvedValue(false);
 
       await expect(service.findAllByUser('user-1')).resolves.toEqual(kids);
+      expect(mockCacheManager.set).not.toHaveBeenCalled();
     });
 
-    it('reads the kids from the database when the cached list cannot be read', async () => {
+    it('reads the kids from the database when the list generation cannot be read', async () => {
       const kids = [
         { id: 'kid-1', parentId: 'user-1', preferredVoiceId: null },
       ];
       repo.findAllByParentId.mockResolvedValue(kids);
-      mockCacheManager.get
-        .mockResolvedValueOnce('generation-1')
-        .mockRejectedValueOnce(new Error('cache down'));
+      mockSharedStore.get.mockRejectedValue(new SyntaxError('corrupt entry'));
 
       await expect(service.findAllByUser('user-1')).resolves.toEqual(kids);
+      expect(mockCacheManager.set).not.toHaveBeenCalled();
     });
 
     it('still answers when the kid list cannot be cached', async () => {
@@ -125,16 +134,24 @@ describe('KidService', () => {
         { id: 'kid-1', parentId: 'user-1', preferredVoiceId: null },
       ];
       repo.findAllByParentId.mockResolvedValue(kids);
-      mockCacheManager.get.mockResolvedValue(null);
-      mockCacheManager.set
-        .mockResolvedValueOnce(undefined)
-        .mockRejectedValueOnce(new Error('cache down'));
+      mockCacheManager.set.mockRejectedValueOnce(new Error('cache down'));
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation(() => undefined);
 
-      await expect(service.findAllByUser('user-1')).resolves.toEqual(kids);
+      try {
+        await expect(service.findAllByUser('user-1')).resolves.toEqual(kids);
+        expect(warn).toHaveBeenCalledWith(
+          'Kid list cache write failed: cache down',
+        );
+      } finally {
+        warn.mockRestore();
+      }
     });
 
     it('should return cached kids when present', async () => {
       const cached = [{ id: 'kid-cached' }];
+      mockSharedStore.get.mockResolvedValue('generation-1');
       mockCacheManager.get.mockResolvedValue(cached);
 
       const result = await service.findAllByUser('user-1');

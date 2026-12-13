@@ -4,6 +4,7 @@ import {
   NotFoundException,
   ForbiddenException,
   BadRequestException,
+  Logger,
 } from '@nestjs/common';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Cache } from 'cache-manager';
@@ -24,6 +25,8 @@ import { currentKidListKey, invalidateKidList } from './kid-list-cache';
 
 @Injectable()
 export class KidService {
+  private readonly logger = new Logger(KidService.name);
+
   constructor(
     @Inject(KID_REPOSITORY)
     private readonly kidRepository: IKidRepository,
@@ -93,7 +96,7 @@ export class KidService {
   async findAllByUser(userId: string) {
     // Check cache first
     const cacheKey = await currentKidListKey(this.cacheManager, userId);
-    const cached = cacheKey && (await this.readCachedKidList(cacheKey));
+    const cached = cacheKey && (await this.cacheManager.get(cacheKey));
     if (cached) {
       return cached;
     }
@@ -111,22 +114,18 @@ export class KidService {
     return result;
   }
 
-  private async readCachedKidList(cacheKey: string): Promise<unknown> {
-    try {
-      return await this.cacheManager.get(cacheKey);
-    } catch {
-      return undefined;
-    }
-  }
-
   private async writeCachedKidList(
     cacheKey: string,
     kids: unknown,
   ): Promise<void> {
     try {
       await this.cacheManager.set(cacheKey, kids, CACHE_TTL_MS.USER_DATA);
-    } catch {
-      return;
+    } catch (error) {
+      this.logger.warn(
+        `Kid list cache write failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
     }
   }
 
