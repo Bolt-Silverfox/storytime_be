@@ -290,6 +290,12 @@ export class PrismaAuthRepository implements IAuthRepository {
     const verified = authority;
     return this.prisma.$transaction(
       async (tx) => {
+        await tx.$queryRaw`
+          SELECT id FROM users
+          WHERE id = ${userId}
+            OR "preferredVoiceId" IN (SELECT id FROM voices WHERE "userId" = ${userId})
+          ORDER BY id
+          FOR UPDATE`;
         const [owner] = await tx.$queryRaw<
           { isEmailVerified: boolean; onboardingStatus: OnboardingStatus }[]
         >`
