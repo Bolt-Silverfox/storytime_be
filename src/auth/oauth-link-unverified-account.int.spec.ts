@@ -1088,7 +1088,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     }
   });
 
-  it('still deletes the retired voice sample when the kid list cache cannot be cleared', async () => {
+  it('signs in and still deletes the retired voice sample when the kid list cache cannot be cleared', async () => {
     const { email, publicId } = await registrantWithUploadedVoice();
     const { id } = await account(email);
     await prisma.kid.create({
@@ -1107,11 +1107,57 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       .spyOn(cache, 'del')
       .mockRejectedValue(new Error('cache unavailable'));
     try {
-      await googleSignIn(email, `g-${email}`);
+      expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
 
       await untilCleanupDone(async () => (await ledgerRows(publicId)) === 0);
     } finally {
       cacheDel.mockRestore();
+      destroy.mockRestore();
+    }
+  });
+
+  it('signs in when clearing the kid list cache never finishes', async () => {
+    const { email, publicId } = await registrantWithUploadedVoice();
+    const { id } = await account(email);
+    await prisma.kid.create({
+      data: {
+        parentId: id,
+        name: 'Kid',
+        preferredVoiceId: (
+          await prisma.voice.findFirstOrThrow({ where: { publicId } })
+        ).id,
+      },
+    });
+    const destroy = jest
+      .spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'ok' });
+    const cacheDel = jest
+      .spyOn(cache, 'del')
+      .mockReturnValue(new Promise(() => undefined));
+    try {
+      expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+      await untilCleanupDone(async () => (await ledgerRows(publicId)) === 0);
+    } finally {
+      cacheDel.mockRestore();
+      destroy.mockRestore();
+    }
+  });
+
+  it('deletes the sample of a voice the registrant deleted before the takeover when its earlier release failed', async () => {
+    const { email, publicId } = await registrantWithUploadedVoice();
+    await prisma.voice.updateMany({
+      where: { publicId },
+      data: { isDeleted: true, deletedAt: new Date() },
+    });
+    const destroy = jest
+      .spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'ok' });
+    try {
+      expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+      await untilCleanupDone(async () => (await ledgerRows(publicId)) === 0);
+    } finally {
       destroy.mockRestore();
     }
   });

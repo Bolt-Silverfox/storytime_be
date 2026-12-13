@@ -454,7 +454,7 @@ describe('VoiceController', () => {
       );
 
       expect(mockVoiceService.uploadVoiceFile).toHaveBeenCalledWith(
-        { userId: 'user-1', exempt: false },
+        { userId: 'user-1', exempt: false, sessionId: 'session-1' },
         'session-1',
         file,
         { name: 'Dad' },
@@ -474,7 +474,7 @@ describe('VoiceController', () => {
       await controller.uploadVoiceFile(file, { name: 'Dad' }, admin);
 
       expect(mockVoiceService.uploadVoiceFile).toHaveBeenCalledWith(
-        { userId: 'a-1', exempt: true },
+        { userId: 'a-1', exempt: true, sessionId: 'session-a' },
         'session-a',
         file,
         { name: 'Dad' },

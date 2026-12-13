@@ -723,6 +723,22 @@ describe('VoiceLibraryService', () => {
         );
       });
 
+      it('still deletes the clone when freeing the sample fails, then reports that failure', async () => {
+        const failure = new InternalServerErrorException('Delete failed');
+        mockUploadService.releaseRecorded.mockRejectedValue(failure);
+
+        await expect(service.deleteVoice('user-1', VOICE_ID)).rejects.toBe(
+          failure,
+        );
+        expect(mockElevenLabsProvider.deleteVoice).toHaveBeenCalledWith(
+          CLONE_ID,
+        );
+        expect(mockVoiceRepository.clearElevenLabsVoiceId).toHaveBeenCalledWith(
+          VOICE_ID,
+          'user-1',
+        );
+      });
+
       it('deletes the clone on a retry after the voice and sample are already gone', async () => {
         mockVoiceRepository.findByIdAndUser.mockResolvedValue(
           cloned({ isDeleted: true }),

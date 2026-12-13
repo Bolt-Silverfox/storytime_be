@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { AppEvents, UserVoicesRetiredEvent } from '@/shared/events';
 import { errorKind } from '@/shared/utils/error-kind';
@@ -19,6 +19,7 @@ export class VoiceRetirementListener {
       try {
         await this.voiceLibrary.deleteVoice(userId, voiceId);
       } catch (error) {
+        if (error instanceof NotFoundException) continue;
         this.logger.warn(
           `Retired voice ${voiceId} still has a sample or clone to delete: ${errorKind(error)}`,
         );
