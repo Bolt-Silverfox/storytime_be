@@ -13,6 +13,7 @@ import {
   AVATAR_REPOSITORY,
   ReplacementData,
 } from './repositories';
+import { SessionRevokedError } from '@/prisma/live-session';
 
 @Injectable()
 export class AvatarService {
@@ -49,7 +50,11 @@ export class AvatarService {
         owner,
       );
     } catch (error) {
-      if (error instanceof PayloadTooLargeException) throw error;
+      if (
+        error instanceof PayloadTooLargeException ||
+        error instanceof SessionRevokedError
+      )
+        throw error;
       this.logger.error(
         `Failed to upload ${entityType} avatar to Cloudinary:`,
         error,
@@ -139,7 +144,11 @@ export class AvatarService {
           owner,
         );
       } catch (error) {
-        if (error instanceof PayloadTooLargeException) throw error;
+        if (
+          error instanceof PayloadTooLargeException ||
+          error instanceof SessionRevokedError
+        )
+          throw error;
         this.logger.error('Failed to upload image to Cloudinary:', error);
         throw new BadRequestException('Failed to upload image');
       }
