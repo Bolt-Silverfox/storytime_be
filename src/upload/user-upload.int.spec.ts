@@ -182,6 +182,36 @@ describeDb('user_uploads (real Postgres)', () => {
         ),
       ).rejects.toMatchObject({ code: 'P2025' });
     });
+
+    it('keeps the original error when the session lookup fails', async () => {
+      jest
+        .spyOn(prisma.session, 'count')
+        .mockRejectedValue(new Error('database unavailable'));
+
+      await expect(
+        uploadWhile(async () => {
+          await raw.session.deleteMany({ where: { userId } });
+          await raw.userUpload.deleteMany({ where: { userId, pending: true } });
+        }),
+      ).rejects.toMatchObject({ code: 'P2025' });
+    });
+
+    it('answers session revoked when only this session was revoked', async () => {
+      await raw.session.create({
+        data: {
+          userId,
+          token: `${tag}_other_session_${counter}`,
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      });
+
+      await expect(
+        uploadWhile(async () => {
+          await raw.session.delete({ where: { id: sessionId } });
+          await raw.userUpload.deleteMany({ where: { userId, pending: true } });
+        }),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+    });
   });
 
   it('carries the session of the caller into the upload owner', () => {
