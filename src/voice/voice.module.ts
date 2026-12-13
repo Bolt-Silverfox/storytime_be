@@ -28,6 +28,7 @@ import { VoicePreferenceService } from './services/voice-preference.service';
 import { VoiceLibraryService } from './services/voice-library.service';
 import { VoiceUsageService } from './services/voice-usage.service';
 import { VoiceIdResolverService } from './services/voice-id-resolver.service';
+import { OrphanedCloneReconciler } from './services/orphaned-clone-reconciler.service';
 import { TTS_BATCH_QUEUE_NAME } from './queue/tts-batch-queue.constants';
 import { TtsBatchQueueService } from './queue/tts-batch-queue.service';
 import { TtsBatchProcessor } from './queue/tts-batch.processor';
@@ -67,6 +68,7 @@ import {
     VoiceLibraryService,
     VoiceUsageService,
     VoiceIdResolverService,
+    OrphanedCloneReconciler,
     TextToSpeechService,
     SpeechToTextService,
     ElevenLabsTTSProvider,

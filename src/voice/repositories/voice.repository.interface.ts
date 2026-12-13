@@ -1,6 +1,12 @@
 import type { Voice, Prisma } from '@prisma/client';
 import type { LiveSessionRef } from '@/prisma/live-session';
 
+export interface RetiredClone {
+  id: string;
+  elevenLabsVoiceId: string;
+  deletedAt: Date;
+}
+
 // ==================== Repository Interface ====================
 export interface IVoiceRepository {
   // Create a voice record and return the full row
@@ -34,6 +40,16 @@ export interface IVoiceRepository {
 
   // Permanently remove a voice row (used to release a failed reservation)
   hardDeleteVoice(id: string): Promise<void>;
+
+  retireUnreleasedClone(id: string, elevenLabsVoiceId: string): Promise<void>;
+
+  findRetiredClones(before: Date, take: number): Promise<RetiredClone[]>;
+
+  claimRetiredClone(clone: RetiredClone, at: Date): Promise<boolean>;
+
+  forgetRetiredClone(id: string, elevenLabsVoiceId: string): Promise<void>;
+
+  isVoiceSelected(id: string): Promise<boolean>;
 
   // List a user's non-deleted voices
   findManyByUserNotDeleted(userId: string): Promise<Voice[]>;

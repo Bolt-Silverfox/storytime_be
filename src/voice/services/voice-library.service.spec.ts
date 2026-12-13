@@ -38,6 +38,11 @@ const mockVoiceRepository: Record<keyof IVoiceRepository, jest.Mock> = {
   isSessionLive: jest.fn().mockResolvedValue(true),
   updateVoice: jest.fn(),
   hardDeleteVoice: jest.fn(),
+  retireUnreleasedClone: jest.fn(),
+  findRetiredClones: jest.fn(),
+  claimRetiredClone: jest.fn(),
+  forgetRetiredClone: jest.fn(),
+  isVoiceSelected: jest.fn(),
   findByIdAndUser: jest.fn(),
   softDeleteOwnedIfUnreferenced: jest.fn(),
   clearElevenLabsVoiceId: jest.fn(),
@@ -212,6 +217,7 @@ describe('VoiceLibraryService', () => {
         elevenLabsVoiceId: 'el-1',
       });
       mockVoiceRepository.hardDeleteVoice.mockResolvedValue(undefined);
+      mockVoiceRepository.retireUnreleasedClone.mockResolvedValue(undefined);
       mockVoiceRepository.isSessionLive.mockResolvedValue(true);
     });
 
@@ -342,9 +348,10 @@ describe('VoiceLibraryService', () => {
         'video',
       );
       expect(mockVoiceRepository.hardDeleteVoice).toHaveBeenCalledWith('v1');
+      expect(mockVoiceRepository.retireUnreleasedClone).not.toHaveBeenCalled();
     });
 
-    it('logs and still reports the original error when deleting the cloned voice fails', async () => {
+    it('keeps the reserved row as the record of a clone it could not delete, and reports the original error', async () => {
       const failure = new Error('db down');
       mockVoiceRepository.completeUploadedVoice.mockRejectedValue(failure);
       mockElevenLabsProvider.deleteVoice.mockRejectedValue(
@@ -357,7 +364,30 @@ describe('VoiceLibraryService', () => {
       ).rejects.toBe(failure);
 
       expect(logged).toHaveBeenCalledWith(expect.stringContaining('el-1'));
-      expect(mockVoiceRepository.hardDeleteVoice).toHaveBeenCalledWith('v1');
+      expect(mockVoiceRepository.retireUnreleasedClone).toHaveBeenCalledWith(
+        'v1',
+        'el-1',
+      );
+      expect(mockVoiceRepository.hardDeleteVoice).not.toHaveBeenCalled();
+      logged.mockRestore();
+    });
+
+    it('logs and still reports the original error when keeping that record fails', async () => {
+      const failure = new Error('db down');
+      mockVoiceRepository.completeUploadedVoice.mockRejectedValue(failure);
+      mockElevenLabsProvider.deleteVoice.mockRejectedValue(
+        new Error('elevenlabs down'),
+      );
+      mockVoiceRepository.retireUnreleasedClone.mockRejectedValueOnce(
+        new Error('row gone'),
+      );
+      const logged = jest.spyOn(Logger.prototype, 'error').mockImplementation();
+
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toBe(failure);
+
+      expect(logged).toHaveBeenCalledWith(expect.stringContaining('row gone'));
       logged.mockRestore();
     });
 
