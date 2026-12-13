@@ -21,6 +21,13 @@ import {
   IVoiceUserRepository,
 } from '../repositories';
 
+function systemVoiceKey(voiceId: string): VoiceType | undefined {
+  const key: string = VOICE_TYPE_MIGRATION_MAP[voiceId] ?? voiceId;
+  return Object.values<string>(VoiceType).includes(key)
+    ? (key as VoiceType)
+    : undefined;
+}
+
 /**
  * Manages a parent's preferred (default) voice selection.
  *
@@ -41,24 +48,7 @@ export class VoicePreferenceService {
     userId: string,
     dto: SetPreferredVoiceDto,
   ): Promise<VoiceResponseDto> {
-    let voice: Voice | null;
-
-    // Check if the voiceId is a VoiceType enum key (e.g. "NIMBUS") or migrated name
-    let voiceTypeKey = dto.voiceId as VoiceType;
-    const migrated = VOICE_TYPE_MIGRATION_MAP[dto.voiceId];
-    if (migrated) {
-      voiceTypeKey = migrated;
-    }
-
-    if (Object.values(VoiceType).includes(voiceTypeKey)) {
-      const config = VOICE_CONFIG[voiceTypeKey];
-      voice = await this.voiceRepository.findSystemVoiceByElevenLabsId(
-        config.elevenLabsId,
-      );
-    } else {
-      voice = await this.voiceRepository.findFirstByIdNotDeleted(dto.voiceId);
-    }
-
+    const voice = await this.findSelectableVoice(userId, dto.voiceId);
     const result =
       voice &&
       (await this.userRepository.updatePreferredVoiceWithInclude(
@@ -79,6 +69,32 @@ export class VoicePreferenceService {
     }
 
     return this.mapper.toVoiceResponseWithKey(result.preferredVoice);
+  }
+
+  async assertSelectableVoice(userId: string, voiceId: string): Promise<void> {
+    if (
+      !systemVoiceKey(voiceId) &&
+      !(await this.findSelectableVoice(userId, voiceId))
+    ) {
+      throw new NotFoundException(
+        `Voice "${voiceId}" not found. Please select a valid voice.`,
+      );
+    }
+  }
+
+  private async findSelectableVoice(
+    userId: string,
+    voiceId: string,
+  ): Promise<Voice | null> {
+    const key = systemVoiceKey(voiceId);
+    const voice = key
+      ? await this.voiceRepository.findSystemVoiceByElevenLabsId(
+          VOICE_CONFIG[key].elevenLabsId,
+        )
+      : await this.voiceRepository.findFirstByIdNotDeleted(voiceId);
+    return voice && (voice.userId === null || voice.userId === userId)
+      ? voice
+      : null;
   }
 
   // --- Get the preferred voice for a user ---
