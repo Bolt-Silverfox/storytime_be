@@ -85,6 +85,7 @@ export class VoiceLibraryService {
       ),
     );
     if (!reserved) {
+      await this.throwIfSessionRevoked(caller);
       throw new ForbiddenException(
         `You have reached the limit of ${cap} custom voices.`,
       );

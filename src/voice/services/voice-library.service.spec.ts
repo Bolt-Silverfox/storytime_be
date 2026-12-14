@@ -349,6 +349,15 @@ describe('VoiceLibraryService', () => {
       expect(mockElevenLabsProvider.addVoice).not.toHaveBeenCalled();
     });
 
+    it('answers session revoked instead of the cap 403 when the session was revoked', async () => {
+      mockVoiceRepository.createUploadedVoiceWithinCap.mockResolvedValue(null);
+      mockVoiceRepository.isSessionLive.mockResolvedValue(false);
+
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+    });
+
     it('deletes the Cloudinary file and the reserved row when the clone fails', async () => {
       mockElevenLabsProvider.addVoice.mockRejectedValue(new Error('boom'));
 
