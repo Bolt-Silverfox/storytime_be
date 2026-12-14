@@ -1,4 +1,4 @@
-import { publicIdsInUrl } from './asset-url';
+import { escapesCloudinaryPath, publicIdsInUrl } from './asset-url';
 
 describe('publicIdsInUrl', () => {
   const base = 'https://res.cloudinary.com/demo/image/upload';
@@ -10,24 +10,6 @@ describe('publicIdsInUrl', () => {
         'storytime/avatars/foo.png',
       ]),
     );
-  });
-
-  it('names the same asset when its path is percent-encoded', () => {
-    expect(
-      publicIdsInUrl(`${base}/v1/%73torytime/avatars/f%6Fo.png`),
-    ).toContain('storytime/avatars/foo');
-  });
-
-  it('decodes the valid escapes around a malformed one', () => {
-    expect(
-      publicIdsInUrl(`${base}/a%ZZb/%73torytime/avatars/foo.png`),
-    ).toContain('storytime/avatars/foo');
-  });
-
-  it('does not throw on an escape that is not valid UTF-8', () => {
-    expect(
-      publicIdsInUrl(`${base}/%E0%A4%A/storytime/avatars/foo.png`),
-    ).toContain('storytime/avatars/foo');
   });
 
   it('ignores transformations, the version, the query and the fragment', () => {
@@ -49,5 +31,34 @@ describe('publicIdsInUrl', () => {
     expect(publicIdsInUrl('storytime/avatars/foo?x=1#y')).toContain(
       'storytime/avatars/foo',
     );
+  });
+
+  it('names at most the last eight segments of a very deep path', () => {
+    const ids = publicIdsInUrl(
+      `${base}/${'a/'.repeat(10_000)}storytime/avatars/foo.png`,
+    );
+
+    expect(ids).toContain('storytime/avatars/foo');
+    expect(ids.length).toBeLessThanOrEqual(16);
+  });
+});
+
+describe('escapesCloudinaryPath', () => {
+  it.each([
+    'https://res.cloudinary.com/demo/image/upload/v1/%73torytime/avatars/foo.png',
+    'https://res-1.cloudinary.com/demo/image/upload/v1/storytime/avatars/f%6Fo.png',
+    'https://res.cloudinary.com/demo/image/upload/v1/storytime\\avatars/foo.png',
+    'https://res%2Ecloudinary.com/demo/image/upload/v1/storytime/avatars/foo.png',
+  ])('flags %s', (url) => {
+    expect(escapesCloudinaryPath(url)).toBe(true);
+  });
+
+  it.each([
+    'https://res.cloudinary.com/demo/image/upload/v1/storytime/avatars/foo.png?a=%20',
+    'https://image.pollinations.ai/prompt/cute%20cartoon%20bunny',
+    'https://notcloudinary.com/x/%73torytime/avatars/foo.png',
+    'not a url %73',
+  ])('accepts %s', (url) => {
+    expect(escapesCloudinaryPath(url)).toBe(false);
   });
 });

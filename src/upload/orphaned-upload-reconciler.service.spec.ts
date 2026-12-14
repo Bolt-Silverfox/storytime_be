@@ -54,18 +54,9 @@ function fakePrisma() {
     matchesCreatedAt(r, w);
   return {
     rows,
-    avatar: {
-      count: jest.fn().mockResolvedValue(0),
-      findMany: jest.fn().mockResolvedValue([]),
-    },
-    voice: {
-      count: jest.fn().mockResolvedValue(0),
-      findMany: jest.fn().mockResolvedValue([]),
-    },
-    story: {
-      count: jest.fn().mockResolvedValue(0),
-      findMany: jest.fn().mockResolvedValue([]),
-    },
+    avatar: { count: jest.fn().mockResolvedValue(0) },
+    voice: { count: jest.fn().mockResolvedValue(0) },
+    story: { count: jest.fn().mockResolvedValue(0) },
     userUpload: {
       findFirst: jest.fn(({ where }: { where: Where }) =>
         Promise.resolve(rows.find((r) => matches(r, where)) ?? null),

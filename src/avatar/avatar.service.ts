@@ -177,7 +177,7 @@ export class AvatarService {
       throw new BadRequestException('Avatar URL is required');
     }
     if (!uploadResult) {
-      await this.uploadService.assertNotOwedDeletion(avatarUrl);
+      await this.uploadService.assertAttachableUrl(avatarUrl);
     }
 
     try {
@@ -218,7 +218,7 @@ export class AvatarService {
     };
 
     if (!file && updateAvatarDto.url) {
-      await this.uploadService.assertNotOwedDeletion(updateAvatarDto.url);
+      await this.uploadService.assertAttachableUrl(updateAvatarDto.url);
     }
 
     if (file) {

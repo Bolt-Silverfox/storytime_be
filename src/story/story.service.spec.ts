@@ -28,7 +28,7 @@ const mockGuestSessionService = {
 
 const mockUploadService = {
   uploadAudioBuffer: jest.fn().mockResolvedValue('url'),
-  assertNotOwedDeletion: jest.fn().mockResolvedValue(undefined),
+  assertAttachableUrl: jest.fn().mockResolvedValue(undefined),
 };
 
 const mockStoryRepository = {
@@ -177,7 +177,7 @@ describe('StoryService - Library & Generation', () => {
     const owed = new ConflictException('This image is being deleted');
 
     it('refuses to create a story whose cover is an image owed a deletion', async () => {
-      mockUploadService.assertNotOwedDeletion.mockRejectedValueOnce(owed);
+      mockUploadService.assertAttachableUrl.mockRejectedValueOnce(owed);
 
       await expect(
         service.createStory({
@@ -188,7 +188,7 @@ describe('StoryService - Library & Generation', () => {
         } as never),
       ).rejects.toBe(owed);
 
-      expect(mockUploadService.assertNotOwedDeletion).toHaveBeenCalledWith(
+      expect(mockUploadService.assertAttachableUrl).toHaveBeenCalledWith(
         'https://cdn/owed.png',
       );
       expect(prisma.createStoryRaw).not.toHaveBeenCalled();
@@ -196,7 +196,7 @@ describe('StoryService - Library & Generation', () => {
 
     it('refuses to point a story cover at an image owed a deletion', async () => {
       prisma.findUniqueStoryRaw.mockResolvedValue({ id: 'story-1' });
-      mockUploadService.assertNotOwedDeletion.mockRejectedValueOnce(owed);
+      mockUploadService.assertAttachableUrl.mockRejectedValueOnce(owed);
 
       await expect(
         service.updateStory('story-1', {
@@ -204,7 +204,7 @@ describe('StoryService - Library & Generation', () => {
         }),
       ).rejects.toBe(owed);
 
-      expect(mockUploadService.assertNotOwedDeletion).toHaveBeenCalledWith(
+      expect(mockUploadService.assertAttachableUrl).toHaveBeenCalledWith(
         'https://cdn/owed.png',
       );
       expect(prisma.updateStoryRaw).not.toHaveBeenCalled();

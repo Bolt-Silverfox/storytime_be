@@ -195,7 +195,7 @@ export class StoryService {
     const audioUrl = data.audioUrl;
 
     if (data.coverImageUrl) {
-      await this.uploadService.assertNotOwedDeletion(data.coverImageUrl);
+      await this.uploadService.assertAttachableUrl(data.coverImageUrl);
     }
 
     const story = await this.storyRepository.createStoryRaw({
@@ -247,7 +247,7 @@ export class StoryService {
     if (!story) throw new NotFoundException('Story not found');
 
     if (data.coverImageUrl) {
-      await this.uploadService.assertNotOwedDeletion(data.coverImageUrl);
+      await this.uploadService.assertAttachableUrl(data.coverImageUrl);
     }
 
     const updatedStory = await this.storyRepository.updateStoryRaw({
