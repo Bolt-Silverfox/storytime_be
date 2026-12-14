@@ -29,6 +29,13 @@ export async function isSessionLive(
   return live > 0;
 }
 
+export async function lockUser(
+  tx: Prisma.TransactionClient,
+  userId: string,
+): Promise<void> {
+  await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
+}
+
 export async function lockUserForLiveSession(
   tx: Prisma.TransactionClient,
   userId: string,

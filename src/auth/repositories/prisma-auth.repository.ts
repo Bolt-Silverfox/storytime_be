@@ -16,7 +16,7 @@ import type {
   UserIP,
 } from '@prisma/client';
 import { OnboardingStatus, Prisma } from '@prisma/client';
-import { lockUserForLiveSession } from '../../prisma/live-session';
+import { lockUser, lockUserForLiveSession } from '../../prisma/live-session';
 import { isTokenExpired } from '../services/token-expiry';
 import { TokenType } from '../dto/auth.dto';
 import {
@@ -395,18 +395,24 @@ export class PrismaAuthRepository implements IAuthRepository {
   }
 
   async deleteAllUserSessions(userId: string): Promise<void> {
-    await this.prisma.session.deleteMany({ where: { userId } });
+    await this.prisma.$transaction(async (tx) => {
+      await lockUser(tx, userId);
+      await tx.session.deleteMany({ where: { userId } });
+    });
   }
 
   async deleteOtherSessions(
     userId: string,
     exceptSessionId: string,
   ): Promise<void> {
-    await this.prisma.session.deleteMany({
-      where: {
-        userId,
-        id: { not: exceptSessionId },
-      },
+    await this.prisma.$transaction(async (tx) => {
+      await lockUser(tx, userId);
+      await tx.session.deleteMany({
+        where: {
+          userId,
+          id: { not: exceptSessionId },
+        },
+      });
     });
   }
 

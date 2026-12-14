@@ -1,5 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
+import { PrismaUserRepository } from '@/user/repositories/prisma-user.repository';
+import { PrismaUserCleanupRepository } from '@/shared/repositories/prisma-user-cleanup.repository';
 import { PrismaAuthRepository } from './prisma-auth.repository';
 
 const describeDb = process.env.DATABASE_URL ? describe : describe.skip;
@@ -8,6 +10,8 @@ describeDb('logout and the user-row lock (real Postgres)', () => {
   const prisma = new PrismaService();
   const raw = new PrismaClient();
   const repository = new PrismaAuthRepository(prisma);
+  const users = new PrismaUserRepository(prisma);
+  const cleanup = new PrismaUserCleanupRepository(prisma);
   const tag = `logoutlock_${Date.now()}`;
   const BLOCKED_WAIT_LIMIT_MS = 5000;
 
@@ -40,32 +44,54 @@ describeDb('logout and the user-row lock (real Postgres)', () => {
     }
   };
 
-  it('waits for a write holding the user row before it deletes the session', async () => {
-    const user = await raw.user.create({
-      data: { email: `${tag}@example.com`, passwordHash: 'x' },
-    });
-    const session = await raw.session.create({
-      data: {
-        userId: user.id,
-        token: `${tag}_token`,
-        expiresAt: new Date(Date.now() + 60_000),
-      },
-    });
-    let logout: Promise<void> | undefined;
-    let liveWhileHeld = 0;
+  const revocations: [
+    string,
+    (userId: string, sessionId: string) => Promise<unknown>,
+  ][] = [
+    ['logout', (_userId, sessionId) => repository.deleteSession(sessionId)],
+    ['logout-all', (userId) => repository.deleteAllUserSessions(userId)],
+    [
+      'revoking the other sessions',
+      (userId) => repository.deleteOtherSessions(userId, 'another-session'),
+    ],
+    ['account deletion', (userId) => users.deleteAllUserSessions(userId)],
+    [
+      'the user-deleted cleanup',
+      (userId) => cleanup.softDeleteUserSessions(userId),
+    ],
+  ];
 
-    await raw.$transaction(async (tx) => {
-      const [{ pid }] = await tx.$queryRaw<
-        { pid: number }[]
-      >`SELECT pg_backend_pid() AS pid`;
-      await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
-      logout = repository.deleteSession(session.id);
-      await untilBlockedByOrSettled(pid, logout);
-      liveWhileHeld = await tx.session.count({ where: { id: session.id } });
-    });
-    await logout;
+  it.each(revocations)(
+    '%s waits for a write holding the user row before it revokes the session',
+    async (label, revoke) => {
+      const email = `${tag}_${label.replace(/\W/g, '')}@example.com`;
+      const user = await raw.user.create({
+        data: { email, passwordHash: 'x' },
+      });
+      const session = await raw.session.create({
+        data: {
+          userId: user.id,
+          token: `${email}_token`,
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      });
+      const live = { id: session.id, isDeleted: false };
+      let revocation: Promise<unknown> | undefined;
+      let liveWhileHeld = 0;
 
-    expect(liveWhileHeld).toBe(1);
-    expect(await raw.session.count({ where: { id: session.id } })).toBe(0);
-  });
+      await raw.$transaction(async (tx) => {
+        const [{ pid }] = await tx.$queryRaw<
+          { pid: number }[]
+        >`SELECT pg_backend_pid() AS pid`;
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
+        revocation = revoke(user.id, session.id);
+        await untilBlockedByOrSettled(pid, revocation);
+        liveWhileHeld = await tx.session.count({ where: live });
+      });
+      await revocation;
+
+      expect(liveWhileHeld).toBe(1);
+      expect(await raw.session.count({ where: live })).toBe(0);
+    },
+  );
 });
