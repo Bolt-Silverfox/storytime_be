@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
+import { v2 as cloudinary } from 'cloudinary';
 import { PrismaService } from '@/prisma/prisma.service';
 import { UploadService } from '@/upload/upload.service';
 import { AvatarService } from './avatar.service';
@@ -109,6 +110,57 @@ describeDb('attaching an avatar image by url (real Postgres)', () => {
     );
 
     expect(avatar.url).toBe(url);
+  });
+
+  it('creates a system avatar from an image in a folder that ends like an owed one', async () => {
+    const publicId = `avatars/${tag}_deep_${n}`;
+    await ledger(publicId, true);
+    const url = urlOf(`other/${publicId}`);
+
+    const avatar = await service.createAvatar(
+      { name: `${tag}_i${n}`, url },
+      noFile,
+      true,
+    );
+
+    expect(avatar.url).toBe(url);
+  });
+
+  describe('with a configured cloud', () => {
+    const configured = cloudinary.config().cloud_name;
+    beforeEach(() => {
+      cloudinary.config({ cloud_name: 'demo' });
+    });
+    afterEach(() => {
+      cloudinary.config({ cloud_name: configured });
+    });
+
+    it('creates a system avatar from another cloud with the id of an owed upload', async () => {
+      const publicId = `avatars/${tag}_cloud_${n}`;
+      await ledger(publicId, true);
+      const url = urlOf(publicId).replace('/demo/', '/another/');
+
+      const avatar = await service.createAvatar(
+        { name: `${tag}_j${n}`, url },
+        noFile,
+        true,
+      );
+
+      expect(avatar.url).toBe(url);
+    });
+
+    it('still refuses an owed upload on the configured cloud', async () => {
+      const publicId = `avatars/${tag}_own_${n}`;
+      await ledger(publicId, true);
+
+      await expect(
+        service.createAvatar(
+          { name: `${tag}_k${n}`, url: urlOf(publicId) },
+          noFile,
+          true,
+        ),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
   });
 
   it('creates a system avatar from a url the ledger does not hold', async () => {
