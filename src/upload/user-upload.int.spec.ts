@@ -347,6 +347,44 @@ describeDb('user_uploads (real Postgres)', () => {
     },
   );
 
+  it('finds an encoded reference on a later page after the last row of a page is deleted', async () => {
+    const publicId = `storytime/avatars/${tag}_paged_${counter}`;
+    await raw.avatar.createMany({
+      data: Array.from({ length: 201 }, (_, i) => ({
+        name: `${tag}_pg_${i}`,
+        url: `https://res.cloudinary.com/demo/image/upload/v1/%6Fther_${tag}_${i}.png`,
+      })),
+    });
+    const [last] = await raw.avatar.findMany({
+      where: { name: { startsWith: `${tag}_pg_` } },
+      orderBy: { id: 'desc' },
+      take: 1,
+    });
+    await raw.avatar.update({
+      where: { id: last.id },
+      data: {
+        url: `https://res.cloudinary.com/demo/image/upload/v1/%73torytime/avatars/${tag}_paged_${counter}.png`,
+      },
+    });
+    const read = prisma.avatar.findMany.bind(prisma.avatar) as (
+      args: unknown,
+    ) => Promise<{ id: string }[]>;
+    let pages = 0;
+    jest.spyOn(prisma.avatar, 'findMany').mockImplementation(((args: unknown) =>
+      read(args).then(async (rows) => {
+        if (pages++ === 0 && rows.length > 0) {
+          await raw.avatar.delete({ where: { id: rows[rows.length - 1].id } });
+        }
+        return rows;
+      })) as never);
+
+    try {
+      expect(await service.isInUse(publicId)).toBe(true);
+    } finally {
+      await raw.avatar.deleteMany({ where: { name: { startsWith: tag } } });
+    }
+  });
+
   it('does not count a deleted voice whose url is percent-encoded as a use', async () => {
     const publicId = `storytime/avatars/${tag}_gone_${counter}`;
     await raw.voice.create({

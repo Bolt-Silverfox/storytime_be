@@ -20,12 +20,10 @@ import { publicIdsInUrl } from './asset-url';
 
 const ENCODED_REFERENCE_PAGE = 200;
 
-type EncodedPage = (page: {
-  take: number;
-  orderBy: { id: 'asc' };
-  cursor?: { id: string };
-  skip?: number;
-}) => Promise<{ id: string; url: string | null }[]>;
+type EncodedPage = (
+  after: { id?: { gt: string } },
+  page: { take: number; orderBy: { id: 'asc' } },
+) => Promise<{ id: string; url: string | null }[]>;
 
 export const STALE_RESERVATION_MS = 15 * 60_000;
 export const PENDING_UPLOAD_TAG = 'st-upload-pending';
@@ -426,22 +424,22 @@ export class UploadService {
     const encoded = { contains: '%' };
     const select = { id: true, url: true };
     const sources: EncodedPage[] = [
-      (page) =>
+      (after, page) =>
         this.prisma.avatar.findMany({
-          where: { url: encoded },
+          where: { url: encoded, ...after },
           select,
           ...page,
         }),
-      (page) =>
+      (after, page) =>
         this.prisma.voice.findMany({
-          where: { url: encoded, isDeleted: false },
+          where: { url: encoded, isDeleted: false, ...after },
           select,
           ...page,
         }),
-      (page) =>
+      (after, page) =>
         this.prisma.story
           .findMany({
-            where: { coverImageUrl: encoded },
+            where: { coverImageUrl: encoded, ...after },
             select: { id: true, coverImageUrl: true },
             ...page,
           })
@@ -459,12 +457,11 @@ export class UploadService {
     source: EncodedPage,
     publicId: string,
   ): Promise<boolean> {
-    let cursor: string | undefined;
+    let last: string | undefined;
     for (;;) {
-      const rows = await source({
+      const rows = await source(last ? { id: { gt: last } } : {}, {
         take: ENCODED_REFERENCE_PAGE,
         orderBy: { id: 'asc' },
-        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
       });
       if (
         rows.some(
@@ -475,7 +472,7 @@ export class UploadService {
         return true;
       }
       if (rows.length < ENCODED_REFERENCE_PAGE) return false;
-      cursor = rows[rows.length - 1].id;
+      last = rows[rows.length - 1].id;
     }
   }
 
