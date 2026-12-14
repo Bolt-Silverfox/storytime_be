@@ -301,6 +301,67 @@ describeDb('user_uploads (real Postgres)', () => {
     expect(row.pending).toBe(true);
   });
 
+  describe('isInUse', () => {
+    const cdn = 'https://res.cloudinary.com/demo/image/upload/v1';
+    const story = (coverImageUrl: string) =>
+      raw.story.create({
+        data: {
+          title: `${tag}_st_${counter}`,
+          description: 'd',
+          language: 'en',
+          coverImageUrl,
+          audioUrl: '',
+          isInteractive: false,
+          ageMin: 1,
+          ageMax: 2,
+        },
+      });
+    const refs: [string, (url: string) => Promise<unknown>][] = [
+      [
+        'an avatar',
+        (url) =>
+          raw.avatar.create({
+            data: { name: `${tag}_av_${counter}_${url.length}`, url },
+          }),
+      ],
+      [
+        'a live voice',
+        (url) =>
+          raw.voice.create({
+            data: { userId, name: 'Dad', type: 'uploaded', url },
+          }),
+      ],
+      ['a story cover', story],
+    ];
+
+    afterEach(async () => {
+      await raw.avatar.deleteMany({ where: { name: { startsWith: tag } } });
+      await raw.story.deleteMany({ where: { title: { startsWith: tag } } });
+    });
+
+    it.each(refs)(
+      'counts a Cloudinary url of %s naming the upload',
+      async (_label, attach) => {
+        const publicId = `storytime/avatars/${tag}_ref_${counter}`;
+        await attach(`${cdn}/${publicId}.png?_a=1`);
+
+        expect(await service.isInUse(publicId)).toBe(true);
+      },
+    );
+
+    it.each(refs)(
+      'does not count %s that only mentions the upload in its query, a longer id or another host',
+      async (_label, attach) => {
+        const publicId = `storytime/avatars/${tag}_near_${counter}`;
+        await attach(`${cdn}/other.png?x=${publicId}`);
+        await attach(`${cdn}/${publicId}-extra.png`);
+        await attach(`https://example.org/${publicId}.png`);
+
+        expect(await service.isInUse(publicId)).toBe(false);
+      },
+    );
+  });
+
   it('keeps publicId unique and cascades on user delete', async () => {
     await raw.userUpload.create({
       data: { userId, publicId: `${tag}_dup`, bytes: 1 },

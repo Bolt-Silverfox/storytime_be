@@ -1,15 +1,17 @@
 const MAX_PUBLIC_ID_SEGMENTS = 8;
 
-const pathOf = (url: string): string => {
+const onCloudinary = (url: string): boolean => {
   try {
-    return new URL(url).pathname;
+    const host = new URL(url).hostname;
+    return host === 'cloudinary.com' || host.endsWith('.cloudinary.com');
   } catch {
-    return url.split(/[?#]/)[0];
+    return false;
   }
 };
 
 export function publicIdsInUrl(url: string): string[] {
-  const segments = pathOf(url)
+  if (!onCloudinary(url)) return [];
+  const segments = new URL(url).pathname
     .split('/')
     .filter(Boolean)
     .slice(-MAX_PUBLIC_ID_SEGMENTS);
@@ -24,13 +26,5 @@ export function publicIdsInUrl(url: string): string[] {
 }
 
 export function escapesCloudinaryPath(url: string): boolean {
-  let host: string;
-  try {
-    host = new URL(url).hostname;
-  } catch {
-    return false;
-  }
-  const cloudinary =
-    host === 'cloudinary.com' || host.endsWith('.cloudinary.com');
-  return cloudinary && /[%\\]/.test(url.split(/[?#]/)[0]);
+  return onCloudinary(url) && /[%\\]/.test(url.split(/[?#]/)[0]);
 }

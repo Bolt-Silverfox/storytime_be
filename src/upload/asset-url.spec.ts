@@ -27,10 +27,12 @@ describe('publicIdsInUrl', () => {
     ).not.toContain('storytime/avatars/foo');
   });
 
-  it('names the asset of a url that is not absolute', () => {
-    expect(publicIdsInUrl('storytime/avatars/foo?x=1#y')).toContain(
-      'storytime/avatars/foo',
-    );
+  it.each([
+    'storytime/avatars/foo.png',
+    'https://example.org/storytime/avatars/foo.png',
+    'https://notcloudinary.com/storytime/avatars/foo.png',
+  ])('names nothing for %s, which is not a Cloudinary url', (url) => {
+    expect(publicIdsInUrl(url)).toEqual([]);
   });
 
   it('names at most the last eight segments of a very deep path', () => {

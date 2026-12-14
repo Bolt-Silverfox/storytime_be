@@ -397,20 +397,30 @@ export class UploadService {
   }
 
   async isInUse(publicId: string): Promise<boolean> {
+    const mentions = { contains: publicId };
     const [avatars, voices, stories] = await Promise.all([
-      this.prisma.avatar.count({
-        where: {
-          OR: [{ publicId }, { url: { contains: publicId } }],
-        },
+      this.prisma.avatar.findMany({
+        where: { OR: [{ publicId }, { url: mentions }] },
+        select: { publicId: true, url: true },
       }),
-      this.prisma.voice.count({
-        where: { url: { contains: publicId }, isDeleted: false },
+      this.prisma.voice.findMany({
+        where: { url: mentions, isDeleted: false },
+        select: { url: true },
       }),
-      this.prisma.story.count({
-        where: { coverImageUrl: { contains: publicId } },
+      this.prisma.story.findMany({
+        where: { coverImageUrl: mentions },
+        select: { coverImageUrl: true },
       }),
     ]);
-    return avatars + voices + stories > 0;
+    const urls = [
+      ...avatars.map((a) => a.url),
+      ...voices.map((v) => v.url),
+      ...stories.map((s) => s.coverImageUrl),
+    ];
+    return (
+      avatars.some((a) => a.publicId === publicId) ||
+      urls.some((url) => url !== null && publicIdsInUrl(url).includes(publicId))
+    );
   }
 
   async assertAttachableUrl(url: string): Promise<void> {
