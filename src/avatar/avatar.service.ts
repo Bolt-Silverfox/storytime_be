@@ -176,6 +176,9 @@ export class AvatarService {
     if (!avatarUrl) {
       throw new BadRequestException('Avatar URL is required');
     }
+    if (!uploadResult) {
+      await this.uploadService.assertNotOwedDeletion(avatarUrl);
+    }
 
     try {
       return await this.avatarRepository.create({
@@ -213,6 +216,10 @@ export class AvatarService {
     const data: { name?: string; url?: string; publicId?: string } = {
       ...updateAvatarDto,
     };
+
+    if (!file && updateAvatarDto.url) {
+      await this.uploadService.assertNotOwedDeletion(updateAvatarDto.url);
+    }
 
     if (file) {
       if (avatar.publicId) {
