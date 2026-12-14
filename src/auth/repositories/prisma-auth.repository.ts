@@ -386,7 +386,12 @@ export class PrismaAuthRepository implements IAuthRepository {
   }
 
   async deleteSession(id: string): Promise<void> {
-    await this.prisma.session.delete({ where: { id } });
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        SELECT users.id FROM users JOIN sessions ON sessions."userId" = users.id
+        WHERE sessions.id = ${id} FOR UPDATE OF users`;
+      await tx.session.delete({ where: { id } });
+    });
   }
 
   async deleteAllUserSessions(userId: string): Promise<void> {
