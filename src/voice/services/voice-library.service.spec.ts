@@ -257,6 +257,55 @@ describe('VoiceLibraryService', () => {
       ).rejects.toThrow(ForbiddenException);
     });
 
+    it('answers session revoked when the subscription lookup fails after the session was revoked', async () => {
+      mockSubscriptionService.isPremiumUser.mockRejectedValue(
+        new Error('billing down'),
+      );
+      mockVoiceRepository.isSessionLive.mockResolvedValue(false);
+
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+    });
+
+    it('keeps the subscription lookup error while the session is live', async () => {
+      mockSubscriptionService.isPremiumUser.mockRejectedValue(
+        new Error('billing down'),
+      );
+
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toThrow('billing down');
+      expect(
+        mockVoiceRepository.createUploadedVoiceWithinCap,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('answers session revoked when the reservation fails after the session was revoked', async () => {
+      mockVoiceRepository.createUploadedVoiceWithinCap.mockRejectedValue(
+        new Error('lock timeout'),
+      );
+      mockVoiceRepository.isSessionLive.mockResolvedValue(false);
+
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+      expect(mockVoiceRepository.hardDeleteVoice).not.toHaveBeenCalled();
+      expect(mockUploadService.uploadFile).not.toHaveBeenCalled();
+    });
+
+    it('keeps the reservation error when the session lookup fails', async () => {
+      mockVoiceRepository.createUploadedVoiceWithinCap.mockRejectedValue(
+        new Error('lock timeout'),
+      );
+      mockVoiceRepository.isSessionLive.mockRejectedValue(new Error('db down'));
+
+      await expect(
+        service.uploadVoiceFile(owner, 'session-1', file, dto),
+      ).rejects.toThrow('lock timeout');
+      expect(mockVoiceRepository.hardDeleteVoice).not.toHaveBeenCalled();
+    });
+
     it('reserves a slot under the premium cap, then uploads, clones and stores the voice', async () => {
       const result = await service.uploadVoiceFile(
         owner,

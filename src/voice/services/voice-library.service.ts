@@ -62,7 +62,10 @@ export class VoiceLibraryService {
   }> {
     const { userId } = owner;
     const caller = { userId, sessionId };
-    const isPremium = await this.subscriptionService.isPremiumUser(userId);
+    const isPremium = await this.revokedOr(
+      caller,
+      this.subscriptionService.isPremiumUser(userId),
+    );
     if (!isPremium && FREE_TIER_LIMITS.VOICES.CUSTOM_SLOTS <= 0) {
       await this.throwIfSessionRevoked(caller);
       throw new ForbiddenException(
@@ -73,10 +76,13 @@ export class VoiceLibraryService {
       ? MAX_CUSTOM_VOICES_PER_USER
       : FREE_TIER_LIMITS.VOICES.CUSTOM_SLOTS;
 
-    const reserved = await this.voiceRepository.createUploadedVoiceWithinCap(
+    const reserved = await this.revokedOr(
       caller,
-      { userId, name: dto.name, type: VoiceSourceType.UPLOADED },
-      cap,
+      this.voiceRepository.createUploadedVoiceWithinCap(
+        caller,
+        { userId, name: dto.name, type: VoiceSourceType.UPLOADED },
+        cap,
+      ),
     );
     if (!reserved) {
       throw new ForbiddenException(
@@ -142,6 +148,18 @@ export class VoiceLibraryService {
         `Failed to delete orphaned ElevenLabs voice ${cloneId}: ${e instanceof Error ? e.message : String(e)}`,
       );
       return false;
+    }
+  }
+
+  private async revokedOr<T>(
+    caller: LiveSessionRef,
+    pending: Promise<T>,
+  ): Promise<T> {
+    try {
+      return await pending;
+    } catch (error) {
+      await this.throwIfSessionRevoked(caller);
+      throw error;
     }
   }
 
