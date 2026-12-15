@@ -433,6 +433,13 @@ export class TtsBatchProcessor extends WorkerHost {
     }
 
     const { batchJobId, userId } = job.data;
+    if (!job.finishedOn) {
+      this.logger.warn(
+        `TTS batch ${batchJobId} failed (attempt ${job.attemptsMade}), will retry: ${error.message}`,
+      );
+      return;
+    }
+
     this.logger.error(
       `TTS batch ${batchJobId} permanently failed: ${error.message}`,
       error.stack,
