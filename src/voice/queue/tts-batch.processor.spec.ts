@@ -1,6 +1,6 @@
 import { Job } from 'bullmq';
 import { TtsBatchProcessor } from './tts-batch.processor';
-import { TtsBatchJobData } from './tts-batch-job.interface';
+import { TtsBatchJobData, TtsBatchStatus } from './tts-batch-job.interface';
 
 const makeJob = (
   overrides: Partial<TtsBatchJobData> = {},
@@ -291,6 +291,37 @@ describe('TtsBatchProcessor', () => {
       await expect(
         processor.process(makeJob({ totalParagraphs: 1, retryGeneration: 0 })),
       ).rejects.toThrow('redis TTL write failed');
+    });
+  });
+
+  describe('onFailed', () => {
+    const failedJob = (finishedOn: number | undefined) =>
+      Object.assign(makeJob(), {
+        attemptsMade: 1,
+        opts: { attempts: 3 },
+        finishedOn,
+      });
+
+    it('stays silent when BullMQ will retry the job', () => {
+      processor.onFailed(failedJob(undefined), new Error('attempt failed'));
+
+      expect(jobEvents.emitFailed).not.toHaveBeenCalled();
+      expect(queueService.updateBatchMeta).not.toHaveBeenCalled();
+    });
+
+    it('marks the batch failed and ends live streams once no attempt remains', () => {
+      processor.onFailed(failedJob(Date.now()), new Error('out of attempts'));
+
+      expect(jobEvents.emitFailed).toHaveBeenCalledWith(
+        'batch-1',
+        'user-1',
+        'voice',
+        'out of attempts',
+      );
+      expect(queueService.updateBatchMeta).toHaveBeenCalledWith('batch-1', {
+        status: TtsBatchStatus.FAILED,
+        error: 'out of attempts',
+      });
     });
   });
 });
