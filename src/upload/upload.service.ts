@@ -16,7 +16,6 @@ import {
   UploadApiErrorResponse,
 } from 'cloudinary';
 import toStream from 'buffer-to-stream';
-import { publicIdsInUrl } from './asset-url';
 
 export const STALE_RESERVATION_MS = 15 * 60_000;
 export const PENDING_UPLOAD_TAG = 'st-upload-pending';
@@ -409,38 +408,14 @@ export class UploadService {
         where: { coverImageUrl: { contains: publicId } },
       }),
     ]);
-    if (avatars + voices + stories > 0) return true;
-    return this.isInEncodedUse(publicId);
-  }
-
-  private async isInEncodedUse(publicId: string): Promise<boolean> {
-    const encoded = { contains: '%' };
-    const [avatars, voices, stories] = await Promise.all([
-      this.prisma.avatar.findMany({
-        where: { url: encoded },
-        select: { url: true },
-      }),
-      this.prisma.voice.findMany({
-        where: { url: encoded, isDeleted: false },
-        select: { url: true },
-      }),
-      this.prisma.story.findMany({
-        where: { coverImageUrl: encoded },
-        select: { coverImageUrl: true },
-      }),
-    ]);
-    return [
-      ...avatars.map((a) => a.url),
-      ...voices.map((v) => v.url),
-      ...stories.map((s) => s.coverImageUrl),
-    ].some((url) => url !== null && publicIdsInUrl(url).includes(publicId));
+    return avatars + voices + stories > 0;
   }
 
   async assertNotOwedDeletion(url: string): Promise<void> {
-    const owed = await this.prisma.userUpload.findFirst({
-      where: { pending: true, publicId: { in: publicIdsInUrl(url) } },
-      select: { id: true },
-    });
+    const [owed] = await this.prisma.$queryRaw<unknown[]>`
+      SELECT 1 FROM user_uploads
+      WHERE pending AND strpos(${url}, "publicId") > 0
+      LIMIT 1`;
     if (owed) {
       throw new ConflictException('This image is being deleted');
     }

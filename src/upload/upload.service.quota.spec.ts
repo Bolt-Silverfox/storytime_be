@@ -104,18 +104,9 @@ function fakePrisma() {
   };
   const tx = { $executeRaw: jest.fn().mockResolvedValue(1), userUpload };
   const prisma = {
-    avatar: {
-      count: jest.fn().mockResolvedValue(0),
-      findMany: jest.fn().mockResolvedValue([]),
-    },
-    voice: {
-      count: jest.fn().mockResolvedValue(0),
-      findMany: jest.fn().mockResolvedValue([]),
-    },
-    story: {
-      count: jest.fn().mockResolvedValue(0),
-      findMany: jest.fn().mockResolvedValue([]),
-    },
+    avatar: { count: jest.fn().mockResolvedValue(0) },
+    voice: { count: jest.fn().mockResolvedValue(0) },
+    story: { count: jest.fn().mockResolvedValue(0) },
     rows,
     state,
     tx,

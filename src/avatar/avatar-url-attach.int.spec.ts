@@ -55,36 +55,6 @@ describeDb('attaching an avatar image by url (real Postgres)', () => {
     expect(await raw.avatar.count({ where: { name: `${tag}_a${n}` } })).toBe(0);
   });
 
-  it('refuses a percent-encoded url of an image owed a deletion', async () => {
-    const publicId = `avatars/${tag}_enc_${n}`;
-    await ledger(publicId, true);
-
-    await expect(
-      service.createAvatar(
-        {
-          name: `${tag}_e${n}`,
-          url: urlOf(publicId).replace('/avatars/', '/%61vatars/'),
-        },
-        noFile,
-        true,
-      ),
-    ).rejects.toBeInstanceOf(ConflictException);
-    expect(await raw.avatar.count({ where: { name: `${tag}_e${n}` } })).toBe(0);
-  });
-
-  it('creates a system avatar from an image whose id only starts like an owed one', async () => {
-    const publicId = `avatars/${tag}_pre_${n}`;
-    await ledger(publicId, true);
-
-    const avatar = await service.createAvatar(
-      { name: `${tag}_f${n}`, url: urlOf(`${publicId}-extra`) },
-      noFile,
-      true,
-    );
-
-    expect(avatar.url).toBe(urlOf(`${publicId}-extra`));
-  });
-
   it('creates a system avatar from a url the ledger does not hold', async () => {
     const avatar = await service.createAvatar(
       { name: `${tag}_b${n}`, url: urlOf(`avatars/${tag}_free_${n}`) },

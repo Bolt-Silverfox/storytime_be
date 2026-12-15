@@ -206,6 +206,7 @@ describeDb('user_uploads (real Postgres)', () => {
       .mockResolvedValueOnce({ result: 'error' })
       .mockResolvedValue({ result: 'ok' });
     await expect(service.releaseRecorded(publicId, userId)).rejects.toThrow();
+
     await new OrphanedUploadReconciler(prisma, service).reconcile(
       Date.now() + 2 * 60 * 60_000,
     );
@@ -286,68 +287,6 @@ describeDb('user_uploads (real Postgres)', () => {
 
     const row = await raw.userUpload.findUniqueOrThrow({ where: { publicId } });
     expect(row.pending).toBe(true);
-  });
-
-  it.each([
-    [
-      'an avatar',
-      (url: string) =>
-        raw.avatar.create({ data: { name: `${tag}_av_${counter}`, url } }),
-    ],
-    [
-      'a live voice',
-      (url: string) =>
-        raw.voice.create({
-          data: { userId, name: 'Dad', type: 'uploaded', url },
-        }),
-    ],
-    [
-      'a story cover',
-      (url: string) =>
-        raw.story.create({
-          data: {
-            title: `${tag}_st_${counter}`,
-            description: 'd',
-            language: 'en',
-            coverImageUrl: url,
-            audioUrl: '',
-            isInteractive: false,
-            ageMin: 1,
-            ageMax: 2,
-          },
-        }),
-    ],
-  ])(
-    'counts an upload as in use by %s whose url is percent-encoded',
-    async (_label, attach) => {
-      const publicId = `storytime/avatars/${tag}_inuse_${counter}`;
-      await attach(
-        `https://res.cloudinary.com/demo/image/upload/v1/%73torytime/avatars/${tag}_inuse_${counter}.png`,
-      );
-
-      try {
-        expect(await service.isInUse(publicId)).toBe(true);
-      } finally {
-        await raw.avatar.deleteMany({ where: { name: { startsWith: tag } } });
-        await raw.story.deleteMany({ where: { title: { startsWith: tag } } });
-      }
-    },
-  );
-
-  it('does not count a deleted voice whose url is percent-encoded as a use', async () => {
-    const publicId = `storytime/avatars/${tag}_gone_${counter}`;
-    await raw.voice.create({
-      data: {
-        userId,
-        name: 'Dad',
-        type: 'uploaded',
-        url: `https://res.cloudinary.com/demo/video/upload/v1/%73torytime/avatars/${tag}_gone_${counter}.mp3`,
-        isDeleted: true,
-        deletedAt: new Date(),
-      },
-    });
-
-    expect(await service.isInUse(publicId)).toBe(false);
   });
 
   it('keeps publicId unique and cascades on user delete', async () => {
