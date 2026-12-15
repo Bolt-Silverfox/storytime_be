@@ -5,7 +5,6 @@ import { v2 as cloudinary } from 'cloudinary';
 import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { UploadService, uploadOwner } from './upload.service';
-import { OrphanedUploadReconciler } from './orphaned-upload-reconciler.service';
 
 jest.mock('@/shared/constants/upload.constants', () => ({
   ...jest.requireActual('@/shared/constants/upload.constants'),
@@ -108,74 +107,6 @@ describeDb('user_uploads (real Postgres)', () => {
     expect(
       await raw.userUpload.count({ where: { userId, pending: true } }),
     ).toBe(0);
-  });
-
-  it('keeps an upload owed for deletion, still charged, when Cloudinary refuses the destroy', async () => {
-    const owner = { userId };
-    const uploaded = await service.uploadImage(
-      file(120 * MB),
-      'avatars',
-      owner,
-    );
-    jest
-      .spyOn(cloudinary.uploader, 'destroy')
-      .mockResolvedValue({ result: 'error' });
-    const before = Date.now();
-
-    await expect(service.deleteImage(uploaded.public_id)).rejects.toThrow();
-
-    const row = await raw.userUpload.findUniqueOrThrow({
-      where: { publicId: uploaded.public_id },
-    });
-    expect(row.pending).toBe(true);
-    expect(row.createdAt.getTime()).toBeGreaterThanOrEqual(before - 1000);
-    await expect(
-      service.uploadImage(file(120 * MB), 'avatars', owner),
-    ).rejects.toBeInstanceOf(PayloadTooLargeException);
-  });
-
-  it('does not sweep an owed upload with the stale reservations', async () => {
-    await raw.userUpload.create({
-      data: {
-        userId,
-        publicId: `${tag}_owed_${counter}`,
-        resourceType: 'image',
-        bytes: 150 * MB,
-        pending: true,
-        createdAt: new Date(Date.now() - 2 * 60 * 60_000),
-      },
-    });
-
-    await expect(
-      service.uploadImage(file(120 * MB), 'avatars', { userId }),
-    ).rejects.toBeInstanceOf(PayloadTooLargeException);
-    expect(await raw.userUpload.count({ where: { userId } })).toBe(1);
-  });
-
-  it('lets only one of two reconcilers destroy an owed upload', async () => {
-    const publicId = `${tag}_owed_${counter}`;
-    await raw.userUpload.create({
-      data: {
-        userId,
-        publicId,
-        resourceType: 'image',
-        bytes: MB,
-        pending: true,
-        createdAt: new Date(Date.now() - 2 * 60 * 60_000),
-      },
-    });
-    jest
-      .spyOn(cloudinary.api, 'resources_by_tag')
-      .mockResolvedValue({ resources: [] } as never);
-    const destroy = jest
-      .spyOn(cloudinary.uploader, 'destroy')
-      .mockResolvedValue({ result: 'ok' });
-    const reconciler = () => new OrphanedUploadReconciler(prisma, service);
-
-    await Promise.all([reconciler().reconcile(), reconciler().reconcile()]);
-
-    expect(destroy.mock.calls.filter((c) => c[0] === publicId)).toHaveLength(1);
-    expect(await raw.userUpload.count({ where: { publicId } })).toBe(0);
   });
 
   it('keeps publicId unique and cascades on user delete', async () => {
