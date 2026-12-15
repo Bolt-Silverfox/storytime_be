@@ -412,7 +412,6 @@ export class UploadService {
         select: { coverImageUrl: true },
       }),
     ]);
-    const cloudName = cloudinary.config().cloud_name;
     const urls = [
       ...avatars.map((a) => a.url),
       ...voices.map((v) => v.url),
@@ -420,10 +419,7 @@ export class UploadService {
     ];
     return (
       avatars.some((a) => a.publicId === publicId) ||
-      urls.some(
-        (url) =>
-          url !== null && publicIdsInUrl(url, cloudName).includes(publicId),
-      )
+      urls.some((url) => url !== null && publicIdsInUrl(url).includes(publicId))
     );
   }
 
@@ -434,10 +430,7 @@ export class UploadService {
       );
     }
     const owed = await this.prisma.userUpload.findFirst({
-      where: {
-        pending: true,
-        publicId: { in: publicIdsInUrl(url, cloudinary.config().cloud_name) },
-      },
+      where: { pending: true, publicId: { in: publicIdsInUrl(url) } },
       select: { id: true },
     });
     if (owed) {

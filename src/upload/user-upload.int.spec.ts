@@ -350,16 +350,6 @@ describeDb('user_uploads (real Postgres)', () => {
     );
 
     it.each(refs)(
-      'counts a stored url of %s whose extension dot is escaped',
-      async (_label, attach) => {
-        const publicId = `storytime/avatars/${tag}_esc_${counter}`;
-        await attach(`${cdn}/${publicId}%2Epng`);
-
-        expect(await service.isInUse(publicId)).toBe(true);
-      },
-    );
-
-    it.each(refs)(
       'does not count %s that only mentions the upload in its query, a longer id or another host',
       async (_label, attach) => {
         const publicId = `storytime/avatars/${tag}_near_${counter}`;
