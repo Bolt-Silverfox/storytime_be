@@ -180,7 +180,7 @@ export class OrphanedUploadReconciler {
     const reservationId = asset.context?.custom?.[RESERVATION_CONTEXT_KEY];
     if (reservationId) {
       await this.prisma.userUpload.deleteMany({
-        where: { id: reservationId, pending: true, publicId: null },
+        where: { id: reservationId, pending: true },
       });
     }
     const recorded = await this.prisma.userUpload.findFirst({

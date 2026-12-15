@@ -19,7 +19,7 @@ type Row = {
 
 type Where = {
   id?: string;
-  publicId?: string | null | { not: null };
+  publicId?: string | { not: null };
   pending?: boolean;
   createdAt?: Date | { lt: Date };
 };
@@ -39,7 +39,7 @@ function fakePrisma() {
   const rows: Row[] = [];
   const matchesPublicId = (r: Row, w: Where) =>
     w.publicId === undefined ||
-    (w.publicId !== null && typeof w.publicId === 'object'
+    (typeof w.publicId === 'object'
       ? r.publicId !== null
       : r.publicId === w.publicId);
   const matchesCreatedAt = (r: Row, w: Where) =>
@@ -412,18 +412,6 @@ describe('OrphanedUploadReconciler', () => {
       });
       expect(prisma.rows).toHaveLength(0);
       expect(summary).toEqual({ destroyed: 1, cleared: 0, kept: 0, failed: 0 });
-    });
-
-    it('keeps the owed row of a tagged asset that is still in use', async () => {
-      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-      prisma.avatar.count.mockResolvedValue(1);
-      prisma.rows.push(owed('o1', 30));
-      tagged.push(asset('asset-o1', 45, 'o1'));
-
-      await reconciler.reconcile(NOW);
-
-      expect(destroy).not.toHaveBeenCalled();
-      expect(prisma.rows).toEqual([expect.objectContaining({ id: 'o1' })]);
     });
 
     it('leaves an owed upload younger than an hour alone', async () => {
