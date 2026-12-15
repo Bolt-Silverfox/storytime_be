@@ -1,7 +1,11 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { NotFoundException, ForbiddenException } from '@nestjs/common';
+import {
+  ConflictException,
+  NotFoundException,
+  ForbiddenException,
+} from '@nestjs/common';
 import { KidService } from './kid.service';
 import { KID_REPOSITORY } from './repositories/kid.repository.interface';
 import { VoiceService } from '../voice/voice.service';
@@ -174,6 +178,67 @@ describe('KidService', () => {
       await expect(service.updateKid(kidId, userId, dto)).rejects.toThrow(
         NotFoundException,
       );
+    });
+
+    it("does not point a kid at another account's voice", async () => {
+      repo.findByIdNotDeleted.mockResolvedValue({
+        id: 'kid-1',
+        parentId: 'user-1',
+      });
+      repo.findVoiceById.mockResolvedValue({
+        id: '11111111-1111-1111-1111-111111111111',
+        userId: 'user-2',
+      });
+
+      await expect(
+        service.updateKid('kid-1', 'user-1', {
+          preferredVoiceId: '11111111-1111-1111-1111-111111111111',
+        }),
+      ).rejects.toThrow(NotFoundException);
+      expect(repo.update).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a system voice', null],
+      ["the parent's own voice", 'user-1'],
+    ])('points a kid at %s', async (_label, owner) => {
+      repo.findByIdNotDeleted.mockResolvedValue({
+        id: 'kid-1',
+        parentId: 'user-1',
+      });
+      repo.findVoiceById.mockResolvedValue({
+        id: '11111111-1111-1111-1111-111111111111',
+        userId: owner,
+      });
+      repo.update.mockResolvedValue({ id: 'kid-1', parentId: 'user-1' });
+
+      await service.updateKid('kid-1', 'user-1', {
+        preferredVoiceId: '11111111-1111-1111-1111-111111111111',
+      });
+
+      expect(repo.update).toHaveBeenCalledWith(
+        'kid-1',
+        expect.objectContaining({
+          preferredVoiceId: '11111111-1111-1111-1111-111111111111',
+        }),
+      );
+    });
+
+    it('does not update the kid when the ElevenLabs id cannot be registered', async () => {
+      repo.findByIdNotDeleted.mockResolvedValue({
+        id: 'kid-1',
+        parentId: 'user-1',
+      });
+      mockVoiceService.findOrCreateElevenLabsVoice.mockRejectedValue(
+        new ConflictException('nope'),
+      );
+
+      await expect(
+        service.updateKid('kid-1', 'user-1', {
+          preferredVoiceId: 'clone-of-an-uploaded-voice',
+        }),
+      ).rejects.toThrow(ConflictException);
+      expect(repo.update).not.toHaveBeenCalled();
     });
   });
 

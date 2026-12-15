@@ -51,9 +51,17 @@ export interface UserLinkedAccountInfo extends UserLinkedProviderFields {
 export type LinkableProviderField = 'googleId' | 'appleId';
 
 // ==================== Repository Interface ====================
+export interface VerifiedEmailLink {
+  verifiedEmail: string;
+  replacementPasswordHash?: string;
+}
+
+export type ProviderLinkAuthority = VerifiedEmailLink | { sessionId: string };
+
 export interface IAuthRepository {
   // User operations
   findUserByEmail(email: string): Promise<User | null>;
+  findUserByEmailIgnoringCase(email: string): Promise<User | null>;
   findUserByEmailWithRelations(
     email: string,
   ): Promise<UserWithProfileAvatarAndKidCount | null>;
@@ -70,6 +78,7 @@ export interface IAuthRepository {
     name: string;
     email: string;
     passwordHash: string;
+    hasLocalPassword?: boolean;
     role: string;
     onboardingStatus?: string;
     googleId?: string | null;
@@ -111,10 +120,12 @@ export interface IAuthRepository {
   linkGoogleAccountIfUnset(
     userId: string,
     googleId: string,
+    authority: ProviderLinkAuthority,
   ): Promise<{ count: number }>;
   linkAppleAccountIfUnset(
     userId: string,
     appleId: string,
+    authority: ProviderLinkAuthority,
   ): Promise<{ count: number }>;
 
   // Session operations
@@ -123,6 +134,10 @@ export interface IAuthRepository {
     token: string;
     expiresAt: Date;
   }): Promise<Session>;
+  createSessionIfPasswordUnchanged(
+    data: { userId: string; token: string; expiresAt: Date },
+    passwordHash: string,
+  ): Promise<Session | null>;
   /**
    * Stamp User.lastLoginAt = now for an active (not suspended / deleted) user.
    * Callers treat this as best-effort.
@@ -154,8 +169,18 @@ export interface IAuthRepository {
     hashedToken: string,
     type: TokenType,
   ): Promise<TokenWithUser | null>;
+  findTokensByUserEmail(email: string, type: TokenType): Promise<Token[]>;
+  findTokenById(id: string): Promise<Token | null>;
   deleteToken(id: string): Promise<void>;
   deleteUserTokensByType(userId: string, type: TokenType): Promise<void>;
+  replaceUserToken(data: {
+    id?: string;
+    userId: string;
+    token: string;
+    expiresAt: Date;
+    type: TokenType;
+    expectedEmail?: string;
+  }): Promise<Token>;
 
   // Profile operations
   updateProfile(
@@ -181,6 +206,7 @@ export interface IAuthRepository {
 
   // Avatar operations
   findAvatarByUrl(url: string): Promise<Avatar | null>;
+  findAvatarByName(name: string): Promise<Avatar | null>;
   createAvatar(data: {
     url: string;
     name: string;
@@ -202,7 +228,11 @@ export interface IAuthRepository {
 }
 
 export interface IAuthRepositoryTransaction {
+  lockUserForLiveSession(userId: string, sessionId: string): Promise<void>;
+  consumeToken(id: string, expectedEmail?: string): Promise<boolean>;
   updateUser(id: string, data: { passwordHash: string }): Promise<User>;
+  markEmailVerified(userId: string): Promise<void>;
+  deleteAllUserSessions(userId: string): Promise<void>;
   deleteOtherSessions(userId: string, exceptSessionId: string): Promise<void>;
   findActiveUserLinkedProviderFields(
     userId: string,
@@ -212,5 +242,10 @@ export interface IAuthRepositoryTransaction {
     field: LinkableProviderField,
   ): Promise<void>;
 }
+
+export {
+  EmailAlreadyRegisteredError,
+  TokenOwnerEmailChangedError,
+} from '../../prisma/email-identity';
 
 export const AUTH_REPOSITORY = Symbol('AUTH_REPOSITORY');
