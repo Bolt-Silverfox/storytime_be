@@ -35,9 +35,6 @@ const MINUTE = 60_000;
 const NOW = Date.parse('2026-11-20T12:00:00Z');
 const minutesAgo = (n: number) => new Date(NOW - n * MINUTE).toISOString();
 
-const pointedAt = ({ where }: { where: { OR: { publicId?: string }[] } }) =>
-  Promise.resolve([{ publicId: where.OR[0].publicId, url: '' }]);
-
 function fakePrisma() {
   const rows: Row[] = [];
   const matchesPublicId = (r: Row, w: Where) =>
@@ -57,9 +54,9 @@ function fakePrisma() {
     matchesCreatedAt(r, w);
   return {
     rows,
-    avatar: { findMany: jest.fn().mockResolvedValue([]) },
-    voice: { findMany: jest.fn().mockResolvedValue([]) },
-    story: { findMany: jest.fn().mockResolvedValue([]) },
+    avatar: { count: jest.fn().mockResolvedValue(0) },
+    voice: { count: jest.fn().mockResolvedValue(0) },
+    story: { count: jest.fn().mockResolvedValue(0) },
     userUpload: {
       findFirst: jest.fn(({ where }: { where: Where }) =>
         Promise.resolve(rows.find((r) => matches(r, where)) ?? null),
@@ -228,7 +225,7 @@ describe('OrphanedUploadReconciler', () => {
     const warn = jest
       .spyOn(Logger.prototype, 'warn')
       .mockImplementation(() => undefined);
-    prisma.avatar.findMany.mockImplementation(pointedAt);
+    prisma.avatar.count.mockResolvedValue(1);
     prisma.rows.push({
       id: 'res1',
       userId: 'u1',
@@ -299,7 +296,7 @@ describe('OrphanedUploadReconciler', () => {
 
   it('follows the listing cursor past a page of assets it keeps', async () => {
     jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-    prisma.avatar.findMany.mockImplementationOnce(pointedAt);
+    prisma.avatar.count.mockResolvedValueOnce(1);
     list.mockImplementation(((
       _tag: string,
       opts: { resource_type: string; next_cursor?: string },
@@ -419,7 +416,7 @@ describe('OrphanedUploadReconciler', () => {
 
     it('keeps the owed row of a tagged asset that is still in use', async () => {
       jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-      prisma.avatar.findMany.mockImplementation(pointedAt);
+      prisma.avatar.count.mockResolvedValue(1);
       prisma.rows.push(owed('o1', 30));
       tagged.push(asset('asset-o1', 45, 'o1'));
 
@@ -441,7 +438,7 @@ describe('OrphanedUploadReconciler', () => {
 
     it('records an owed upload again instead of destroying it while something points at it', async () => {
       jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-      prisma.avatar.findMany.mockImplementation(pointedAt);
+      prisma.avatar.count.mockResolvedValue(1);
       prisma.rows.push(owed('o1', 61));
 
       const summary = await reconciler.reconcile(NOW);
@@ -456,9 +453,9 @@ describe('OrphanedUploadReconciler', () => {
     it('checks for use only after it has claimed the row', async () => {
       prisma.rows.push(owed('o1', 61));
       let claimedAtCheck: boolean | undefined;
-      prisma.avatar.findMany.mockImplementation(() => {
+      prisma.avatar.count.mockImplementation(() => {
         claimedAtCheck = prisma.rows[0].createdAt?.getTime() === NOW;
-        return Promise.resolve([]);
+        return Promise.resolve(0);
       });
 
       await reconciler.reconcile(NOW);

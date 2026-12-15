@@ -104,9 +104,9 @@ function fakePrisma() {
   };
   const tx = { $executeRaw: jest.fn().mockResolvedValue(1), userUpload };
   const prisma = {
-    avatar: { findMany: jest.fn().mockResolvedValue([]) },
-    voice: { findMany: jest.fn().mockResolvedValue([]) },
-    story: { findMany: jest.fn().mockResolvedValue([]) },
+    avatar: { count: jest.fn().mockResolvedValue(0) },
+    voice: { count: jest.fn().mockResolvedValue(0) },
+    story: { count: jest.fn().mockResolvedValue(0) },
     rows,
     state,
     tx,
@@ -507,22 +507,19 @@ describe('UploadService per-user upload cap', () => {
       seed({ userId: 'u1', bytes: MB, publicId: 'storytime/x' });
       destroyOk();
       await service.deleteOwned('storytime/x', auth('u1'));
-      expect(prisma.avatar.findMany).toHaveBeenCalledWith({
+      expect(prisma.avatar.count).toHaveBeenCalledWith({
         where: {
           OR: [
             { publicId: 'storytime/x' },
             { url: { contains: 'storytime/x' } },
           ],
         },
-        select: { publicId: true, url: true },
       });
-      expect(prisma.voice.findMany).toHaveBeenCalledWith({
+      expect(prisma.voice.count).toHaveBeenCalledWith({
         where: { url: { contains: 'storytime/x' }, isDeleted: false },
-        select: { url: true },
       });
-      expect(prisma.story.findMany).toHaveBeenCalledWith({
+      expect(prisma.story.count).toHaveBeenCalledWith({
         where: { coverImageUrl: { contains: 'storytime/x' } },
-        select: { coverImageUrl: true },
       });
     });
 
@@ -530,10 +527,7 @@ describe('UploadService per-user upload cap', () => {
       'refuses with 409 while a %s row still references the upload',
       async (table) => {
         seed({ userId: 'u1', bytes: 5 * MB, publicId: 'used' });
-        const url = 'https://res.cloudinary.com/d/image/upload/v1/used.png';
-        prisma[table].findMany.mockResolvedValue([
-          { publicId: null, url, coverImageUrl: url },
-        ]);
+        prisma[table].count.mockResolvedValue(1);
         const destroy = destroyOk();
         await expect(service.deleteOwned('used', auth('u1'))).rejects.toThrow(
           ConflictException,
@@ -548,7 +542,7 @@ describe('UploadService per-user upload cap', () => {
 
     it('answers not found, not in use, to a non-owner of a referenced upload', async () => {
       seed({ userId: 'u2', bytes: 5 * MB, publicId: 'used' });
-      prisma.avatar.findMany.mockResolvedValue([{ publicId: 'used', url: '' }]);
+      prisma.avatar.count.mockResolvedValue(1);
       const destroy = destroyOk();
       await expect(service.deleteOwned('used', auth('u1'))).rejects.toThrow(
         NotFoundException,

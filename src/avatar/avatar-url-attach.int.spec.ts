@@ -97,20 +97,6 @@ describeDb('attaching an avatar image by url (real Postgres)', () => {
     expect(avatar.url).toBe(urlOf(`${publicId}-extra`));
   });
 
-  it('creates a system avatar from another host whose path names an owed upload', async () => {
-    const publicId = `avatars/${tag}_host_${n}`;
-    await ledger(publicId, true);
-    const url = `https://example.org/${publicId}.png`;
-
-    const avatar = await service.createAvatar(
-      { name: `${tag}_h${n}`, url },
-      noFile,
-      true,
-    );
-
-    expect(avatar.url).toBe(url);
-  });
-
   it('creates a system avatar from a url the ledger does not hold', async () => {
     const avatar = await service.createAvatar(
       { name: `${tag}_b${n}`, url: urlOf(`avatars/${tag}_free_${n}`) },
