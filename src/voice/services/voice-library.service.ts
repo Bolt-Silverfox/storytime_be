@@ -110,10 +110,16 @@ export class VoiceLibraryService {
         cloudinary: { url: upload.secure_url, publicId: upload.public_id },
       };
     } catch (error) {
-      const unreleasedClone =
-        elevenLabsId && !(await this.releaseClone(elevenLabsId))
-          ? elevenLabsId
-          : undefined;
+      if (elevenLabsId) {
+        const orphanedVoiceId = elevenLabsId;
+        await this.elevenLabsProvider
+          .deleteVoice(orphanedVoiceId)
+          .catch((e) => {
+            this.logger.error(
+              `Failed to delete orphaned ElevenLabs voice ${orphanedVoiceId}: ${e instanceof Error ? e.message : String(e)}`,
+            );
+          });
+      }
       if (upload) {
         await this.uploadService
           .deleteImage(upload.public_id, upload.resource_type)
@@ -123,32 +129,13 @@ export class VoiceLibraryService {
             );
           });
       }
-      await (
-        unreleasedClone
-          ? this.voiceRepository.retireUnreleasedClone(
-              reserved.id,
-              unreleasedClone,
-            )
-          : this.voiceRepository.hardDeleteVoice(reserved.id)
-      ).catch((e) => {
+      await this.voiceRepository.hardDeleteVoice(reserved.id).catch((e) => {
         this.logger.error(
           `Failed to release reserved voice ${reserved.id}: ${e instanceof Error ? e.message : String(e)}`,
         );
       });
       await this.throwIfSessionRevoked(caller);
       throw error;
-    }
-  }
-
-  private async releaseClone(cloneId: string): Promise<boolean> {
-    try {
-      await this.elevenLabsProvider.deleteVoice(cloneId);
-      return true;
-    } catch (e) {
-      this.logger.error(
-        `Failed to delete orphaned ElevenLabs voice ${cloneId}: ${e instanceof Error ? e.message : String(e)}`,
-      );
-      return false;
     }
   }
 

@@ -5,10 +5,7 @@ import {
   LiveSessionRef,
   lockUserForLiveSession,
 } from '@/prisma/live-session';
-import type {
-  IVoiceRepository,
-  RetiredClone,
-} from './voice.repository.interface';
+import type { IVoiceRepository } from './voice.repository.interface';
 import type { Voice, Prisma } from '@prisma/client';
 import { lockVoiceForDelete } from './voice-row-lock';
 import { VoiceSourceType } from '../dto/voice.dto';
@@ -49,7 +46,6 @@ export class PrismaVoiceRepository implements IVoiceRepository {
           userId,
           type: 'uploaded',
           url: null,
-          elevenLabsVoiceId: null,
           createdAt: { lt: cutoff },
         },
       });
@@ -90,68 +86,6 @@ export class PrismaVoiceRepository implements IVoiceRepository {
 
   async hardDeleteVoice(id: string): Promise<void> {
     await this.prisma.voice.delete({ where: { id } });
-  }
-
-  async retireUnreleasedClone(
-    id: string,
-    elevenLabsVoiceId: string,
-  ): Promise<void> {
-    await this.prisma.voice.update({
-      where: { id },
-      data: { isDeleted: true, deletedAt: new Date(), elevenLabsVoiceId },
-    });
-  }
-
-  async findRetiredClones(before: Date, take: number): Promise<RetiredClone[]> {
-    const rows = await this.prisma.voice.findMany({
-      where: {
-        type: VoiceSourceType.UPLOADED,
-        isDeleted: true,
-        elevenLabsVoiceId: { not: null },
-        deletedAt: { lt: before },
-      },
-      select: { id: true, elevenLabsVoiceId: true, deletedAt: true },
-      orderBy: { deletedAt: 'asc' },
-      take,
-    });
-    return rows as RetiredClone[];
-  }
-
-  async claimRetiredClone(clone: RetiredClone, at: Date): Promise<boolean> {
-    const { count } = await this.prisma.voice.updateMany({
-      where: {
-        id: clone.id,
-        isDeleted: true,
-        elevenLabsVoiceId: clone.elevenLabsVoiceId,
-        deletedAt: clone.deletedAt,
-      },
-      data: { deletedAt: at },
-    });
-    return count === 1;
-  }
-
-  async forgetRetiredClone(
-    id: string,
-    elevenLabsVoiceId: string,
-  ): Promise<void> {
-    await this.prisma.voice.updateMany({
-      where: { id, elevenLabsVoiceId },
-      data: { elevenLabsVoiceId: null },
-    });
-  }
-
-  async isVoiceSelected(id: string): Promise<boolean> {
-    const selected = await this.prisma.voice.count({
-      where: {
-        id,
-        OR: [
-          { usersPreferring: { some: {} } },
-          { kidsPreferring: { some: {} } },
-          { usersWithAsSecond: { some: {} } },
-        ],
-      },
-    });
-    return selected > 0;
   }
 
   async findManyByUserNotDeleted(userId: string): Promise<Voice[]> {

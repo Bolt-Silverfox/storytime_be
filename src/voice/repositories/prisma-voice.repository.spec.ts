@@ -110,7 +110,7 @@ describe('PrismaVoiceRepository.createUploadedVoiceWithinCap', () => {
     });
   });
 
-  it('sweeps only this user stale pending uploads that hold no clone before counting', async () => {
+  it('sweeps only this user stale pending uploads before counting', async () => {
     const { repo, tx } = build(0);
 
     await repo.createUploadedVoiceWithinCap(caller('user-1'), data, 3);
@@ -120,7 +120,6 @@ describe('PrismaVoiceRepository.createUploadedVoiceWithinCap', () => {
         userId: 'user-1',
         type: 'uploaded',
         url: null,
-        elevenLabsVoiceId: null,
         createdAt: { lt: CUTOFF },
       },
     });
