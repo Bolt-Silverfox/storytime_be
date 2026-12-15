@@ -104,9 +104,18 @@ function fakePrisma() {
   };
   const tx = { $executeRaw: jest.fn().mockResolvedValue(1), userUpload };
   const prisma = {
-    avatar: { count: jest.fn().mockResolvedValue(0) },
-    voice: { count: jest.fn().mockResolvedValue(0) },
-    story: { count: jest.fn().mockResolvedValue(0) },
+    avatar: {
+      count: jest.fn().mockResolvedValue(0),
+      findMany: jest.fn().mockResolvedValue([]),
+    },
+    voice: {
+      count: jest.fn().mockResolvedValue(0),
+      findMany: jest.fn().mockResolvedValue([]),
+    },
+    story: {
+      count: jest.fn().mockResolvedValue(0),
+      findMany: jest.fn().mockResolvedValue([]),
+    },
     rows,
     state,
     tx,
@@ -539,6 +548,27 @@ describe('UploadService per-user upload cap', () => {
         expect(prisma.rows).toHaveLength(1);
       },
     );
+
+    it('reads percent-encoded references in bounded pages until one names the upload', async () => {
+      const other = (i: number) => ({
+        id: `a${String(i).padStart(4, '0')}`,
+        url: `https://cdn/upload/%6Fther_${i}.png`,
+      });
+      prisma.avatar.findMany
+        .mockResolvedValueOnce(Array.from({ length: 200 }, (_, i) => other(i)))
+        .mockResolvedValueOnce([
+          { id: 'a0200', url: 'https://cdn/upload/v1/%73torytime/x.png' },
+        ]);
+
+      await expect(service.isInUse('storytime/x')).resolves.toBe(true);
+
+      for (const [args] of prisma.avatar.findMany.mock.calls) {
+        expect(args.take).toBe(200);
+      }
+      expect(prisma.avatar.findMany.mock.calls[1][0]).toMatchObject({
+        where: { id: { gt: 'a0199' } },
+      });
+    });
 
     it('answers not found, not in use, to a non-owner of a referenced upload', async () => {
       seed({ userId: 'u2', bytes: 5 * MB, publicId: 'used' });

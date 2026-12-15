@@ -1,5 +1,4 @@
 import {
-  BadRequestException,
   ConflictException,
   Injectable,
   InternalServerErrorException,
@@ -17,7 +16,14 @@ import {
   UploadApiErrorResponse,
 } from 'cloudinary';
 import toStream from 'buffer-to-stream';
-import { escapesCloudinaryPath, publicIdsInUrl } from './asset-url';
+import { publicIdsInUrl } from './asset-url';
+
+const ENCODED_REFERENCE_PAGE = 200;
+
+type EncodedPage = (
+  after: { id?: { gt: string } },
+  page: { take: number; orderBy: { id: 'asc' } },
+) => Promise<{ id: string; url: string | null }[]>;
 
 export const STALE_RESERVATION_MS = 15 * 60_000;
 export const PENDING_UPLOAD_TAG = 'st-upload-pending';
@@ -410,15 +416,67 @@ export class UploadService {
         where: { coverImageUrl: { contains: publicId } },
       }),
     ]);
-    return avatars + voices + stories > 0;
+    if (avatars + voices + stories > 0) return true;
+    return this.isInEncodedUse(publicId);
   }
 
-  async assertAttachableUrl(url: string): Promise<void> {
-    if (escapesCloudinaryPath(url)) {
-      throw new BadRequestException(
-        'Image url must not contain percent-encoded characters or backslashes',
-      );
+  private async isInEncodedUse(publicId: string): Promise<boolean> {
+    const encoded = { contains: '%' };
+    const select = { id: true, url: true };
+    const sources: EncodedPage[] = [
+      (after, page) =>
+        this.prisma.avatar.findMany({
+          where: { url: encoded, ...after },
+          select,
+          ...page,
+        }),
+      (after, page) =>
+        this.prisma.voice.findMany({
+          where: { url: encoded, isDeleted: false, ...after },
+          select,
+          ...page,
+        }),
+      (after, page) =>
+        this.prisma.story
+          .findMany({
+            where: { coverImageUrl: encoded, ...after },
+            select: { id: true, coverImageUrl: true },
+            ...page,
+          })
+          .then((rows) =>
+            rows.map((r) => ({ id: r.id, url: r.coverImageUrl })),
+          ),
+    ];
+    for (const source of sources) {
+      if (await this.someEncodedRowNames(source, publicId)) return true;
     }
+    return false;
+  }
+
+  private async someEncodedRowNames(
+    source: EncodedPage,
+    publicId: string,
+  ): Promise<boolean> {
+    let last: string | undefined;
+    for (;;) {
+      const rows = await source(last ? { id: { gt: last } } : {}, {
+        take: ENCODED_REFERENCE_PAGE,
+        orderBy: { id: 'asc' },
+      });
+      if (
+        rows.some(
+          (row) =>
+            row.url !== null && publicIdsInUrl(row.url).includes(publicId),
+        )
+      ) {
+        return true;
+      }
+      if (rows.length < ENCODED_REFERENCE_PAGE) return false;
+      last = rows[rows.length - 1].id;
+    }
+  }
+
+  async assertNotOwedDeletion(url: string): Promise<void> {
     const owed = await this.prisma.userUpload.findFirst({
       where: { pending: true, publicId: { in: publicIdsInUrl(url) } },
       select: { id: true },

@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException } from '@nestjs/common';
+import { ConflictException } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { UploadService } from '@/upload/upload.service';
@@ -55,33 +55,21 @@ describeDb('attaching an avatar image by url (real Postgres)', () => {
     expect(await raw.avatar.count({ where: { name: `${tag}_a${n}` } })).toBe(0);
   });
 
-  it('refuses a percent-encoded Cloudinary url with 400 before any lookup', async () => {
+  it('refuses a percent-encoded url of an image owed a deletion', async () => {
+    const publicId = `avatars/${tag}_enc_${n}`;
+    await ledger(publicId, true);
+
     await expect(
       service.createAvatar(
         {
           name: `${tag}_e${n}`,
-          url: urlOf(`avatars/${tag}_enc_${n}`).replace(
-            '/avatars/',
-            '/%61vatars/',
-          ),
+          url: urlOf(publicId).replace('/avatars/', '/%61vatars/'),
         },
         noFile,
         true,
       ),
-    ).rejects.toBeInstanceOf(BadRequestException);
+    ).rejects.toBeInstanceOf(ConflictException);
     expect(await raw.avatar.count({ where: { name: `${tag}_e${n}` } })).toBe(0);
-  });
-
-  it('creates a system avatar from a percent-encoded url on another host', async () => {
-    const url = 'https://image.pollinations.ai/prompt/cute%20cartoon%20bunny';
-
-    const avatar = await service.createAvatar(
-      { name: `${tag}_g${n}`, url },
-      noFile,
-      true,
-    );
-
-    expect(avatar.url).toBe(url);
   });
 
   it('creates a system avatar from an image whose id only starts like an owed one', async () => {
