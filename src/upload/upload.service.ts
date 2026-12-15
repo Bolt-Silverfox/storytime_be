@@ -18,15 +18,6 @@ import {
 import toStream from 'buffer-to-stream';
 import { publicIdsInUrl } from './asset-url';
 
-const ENCODED_REFERENCE_PAGE = 200;
-
-type EncodedPage = (page: {
-  take: number;
-  orderBy: { id: 'asc' };
-  cursor?: { id: string };
-  skip?: number;
-}) => Promise<{ id: string; url: string | null }[]>;
-
 export const STALE_RESERVATION_MS = 15 * 60_000;
 export const PENDING_UPLOAD_TAG = 'st-upload-pending';
 export const USER_CONTEXT_KEY = 'st_user';
@@ -424,59 +415,25 @@ export class UploadService {
 
   private async isInEncodedUse(publicId: string): Promise<boolean> {
     const encoded = { contains: '%' };
-    const select = { id: true, url: true };
-    const sources: EncodedPage[] = [
-      (page) =>
-        this.prisma.avatar.findMany({
-          where: { url: encoded },
-          select,
-          ...page,
-        }),
-      (page) =>
-        this.prisma.voice.findMany({
-          where: { url: encoded, isDeleted: false },
-          select,
-          ...page,
-        }),
-      (page) =>
-        this.prisma.story
-          .findMany({
-            where: { coverImageUrl: encoded },
-            select: { id: true, coverImageUrl: true },
-            ...page,
-          })
-          .then((rows) =>
-            rows.map((r) => ({ id: r.id, url: r.coverImageUrl })),
-          ),
-    ];
-    for (const source of sources) {
-      if (await this.someEncodedRowNames(source, publicId)) return true;
-    }
-    return false;
-  }
-
-  private async someEncodedRowNames(
-    source: EncodedPage,
-    publicId: string,
-  ): Promise<boolean> {
-    let cursor: string | undefined;
-    for (;;) {
-      const rows = await source({
-        take: ENCODED_REFERENCE_PAGE,
-        orderBy: { id: 'asc' },
-        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
-      });
-      if (
-        rows.some(
-          (row) =>
-            row.url !== null && publicIdsInUrl(row.url).includes(publicId),
-        )
-      ) {
-        return true;
-      }
-      if (rows.length < ENCODED_REFERENCE_PAGE) return false;
-      cursor = rows[rows.length - 1].id;
-    }
+    const [avatars, voices, stories] = await Promise.all([
+      this.prisma.avatar.findMany({
+        where: { url: encoded },
+        select: { url: true },
+      }),
+      this.prisma.voice.findMany({
+        where: { url: encoded, isDeleted: false },
+        select: { url: true },
+      }),
+      this.prisma.story.findMany({
+        where: { coverImageUrl: encoded },
+        select: { coverImageUrl: true },
+      }),
+    ]);
+    return [
+      ...avatars.map((a) => a.url),
+      ...voices.map((v) => v.url),
+      ...stories.map((s) => s.coverImageUrl),
+    ].some((url) => url !== null && publicIdsInUrl(url).includes(publicId));
   }
 
   async assertNotOwedDeletion(url: string): Promise<void> {
