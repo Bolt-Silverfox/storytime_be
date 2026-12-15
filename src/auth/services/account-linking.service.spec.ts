@@ -2,7 +2,21 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AccountLinkingService } from './account-linking.service';
+import appleSigninAuth from 'apple-signin-auth';
 import { AUTH_REPOSITORY } from '../repositories';
+
+jest.mock('google-auth-library', () => ({
+  OAuth2Client: jest.fn().mockImplementation(() => ({
+    verifyIdToken: jest.fn().mockResolvedValue({
+      getPayload: () => ({ sub: 'google-1' }),
+    }),
+  })),
+}));
+
+jest.mock('apple-signin-auth', () => ({
+  __esModule: true,
+  default: { verifyIdToken: jest.fn() },
+}));
 
 describe('AccountLinkingService', () => {
   let service: AccountLinkingService;
@@ -29,7 +43,17 @@ describe('AccountLinkingService', () => {
       providers: [
         AccountLinkingService,
         { provide: AUTH_REPOSITORY, useValue: mockAuthRepository },
-        { provide: ConfigService, useValue: { get: jest.fn() } },
+        {
+          provide: ConfigService,
+          useValue: {
+            get: jest.fn(
+              (key: string) =>
+                ({ APPLE_CLIENT_ID: 'apple-client', GOOGLE_CLIENT_ID: 'g' })[
+                  key
+                ],
+            ),
+          },
+        },
       ],
     }).compile();
 
@@ -162,4 +186,25 @@ describe('AccountLinkingService', () => {
       });
     });
   });
+
+  it.each([
+    ['linkGoogle', 'linkGoogleAccountIfUnset', 'google-1'],
+    ['linkApple', 'linkAppleAccountIfUnset', 'apple-1'],
+  ] as const)(
+    '%s writes the subject under the caller session',
+    async (method, repoMethod, subject) => {
+      (appleSigninAuth.verifyIdToken as jest.Mock).mockResolvedValue({
+        sub: 'apple-1',
+      });
+      authRepository[repoMethod].mockResolvedValue({ count: 1 });
+
+      await service[method]('user-1', 'session-1', 'id-token');
+
+      expect(authRepository[repoMethod]).toHaveBeenCalledWith(
+        'user-1',
+        subject,
+        { sessionId: 'session-1' },
+      );
+    },
+  );
 });

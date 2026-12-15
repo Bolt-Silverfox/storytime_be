@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { ForbiddenException } from '@nestjs/common';
+import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { VoiceController } from './voice.controller';
 import { VoiceService } from './voice.service';
 import {
@@ -19,6 +19,9 @@ import { GuestStoryAudioService } from './guest-story-audio.service';
 const mockVoiceService = {
   listVoices: jest.fn(),
   fetchAvailableVoices: jest.fn(),
+  uploadVoiceFile: jest.fn(),
+  assertSelectableVoice: jest.fn(),
+  setPreferredVoice: jest.fn(),
 };
 
 const mockStoryService = {
@@ -33,6 +36,7 @@ const mockVoiceQuotaService = {
   canUseVoice: jest.fn().mockResolvedValue(true),
   getVoiceAccess: jest.fn(),
   resolveCanonicalVoiceId: jest.fn((v: string) => Promise.resolve(v)),
+  lockFreeUserVoice: jest.fn(),
 };
 const mockTtsBatchQueueService = {
   queueBatch: jest.fn(),
@@ -428,6 +432,87 @@ describe('VoiceController', () => {
         id,
         { allowSharedGuest: true },
       );
+    });
+  });
+
+  describe('uploadVoiceFile', () => {
+    const file = { buffer: Buffer.from('a'), size: 1 } as never;
+
+    beforeEach(() => {
+      mockVoiceService.uploadVoiceFile.mockReset();
+      mockVoiceService.uploadVoiceFile.mockResolvedValue({
+        voice: { id: 'voice-1' },
+        cloudinary: { url: 'https://x/v.mp3', publicId: 'v' },
+      });
+    });
+
+    it('charges the voice sample to the caller upload quota', async () => {
+      const response = await controller.uploadVoiceFile(
+        file,
+        { name: 'Dad' },
+        mockRequest,
+      );
+
+      expect(mockVoiceService.uploadVoiceFile).toHaveBeenCalledWith(
+        { userId: 'user-1', exempt: false },
+        file,
+        { name: 'Dad' },
+      );
+      expect(response.voice).toEqual({ id: 'voice-1' });
+    });
+
+    it('exempts an admin from the quota', async () => {
+      const admin = {
+        authUserData: { userId: 'a-1', userRole: 'admin' },
+      } as AuthenticatedRequest;
+
+      await controller.uploadVoiceFile(file, { name: 'Dad' }, admin);
+
+      expect(mockVoiceService.uploadVoiceFile).toHaveBeenCalledWith(
+        { userId: 'a-1', exempt: true },
+        file,
+        { name: 'Dad' },
+      );
+    });
+  });
+
+  describe('setPreferredVoice', () => {
+    beforeEach(() => {
+      mockVoiceQuotaService.getVoiceAccess.mockResolvedValue({
+        isPremium: false,
+        lockedVoiceId: null,
+      });
+      mockVoiceQuotaService.lockFreeUserVoice.mockResolvedValue(true);
+    });
+
+    it("does not spend a free user's voice choice on a voice they cannot select", async () => {
+      service.assertSelectableVoice.mockRejectedValue(
+        new NotFoundException('Voice "voice-x" not found.'),
+      );
+
+      await expect(
+        controller.setPreferredVoice(mockRequest, { voiceId: 'voice-x' }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(mockVoiceQuotaService.lockFreeUserVoice).not.toHaveBeenCalled();
+    });
+
+    it("locks a free user's first selectable voice before storing the preference", async () => {
+      service.assertSelectableVoice.mockResolvedValue(undefined);
+      service.setPreferredVoice.mockResolvedValue({ id: 'voice-1' });
+
+      await controller.setPreferredVoice(mockRequest, { voiceId: 'voice-1' });
+
+      expect(service.assertSelectableVoice).toHaveBeenCalledWith(
+        'user-1',
+        'voice-1',
+      );
+      expect(mockVoiceQuotaService.lockFreeUserVoice).toHaveBeenCalledWith(
+        'user-1',
+        'voice-1',
+      );
+      expect(service.setPreferredVoice).toHaveBeenCalledWith('user-1', {
+        voiceId: 'voice-1',
+      });
     });
   });
 });

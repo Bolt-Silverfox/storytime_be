@@ -32,6 +32,10 @@ jest.mock('apple-signin-auth', () => ({
  * failed / rejected logins never do.
  */
 describe('lastLoginAt recording across login paths', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   let auth: AuthService;
   let oauth: OAuthService;
   let onboarding: OnboardingService;
@@ -39,12 +43,14 @@ describe('lastLoginAt recording across login paths', () => {
   const repo = {
     findUserByEmailWithRelations: jest.fn(),
     findUserByEmail: jest.fn(),
+    findUserByEmailIgnoringCase: jest.fn(),
     findUserByGoogleId: jest.fn(),
     findUserByAppleId: jest.fn(),
     updateUserWithRelations: jest.fn(),
     createUser: jest.fn(),
     countKidsByParentId: jest.fn(),
     createSession: jest.fn(),
+    createSessionIfPasswordUnchanged: jest.fn(),
     findSessionByToken: jest.fn(),
     recordLastLogin: jest.fn(),
   };
@@ -60,6 +66,9 @@ describe('lastLoginAt recording across login paths', () => {
     jest.resetAllMocks();
     jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     repo.createSession.mockResolvedValue(makeSession({ id: 'sess-1' }));
+    repo.createSessionIfPasswordUnchanged.mockResolvedValue(
+      makeSession({ id: 'sess-1' }),
+    );
     repo.recordLastLogin.mockResolvedValue(undefined);
     repo.countKidsByParentId.mockResolvedValue(0);
     googleClient = { verifyIdToken: jest.fn() };
@@ -151,7 +160,7 @@ describe('lastLoginAt recording across login paths', () => {
     });
 
     it('registration (auto sign-in with a fresh session)', async () => {
-      repo.findUserByEmail.mockResolvedValue(null);
+      repo.findUserByEmailIgnoringCase.mockResolvedValue(null);
       repo.createUser.mockResolvedValue(verifiedUser);
       await onboarding.register({
         fullName: 'N',

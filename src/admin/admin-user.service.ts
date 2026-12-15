@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { Role, Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
+import { EmailAlreadyRegisteredError } from '../prisma/email-identity';
 import { PaginatedResponseDto } from './dto/admin-responses.dto';
 import { UserFilterDto } from './dto/admin-filters.dto';
 import {
@@ -408,11 +409,18 @@ export class AdminUserService {
 
     const passwordHash = await bcrypt.hash(data.password, 10);
 
-    return this.userRepo.createAdmin({
-      email: data.email,
-      passwordHash,
-      name: data.name,
-    });
+    try {
+      return await this.userRepo.createAdmin({
+        email: data.email,
+        passwordHash,
+        name: data.name,
+      });
+    } catch (error) {
+      if (error instanceof EmailAlreadyRegisteredError) {
+        throw new ConflictException('User with this email already exists');
+      }
+      throw error;
+    }
   }
 
   async updateUser(
@@ -433,20 +441,20 @@ export class AdminUserService {
       throw new NotFoundException(`User with ID ${userId} not found`);
     }
 
-    if (data.email && data.email !== user.email) {
-      const existingUser = await this.userRepo.findByEmail(data.email);
-      if (existingUser) {
-        throw new ConflictException('Email already in use');
-      }
-    }
-
     const updateData: Prisma.UserUpdateInput = {
       ...(data.name && { name: data.name }),
       ...(data.role && { role: data.role }),
       ...(data.email && { email: data.email }),
     };
 
-    return this.userRepo.updateUserFields(userId, updateData);
+    try {
+      return await this.userRepo.updateUserFields(userId, updateData);
+    } catch (error) {
+      if (error instanceof EmailAlreadyRegisteredError) {
+        throw new ConflictException('Email already in use');
+      }
+      throw error;
+    }
   }
 
   async deleteUser(

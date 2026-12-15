@@ -48,6 +48,7 @@ import {
 import {
   AuthenticatedRequest,
   AuthSessionGuard,
+  requireSessionId,
 } from '@/shared/guards/auth.guard';
 import { Throttle, SkipThrottle } from '@nestjs/throttler';
 import { AuthThrottleGuard } from '@/shared/guards/auth-throttle.guard';
@@ -282,7 +283,7 @@ export class AuthController {
     const ip =
       req.ip || req.headers['x-forwarded-for']?.toString().split(',')[0].trim();
     const userAgent = req.headers['user-agent'];
-    return this.passwordService.requestPasswordReset(body, ip, userAgent);
+    return this.passwordService.requestPasswordReset(body, ip, userAgent, 'v1');
   }
 
   @Post('validate-reset-token')
@@ -301,6 +302,7 @@ export class AuthController {
       body.token,
       body.email,
       body,
+      'v1',
     );
   }
 
@@ -329,6 +331,7 @@ export class AuthController {
       body,
       ip,
       userAgent,
+      'v1',
     );
   }
 
@@ -415,8 +418,10 @@ export class AuthController {
     if (!idToken) {
       throw new BadRequestException('id_token is required');
     }
+    const sessionId = requireSessionId(req.authUserData);
     return this.accountLinkingService.linkGoogle(
       req.authUserData['userId'],
+      sessionId,
       idToken,
     );
   }
@@ -437,8 +442,10 @@ export class AuthController {
     if (!idToken) {
       throw new BadRequestException('id_token is required');
     }
+    const sessionId = requireSessionId(req.authUserData);
     return this.accountLinkingService.linkApple(
       req.authUserData['userId'],
+      sessionId,
       idToken,
     );
   }
