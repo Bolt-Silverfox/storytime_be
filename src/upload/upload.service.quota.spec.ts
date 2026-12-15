@@ -503,7 +503,7 @@ describe('UploadService per-user upload cap', () => {
       expect(prisma.rows).toHaveLength(0);
     });
 
-    it('matches avatars by publicId or by a url containing the id, live voices and story covers by url', async () => {
+    it('matches avatars by publicId or by a url containing the id, voices and story covers by url', async () => {
       seed({ userId: 'u1', bytes: MB, publicId: 'storytime/x' });
       destroyOk();
       await service.deleteOwned('storytime/x', auth('u1'));
@@ -516,7 +516,7 @@ describe('UploadService per-user upload cap', () => {
         },
       });
       expect(prisma.voice.count).toHaveBeenCalledWith({
-        where: { url: { contains: 'storytime/x' }, isDeleted: false },
+        where: { url: { contains: 'storytime/x' } },
       });
       expect(prisma.story.count).toHaveBeenCalledWith({
         where: { coverImageUrl: { contains: 'storytime/x' } },

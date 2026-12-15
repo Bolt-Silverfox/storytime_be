@@ -401,9 +401,7 @@ export class UploadService {
           OR: [{ publicId }, { url: { contains: publicId } }],
         },
       }),
-      this.prisma.voice.count({
-        where: { url: { contains: publicId }, isDeleted: false },
-      }),
+      this.prisma.voice.count({ where: { url: { contains: publicId } } }),
       this.prisma.story.count({
         where: { coverImageUrl: { contains: publicId } },
       }),
