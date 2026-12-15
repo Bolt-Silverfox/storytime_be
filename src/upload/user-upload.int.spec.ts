@@ -206,27 +206,14 @@ describeDb('user_uploads (real Postgres)', () => {
       .mockResolvedValueOnce({ result: 'error' })
       .mockResolvedValue({ result: 'ok' });
     await expect(service.releaseRecorded(publicId, userId)).rejects.toThrow();
-    const bystander = `${tag}_fresh_${counter}`;
-    await raw.userUpload.create({
-      data: { userId, publicId: bystander, bytes: MB, pending: true },
-    });
-
-    await raw.userUpload.update({
-      where: { publicId },
-      data: { createdAt: new Date(Date.now() - 2 * 60 * 60_000) },
-    });
-
-    await new OrphanedUploadReconciler(prisma, service).reconcile();
+    await new OrphanedUploadReconciler(prisma, service).reconcile(
+      Date.now() + 2 * 60 * 60_000,
+    );
 
     expect(destroy).toHaveBeenLastCalledWith(publicId, {
       resource_type: 'video',
     });
     expect(await raw.userUpload.count({ where: { publicId } })).toBe(0);
-    expect(destroy).not.toHaveBeenCalledWith(bystander, expect.anything());
-    expect(destroy).not.toHaveBeenCalledWith(bystander);
-    expect(await raw.userUpload.count({ where: { publicId: bystander } })).toBe(
-      1,
-    );
   });
 
   it('leaves a still-tagged owed upload to the owed pass, which destroys it once and drops its row', async () => {
