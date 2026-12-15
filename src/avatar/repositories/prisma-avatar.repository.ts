@@ -213,24 +213,27 @@ export class PrismaAvatarRepository implements IAvatarRepository {
     data: ReplacementData,
     caller: LiveSessionRef,
   ): Promise<ReplacedUserAvatar> {
-    return this.prisma.$transaction(async (tx) => {
-      if (caller.userId !== userId) {
-        await tx.$queryRaw`SELECT id FROM users WHERE id IN (${caller.userId}, ${userId}) ORDER BY id FOR UPDATE`;
-      }
-      await lockUserForLiveSession(tx, caller.userId, caller.sessionId);
-      await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
-      const current = await tx.user.findUnique({
-        where: { id: userId },
-        select: { avatar: true },
-      });
-      const replaced = await replaceNamedRow(tx, name, data);
-      const user = await tx.user.update({
-        where: { id: userId },
-        data: { avatarId: replaced.avatar.id },
-        include: { avatar: true },
-      });
-      return { ...replaced, user, previous: current?.avatar ?? null };
-    });
+    return this.prisma.$transaction(
+      async (tx) => {
+        if (caller.userId !== userId) {
+          await tx.$queryRaw`SELECT id FROM users WHERE id IN (${caller.userId}, ${userId}) ORDER BY id FOR UPDATE`;
+        }
+        await lockUserForLiveSession(tx, caller.userId, caller.sessionId);
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
+        const current = await tx.user.findUnique({
+          where: { id: userId },
+          select: { avatar: true },
+        });
+        const replaced = await replaceNamedRow(tx, name, data);
+        const user = await tx.user.update({
+          where: { id: userId },
+          data: { avatarId: replaced.avatar.id },
+          include: { avatar: true },
+        });
+        return { ...replaced, user, previous: current?.avatar ?? null };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 
   // Kid avatar operations
@@ -264,20 +267,23 @@ export class PrismaAvatarRepository implements IAvatarRepository {
     data: ReplacementData,
     caller: LiveSessionRef,
   ): Promise<ReplacedKidAvatar> {
-    return this.prisma.$transaction(async (tx) => {
-      await lockUserForLiveSession(tx, caller.userId, caller.sessionId);
-      await tx.$queryRaw`SELECT id FROM kids WHERE id = ${kidId} FOR UPDATE`;
-      const current = await tx.kid.findUnique({
-        where: { id: kidId },
-        select: { avatar: true },
-      });
-      const replaced = await replaceNamedRow(tx, name, data);
-      const kid = await tx.kid.update({
-        where: { id: kidId },
-        data: { avatarId: replaced.avatar.id },
-        include: { avatar: true },
-      });
-      return { ...replaced, kid, previous: current?.avatar ?? null };
-    });
+    return this.prisma.$transaction(
+      async (tx) => {
+        await lockUserForLiveSession(tx, caller.userId, caller.sessionId);
+        await tx.$queryRaw`SELECT id FROM kids WHERE id = ${kidId} FOR UPDATE`;
+        const current = await tx.kid.findUnique({
+          where: { id: kidId },
+          select: { avatar: true },
+        });
+        const replaced = await replaceNamedRow(tx, name, data);
+        const kid = await tx.kid.update({
+          where: { id: kidId },
+          data: { avatarId: replaced.avatar.id },
+          include: { avatar: true },
+        });
+        return { ...replaced, kid, previous: current?.avatar ?? null };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 }
