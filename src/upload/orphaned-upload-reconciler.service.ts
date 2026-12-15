@@ -128,15 +128,14 @@ export class OrphanedUploadReconciler {
     now: number,
   ): Promise<Outcome | null> {
     const publicId = row.publicId as string;
-    const claimedAt = new Date(now);
     const { count } = await this.prisma.userUpload.updateMany({
       where: { id: row.id, pending: true, createdAt: row.createdAt },
-      data: { createdAt: claimedAt },
+      data: { createdAt: new Date(now) },
     });
     if (count === 0) return null;
     if (await this.uploads.isInUse(publicId)) {
       await this.prisma.userUpload.updateMany({
-        where: { id: row.id, pending: true, createdAt: claimedAt },
+        where: { id: row.id, pending: true },
         data: { pending: false },
       });
       return 'kept';
