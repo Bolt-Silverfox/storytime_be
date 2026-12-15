@@ -24,20 +24,29 @@ describeDb(
   'session liveness under a REPEATABLE READ default (real Postgres)',
   () => {
     const raw = new PrismaClient();
-    const repeatableRead = new PrismaClient({
-      datasources: {
-        db: { url: repeatableReadUrl(process.env.DATABASE_URL ?? '') },
-      },
+    let repeatableRead: PrismaClient;
+    let auth: PrismaAuthRepository;
+    let avatars: PrismaAvatarRepository;
+    let users: PrismaUserRepository;
+    let voices: PrismaVoiceRepository;
+    let cleanup: PrismaUserCleanupRepository;
+    let devices: DeviceTokenService;
+
+    beforeAll(() => {
+      repeatableRead = new PrismaClient({
+        datasources: {
+          db: { url: repeatableReadUrl(process.env.DATABASE_URL ?? '') },
+        },
+      });
+      const prisma = repeatableRead as unknown as PrismaService;
+      auth = new PrismaAuthRepository(prisma);
+      avatars = new PrismaAvatarRepository(prisma);
+      users = new PrismaUserRepository(prisma);
+      voices = new PrismaVoiceRepository(prisma);
+      cleanup = new PrismaUserCleanupRepository(prisma);
+      devices = new DeviceTokenService(new PrismaDeviceTokenRepository(prisma));
     });
-    const prisma = repeatableRead as unknown as PrismaService;
-    const auth = new PrismaAuthRepository(prisma);
-    const avatars = new PrismaAvatarRepository(prisma);
-    const users = new PrismaUserRepository(prisma);
-    const voices = new PrismaVoiceRepository(prisma);
-    const cleanup = new PrismaUserCleanupRepository(prisma);
-    const devices = new DeviceTokenService(
-      new PrismaDeviceTokenRepository(prisma),
-    );
+
     const tag = `rrlive_${Date.now()}`;
     let counter = 0;
     const BLOCKED_WAIT_LIMIT_MS = 5000;
