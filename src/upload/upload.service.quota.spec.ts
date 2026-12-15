@@ -566,7 +566,8 @@ describe('UploadService per-user upload cap', () => {
         expect(args.take).toBe(200);
       }
       expect(prisma.avatar.findMany.mock.calls[1][0]).toMatchObject({
-        where: { id: { gt: 'a0199' } },
+        cursor: { id: 'a0199' },
+        skip: 1,
       });
     });
 
