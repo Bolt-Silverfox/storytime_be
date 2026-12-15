@@ -1,4 +1,3 @@
-import { ConflictException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -24,11 +23,6 @@ import { StoryGenerationService } from './story-generation.service';
 // STORY_REPOSITORY, so we mock the repository methods it calls.
 const mockGuestSessionService = {
   getGuestSession: jest.fn(),
-};
-
-const mockUploadService = {
-  uploadAudioBuffer: jest.fn().mockResolvedValue('url'),
-  assertNotOwedDeletion: jest.fn().mockResolvedValue(undefined),
 };
 
 const mockStoryRepository = {
@@ -92,7 +86,7 @@ describe('StoryService - Library & Generation', () => {
         },
         {
           provide: UploadService,
-          useValue: mockUploadService,
+          useValue: { uploadAudioBuffer: jest.fn().mockResolvedValue('url') },
         },
         {
           provide: TextToSpeechService,
@@ -170,44 +164,6 @@ describe('StoryService - Library & Generation', () => {
       expect(result.creatorKidId).toBe(kidId);
       // StoryService must NOT perform its own persistence anymore.
       expect(prisma.createStoryRaw).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('cover image given by url', () => {
-    const owed = new ConflictException('This image is being deleted');
-
-    it('refuses to create a story whose cover is an image owed a deletion', async () => {
-      mockUploadService.assertNotOwedDeletion.mockRejectedValueOnce(owed);
-
-      await expect(
-        service.createStory({
-          title: 'T',
-          description: 'D',
-          language: 'en',
-          coverImageUrl: 'https://cdn/owed.png',
-        } as never),
-      ).rejects.toBe(owed);
-
-      expect(mockUploadService.assertNotOwedDeletion).toHaveBeenCalledWith(
-        'https://cdn/owed.png',
-      );
-      expect(prisma.createStoryRaw).not.toHaveBeenCalled();
-    });
-
-    it('refuses to point a story cover at an image owed a deletion', async () => {
-      prisma.findUniqueStoryRaw.mockResolvedValue({ id: 'story-1' });
-      mockUploadService.assertNotOwedDeletion.mockRejectedValueOnce(owed);
-
-      await expect(
-        service.updateStory('story-1', {
-          coverImageUrl: 'https://cdn/owed.png',
-        }),
-      ).rejects.toBe(owed);
-
-      expect(mockUploadService.assertNotOwedDeletion).toHaveBeenCalledWith(
-        'https://cdn/owed.png',
-      );
-      expect(prisma.updateStoryRaw).not.toHaveBeenCalled();
     });
   });
 

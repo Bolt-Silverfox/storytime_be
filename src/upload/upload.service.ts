@@ -411,16 +411,6 @@ export class UploadService {
     return avatars + voices + stories > 0;
   }
 
-  async assertNotOwedDeletion(url: string): Promise<void> {
-    const [owed] = await this.prisma.$queryRaw<unknown[]>`
-      SELECT 1 FROM user_uploads
-      WHERE pending AND strpos(${url}, "publicId") > 0
-      LIMIT 1`;
-    if (owed) {
-      throw new ConflictException('This image is being deleted');
-    }
-  }
-
   async releaseRecorded(publicId: string, userId: string): Promise<boolean> {
     const recorded = await this.prisma.userUpload.findFirst({
       where: { publicId, userId },
