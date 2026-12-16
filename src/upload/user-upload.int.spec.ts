@@ -140,27 +140,48 @@ describeDb('user_uploads (real Postgres)', () => {
         .mockResolvedValue({ result: 'ok' });
     });
 
-    const uploadWhile = (cancel: () => Promise<unknown>) => {
+    const uploadAfterCancelling = (
+      cancel: () => Promise<unknown>,
+      respond: (cb: (e: unknown, r?: unknown) => void) => void,
+    ) => {
+      let failFixture!: (error: Error) => void;
+      const fixtureFailed = new Promise<never>((_, reject) => {
+        failFixture = reject;
+      });
       jest.spyOn(cloudinary.uploader, 'upload_stream').mockImplementation(((
         _o: unknown,
         cb: (e: unknown, r?: unknown) => void,
       ) => {
         const stream = new PassThrough();
         stream.on('finish', () => {
-          void cancel().then(() =>
-            cb(undefined, {
-              public_id: `${tag}_cancelled_${counter}`,
-              resource_type: 'image',
-              secure_url: 'u',
-              bytes: MB,
-            }),
+          cancel().then(
+            () => respond(cb),
+            (error: unknown) =>
+              failFixture(
+                new Error('the test could not cancel the reservation', {
+                  cause: error,
+                }),
+              ),
           );
         });
         stream.resume();
         return stream;
       }) as never);
-      return service.uploadImage(file(MB), 'avatars', { userId, sessionId });
+      return Promise.race([
+        service.uploadImage(file(MB), 'avatars', { userId, sessionId }),
+        fixtureFailed,
+      ]);
     };
+
+    const uploadWhile = (cancel: () => Promise<unknown>) =>
+      uploadAfterCancelling(cancel, (cb) =>
+        cb(undefined, {
+          public_id: `${tag}_cancelled_${counter}`,
+          resource_type: 'image',
+          secure_url: 'u',
+          bytes: MB,
+        }),
+      );
 
     it('answers session revoked when a takeover revoked the session', async () => {
       await expect(
@@ -214,20 +235,8 @@ describeDb('user_uploads (real Postgres)', () => {
       ).rejects.toBeInstanceOf(SessionRevokedError);
     });
 
-    const failedUploadWhile = (cancel: () => Promise<unknown>) => {
-      jest.spyOn(cloudinary.uploader, 'upload_stream').mockImplementation(((
-        _o: unknown,
-        cb: (e: unknown, r?: unknown) => void,
-      ) => {
-        const stream = new PassThrough();
-        stream.on('finish', () => {
-          void cancel().then(() => cb(new Error('cdn down')));
-        });
-        stream.resume();
-        return stream;
-      }) as never);
-      return service.uploadImage(file(MB), 'avatars', { userId, sessionId });
-    };
+    const failedUploadWhile = (cancel: () => Promise<unknown>) =>
+      uploadAfterCancelling(cancel, (cb) => cb(new Error('cdn down')));
 
     it('answers session revoked when the upload fails after a takeover revoked the session', async () => {
       await expect(
