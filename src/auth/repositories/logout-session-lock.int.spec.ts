@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '@/prisma/prisma.service';
 import { TokenService } from '../services/token.service';
+import { revocationTransaction } from '@/prisma/live-session';
 import { PrismaUserRepository } from '@/user/repositories/prisma-user.repository';
 import { PrismaUserCleanupRepository } from '@/shared/repositories/prisma-user-cleanup.repository';
 import { PrismaAuthRepository } from './prisma-auth.repository';
@@ -93,42 +94,101 @@ describeDb('logout and the user-row lock (real Postgres)', () => {
     new ConfigService(),
   );
   const PRISMA_DEFAULT_TRANSACTION_TIMEOUT_MS = 5_000;
-  const HOLD_MS = PRISMA_DEFAULT_TRANSACTION_TIMEOUT_MS + 1_000;
-  const TEST_LIMIT_MS = HOLD_MS + 10_000;
+  const TEST_LIMIT_MS = 20_000;
 
-  it.each<[string, (userId: string, sessionId: string) => Promise<boolean>]>([
+  const revocationsByToken: [
+    string,
+    (userId: string, sessionId: string) => Promise<boolean>,
+  ][] = [
     ['logout', (_userId, sessionId) => tokens.deleteSession(sessionId)],
     ['logout-all', (userId) => tokens.deleteAllUserSessions(userId)],
-  ])(
-    '%s reports a retryable failure instead of success when it cannot get the user row',
+  ];
+
+  const revokeWhileUserRowHeld = async (
+    label: string,
+    revoke: (userId: string, sessionId: string) => Promise<boolean>,
+    holdMs: number,
+  ) => {
+    const email = `${tag}_held_${holdMs}_${label.replace(/\W/g, '')}@example.com`;
+    const user = await raw.user.create({ data: { email, passwordHash: 'x' } });
+    const session = await raw.session.create({
+      data: {
+        userId: user.id,
+        token: `${email}_token`,
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+    let revocation: Promise<boolean> | undefined;
+    await raw.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
+        revocation = revoke(user.id, session.id);
+        revocation.catch(() => undefined);
+        await new Promise((resolve) => setTimeout(resolve, holdMs));
+      },
+      { timeout: TEST_LIMIT_MS },
+    );
+    return {
+      revocation: revocation as Promise<boolean>,
+      remaining: () =>
+        raw.session.count({ where: { id: session.id, isDeleted: false } }),
+    };
+  };
+
+  const revocationsOfEveryKind: [
+    string,
+    (userId: string, sessionId: string) => Promise<boolean>,
+  ][] = [
+    ...revocationsByToken,
+    [
+      'revoking the other sessions',
+      (userId) =>
+        repository.deleteOtherSessions(userId, 'another').then(() => true),
+    ],
+    [
+      'account deletion',
+      (userId) => users.deleteAllUserSessions(userId).then(() => true),
+    ],
+    [
+      'the user-deleted cleanup',
+      (userId) => cleanup.softDeleteUserSessions(userId).then(() => true),
+    ],
+  ];
+
+  it.each(revocationsOfEveryKind)(
+    '%s waits out a writer holding the user row past the default transaction timeout',
     async (label, revoke) => {
-      const email = `${tag}_stuck_${label.replace(/\W/g, '')}@example.com`;
-      const user = await raw.user.create({
-        data: { email, passwordHash: 'x' },
-      });
-      const session = await raw.session.create({
-        data: {
-          userId: user.id,
-          token: `${email}_token`,
-          expiresAt: new Date(Date.now() + 60_000),
-        },
-      });
-      let revocation: Promise<boolean> | undefined;
-
-      await raw.$transaction(
-        async (tx) => {
-          await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
-          revocation = revoke(user.id, session.id);
-          revocation.catch(() => undefined);
-          await new Promise((resolve) => setTimeout(resolve, HOLD_MS));
-        },
-        { timeout: TEST_LIMIT_MS },
+      const { revocation, remaining } = await revokeWhileUserRowHeld(
+        label,
+        revoke,
+        PRISMA_DEFAULT_TRANSACTION_TIMEOUT_MS + 1_000,
       );
 
-      await expect(revocation).rejects.toBeInstanceOf(
-        ServiceUnavailableException,
-      );
-      expect(await raw.session.count({ where: { id: session.id } })).toBe(1);
+      await expect(revocation).resolves.toBe(true);
+      expect(await remaining()).toBe(0);
+    },
+    TEST_LIMIT_MS,
+  );
+
+  it.each(revocationsByToken)(
+    '%s reports a retryable failure when the user row is held past its transaction limit',
+    async (label, revoke) => {
+      const limit = revocationTransaction.timeout;
+      revocationTransaction.timeout = 1_000;
+      try {
+        const { revocation, remaining } = await revokeWhileUserRowHeld(
+          label,
+          revoke,
+          2_000,
+        );
+
+        await expect(revocation).rejects.toBeInstanceOf(
+          ServiceUnavailableException,
+        );
+        expect(await remaining()).toBe(1);
+      } finally {
+        revocationTransaction.timeout = limit;
+      }
     },
     TEST_LIMIT_MS,
   );

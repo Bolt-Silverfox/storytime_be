@@ -16,7 +16,11 @@ import type {
   UserIP,
 } from '@prisma/client';
 import { OnboardingStatus, Prisma } from '@prisma/client';
-import { lockUser, lockUserForLiveSession } from '../../prisma/live-session';
+import {
+  lockUser,
+  lockUserForLiveSession,
+  revocationTransaction,
+} from '../../prisma/live-session';
 import { isTokenExpired } from '../services/token-expiry';
 import { TokenType } from '../dto/auth.dto';
 import {
@@ -386,43 +390,34 @@ export class PrismaAuthRepository implements IAuthRepository {
   }
 
   async deleteSession(id: string): Promise<void> {
-    await this.prisma.$transaction(
-      async (tx) => {
-        await tx.$queryRaw`
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
         SELECT users.id FROM users JOIN sessions ON sessions."userId" = users.id
         WHERE sessions.id = ${id} FOR UPDATE OF users`;
-        await tx.session.delete({ where: { id } });
-      },
-      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
-    );
+      await tx.session.delete({ where: { id } });
+    }, revocationTransaction);
   }
 
   async deleteAllUserSessions(userId: string): Promise<void> {
-    await this.prisma.$transaction(
-      async (tx) => {
-        await lockUser(tx, userId);
-        await tx.session.deleteMany({ where: { userId } });
-      },
-      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
-    );
+    await this.prisma.$transaction(async (tx) => {
+      await lockUser(tx, userId);
+      await tx.session.deleteMany({ where: { userId } });
+    }, revocationTransaction);
   }
 
   async deleteOtherSessions(
     userId: string,
     exceptSessionId: string,
   ): Promise<void> {
-    await this.prisma.$transaction(
-      async (tx) => {
-        await lockUser(tx, userId);
-        await tx.session.deleteMany({
-          where: {
-            userId,
-            id: { not: exceptSessionId },
-          },
-        });
-      },
-      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
-    );
+    await this.prisma.$transaction(async (tx) => {
+      await lockUser(tx, userId);
+      await tx.session.deleteMany({
+        where: {
+          userId,
+          id: { not: exceptSessionId },
+        },
+      });
+    }, revocationTransaction);
   }
 
   // ==================== Token Operations ====================

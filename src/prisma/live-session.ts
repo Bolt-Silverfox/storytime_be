@@ -29,6 +29,16 @@ export async function isSessionLive(
   return live > 0;
 }
 
+export const revocationTransaction: {
+  maxWait: number;
+  timeout: number;
+  isolationLevel: Prisma.TransactionIsolationLevel;
+} = {
+  maxWait: 10_000,
+  timeout: 30_000,
+  isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+};
+
 export async function lockUser(
   tx: Prisma.TransactionClient,
   userId: string,

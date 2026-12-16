@@ -8,7 +8,11 @@ import {
   ActivityLog,
   SupportTicket,
 } from '@prisma/client';
-import { lockUser, lockUserForLiveSession } from '@/prisma/live-session';
+import {
+  lockUser,
+  lockUserForLiveSession,
+  revocationTransaction,
+} from '@/prisma/live-session';
 import { PrismaService } from '@/prisma/prisma.service';
 import { retireAvatarIfUnreferenced } from '@/avatar/retire-avatar';
 import {
@@ -284,13 +288,10 @@ export class PrismaUserRepository implements IUserRepository {
   // ==================== Session Operations ====================
 
   async deleteAllUserSessions(userId: string): Promise<void> {
-    await this.prisma.$transaction(
-      async (tx) => {
-        await lockUser(tx, userId);
-        await tx.session.deleteMany({ where: { userId } });
-      },
-      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
-    );
+    await this.prisma.$transaction(async (tx) => {
+      await lockUser(tx, userId);
+      await tx.session.deleteMany({ where: { userId } });
+    }, revocationTransaction);
   }
 
   // ==================== Token Operations ====================
