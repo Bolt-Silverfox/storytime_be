@@ -34,6 +34,7 @@ import {
 } from '@/shared/guards/auth.guard';
 import { AdminGuard } from '@/shared/guards/admin.guard';
 import { SuccessResponse } from '@/shared/dtos/api-response.dto';
+import { RevokedSessionInterceptor } from '@/shared/interceptors/revoked-session.interceptor';
 
 @Controller('avatars')
 @UseGuards(AuthSessionGuard)
@@ -51,7 +52,7 @@ export class AvatarCoreController {
 
   @Post()
   @UseGuards(AdminGuard)
-  @UseInterceptors(FileInterceptor('image'))
+  @UseInterceptors(RevokedSessionInterceptor, FileInterceptor('image'))
   @ApiOperation({
     summary: 'Create system avatar',
     description:

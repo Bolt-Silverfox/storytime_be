@@ -1,5 +1,6 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { PrismaService } from '@/prisma/prisma.service';
 import request from 'supertest';
 import { VoiceController } from './voice.controller';
 import { VoiceService } from './voice.service';
@@ -49,6 +50,7 @@ describe('POST /voice/upload (multer limits and allow-list)', () => {
     const mod = await Test.createTestingModule({
       controllers: [VoiceController],
       providers: [
+        { provide: PrismaService, useValue: {} },
         { provide: VoiceService, useValue: voiceService },
         { provide: StoryService, useValue: stub },
         { provide: UploadService, useValue: stub },

@@ -65,6 +65,7 @@ import { VoiceService } from './voice.service';
 import { VoiceQuotaService } from './voice-quota.service';
 import { TtsBatchQueueService } from './queue/tts-batch-queue.service';
 import { EAGER_PARAGRAPH_COUNT } from './queue/tts-batch-queue.constants';
+import { RevokedSessionInterceptor } from '@/shared/interceptors/revoked-session.interceptor';
 
 @ApiTags('Voice')
 @Controller('voice')
@@ -128,6 +129,7 @@ export class VoiceController {
     },
   })
   @UseInterceptors(
+    RevokedSessionInterceptor,
     FileInterceptor('file', {
       limits: { fileSize: MAX_VOICE_UPLOAD_BYTES, files: 1 },
       fileFilter: (_req, file, cb) => {

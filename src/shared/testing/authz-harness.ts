@@ -42,10 +42,14 @@ export interface DbUser {
 }
 
 export const dbUsers: Record<string, DbUser> = {};
-export const dbControl = { failLookups: false };
+export const dbControl = {
+  failLookups: false,
+  session: 'live' as 'live' | 'revoked' | 'lookup-fails',
+};
 
 const resetDbUsers = () => {
   dbControl.failLookups = false;
+  dbControl.session = 'live';
   const active = { isSuspended: false, isDeleted: false };
   for (const key of Object.keys(dbUsers)) delete dbUsers[key];
   dbUsers[ALICE] = { role: 'parent', ...active };
@@ -91,6 +95,11 @@ export async function createAuthzApp(
         lastActivityAt: new Date(),
       }),
       update: jest.fn().mockResolvedValue({}),
+      count: jest.fn(() =>
+        dbControl.session === 'lookup-fails'
+          ? Promise.reject(new Error('db down'))
+          : Promise.resolve(dbControl.session === 'live' ? 1 : 0),
+      ),
     },
     kid: {
       findFirst: jest.fn(

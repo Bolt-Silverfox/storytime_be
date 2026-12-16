@@ -35,6 +35,7 @@ import {
 } from '@/shared/guards/auth.guard';
 import { AccessControlService } from '@/shared/access/access-control.service';
 import { SuccessResponse } from '@/shared/dtos/api-response.dto';
+import { RevokedSessionInterceptor } from '@/shared/interceptors/revoked-session.interceptor';
 
 @Controller('avatars')
 @UseGuards(AuthSessionGuard)
@@ -265,7 +266,7 @@ export class AvatarAssignmentController {
   }
 
   @Post('upload/user')
-  @UseInterceptors(FileInterceptor('image'))
+  @UseInterceptors(RevokedSessionInterceptor, FileInterceptor('image'))
   @ApiOperation({
     summary: 'Upload and assign user avatar',
     description:
@@ -390,7 +391,7 @@ export class AvatarAssignmentController {
   }
 
   @Post('upload/kid')
-  @UseInterceptors(FileInterceptor('image'))
+  @UseInterceptors(RevokedSessionInterceptor, FileInterceptor('image'))
   @ApiOperation({
     summary: 'Upload and assign kid avatar',
     description:
