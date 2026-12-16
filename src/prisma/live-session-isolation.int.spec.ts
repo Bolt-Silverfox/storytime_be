@@ -8,22 +8,23 @@ import { DeviceTokenService } from '@/notification/services/device-token.service
 import { PrismaUserCleanupRepository } from '@/shared/repositories/prisma-user-cleanup.repository';
 import { PrismaUserRepository } from '@/user/repositories/prisma-user.repository';
 import { PrismaVoiceRepository } from '@/voice/repositories/prisma-voice.repository';
+import {
+  createLockObserver,
+  untilBlockedByOrSettled,
+  withConnections,
+} from '@/shared/testing/lock-observer';
 
 const describeDb = process.env.DATABASE_URL ? describe : describe.skip;
-
-const repeatableReadUrl = (databaseUrl: string): string => {
-  const url = new URL(databaseUrl);
-  url.searchParams.set(
-    'options',
-    '-c default_transaction_isolation=repeatable\\ read',
-  );
-  return url.toString();
-};
 
 describeDb(
   'session liveness under a REPEATABLE READ default (real Postgres)',
   () => {
-    const raw = new PrismaClient();
+    const raw = new PrismaClient({
+      datasources: {
+        db: { url: withConnections(process.env.DATABASE_URL, 3) },
+      },
+    });
+    const observer = createLockObserver(process.env.DATABASE_URL);
     let repeatableRead: PrismaClient;
     let auth: PrismaAuthRepository;
     let avatars: PrismaAvatarRepository;
@@ -35,7 +36,13 @@ describeDb(
     beforeAll(() => {
       repeatableRead = new PrismaClient({
         datasources: {
-          db: { url: repeatableReadUrl(process.env.DATABASE_URL ?? '') },
+          db: {
+            url: withConnections(
+              process.env.DATABASE_URL,
+              3,
+              '-c default_transaction_isolation=repeatable\\ read',
+            ),
+          },
         },
       });
       const prisma = repeatableRead as unknown as PrismaService;
@@ -58,6 +65,7 @@ describeDb(
       await raw.user.deleteMany({ where: { email: { startsWith: tag } } });
       await raw.avatar.deleteMany({ where: { name: { startsWith: tag } } });
       await raw.$disconnect();
+      await observer.$disconnect();
       await repeatableRead.$disconnect();
     });
 
@@ -67,29 +75,6 @@ describeDb(
 
       expect(level).toBe('repeatable read');
     });
-
-    const untilBlockedByOrSettled = async (
-      lockHolderPid: number,
-      contender: Promise<unknown>,
-    ) => {
-      let settled = false;
-      const markSettled = () => {
-        settled = true;
-      };
-      contender.then(markSettled, markSettled);
-      const deadline = Date.now() + BLOCKED_WAIT_LIMIT_MS;
-      while (!settled) {
-        const [{ blocked }] = await raw.$queryRaw<{ blocked: bigint }[]>`
-          SELECT count(*) AS blocked FROM pg_stat_activity
-          WHERE ${lockHolderPid}::int = ANY(pg_blocking_pids(pid))`;
-        if (blocked > 0n) return;
-        if (Date.now() > deadline) {
-          throw new Error(
-            `the contender neither settled nor waited on backend ${lockHolderPid} within ${BLOCKED_WAIT_LIMIT_MS}ms`,
-          );
-        }
-      }
-    };
 
     const newUserWithSession = async () => {
       const email = `${tag}_${counter++}@example.com`;
@@ -120,7 +105,12 @@ describeDb(
         >`SELECT pg_backend_pid() AS pid`;
         await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
         contender = contend();
-        await untilBlockedByOrSettled(pid, contender);
+        await untilBlockedByOrSettled(
+          observer,
+          pid,
+          contender,
+          BLOCKED_WAIT_LIMIT_MS,
+        );
         await commitWhileHeld(tx);
       });
       return { settled: contender as Promise<unknown> };

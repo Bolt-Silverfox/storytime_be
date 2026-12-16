@@ -64,6 +64,10 @@ import { ElevenLabsTTSProvider } from '@/voice/providers/eleven-labs-tts.provide
 import { PrismaVoiceRepository } from '@/voice/repositories/prisma-voice.repository';
 import { VoiceLibraryService } from '@/voice/services/voice-library.service';
 import { VoiceResponseMapper } from '@/voice/services/voice-response.mapper';
+import {
+  createLockObserver,
+  withConnections,
+} from '@/shared/testing/lock-observer';
 
 jest.mock('google-auth-library', () => ({
   OAuth2Client: jest.fn(),
@@ -102,6 +106,7 @@ const sessionOf = (jwt: string): string =>
 d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
   let app: INestApplication;
   let prisma: PrismaClient;
+  let observer: PrismaClient;
   let seq = 0;
   const verifyGoogle = jest.fn();
   const sendVerification = jest.fn();
@@ -162,7 +167,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
   const waitUntilBlockedBy = async (holderPid: number) => {
     const deadline = performance.now() + 2_000;
     while (performance.now() < deadline) {
-      const [{ waiting }] = await prisma.$queryRaw<{ waiting: bigint }[]>`
+      const [{ waiting }] = await observer.$queryRaw<{ waiting: bigint }[]>`
         SELECT count(*) AS waiting FROM pg_stat_activity
         WHERE ${holderPid}::int = ANY(pg_blocking_pids(pid))`;
       if (waiting > 0n) return;
@@ -214,7 +219,10 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     (OAuth2Client as unknown as jest.Mock).mockImplementation(() => ({
       verifyIdToken: verifyGoogle,
     }));
-    prisma = new PrismaClient({ datasources: { db: { url: dbUrl! } } });
+    prisma = new PrismaClient({
+      datasources: { db: { url: withConnections(dbUrl, 5) } },
+    });
+    observer = createLockObserver(dbUrl);
     await prisma.$connect();
     const config: Record<string, string> = {
       GOOGLE_CLIENT_ID: 'google-client',
@@ -350,6 +358,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       });
     } finally {
       await prisma?.$disconnect();
+      await observer?.$disconnect();
     }
   });
 

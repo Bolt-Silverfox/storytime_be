@@ -3,12 +3,22 @@ import { PrismaService } from '@/prisma/prisma.service';
 import { PrismaUserRepository } from '@/user/repositories/prisma-user.repository';
 import { PrismaUserCleanupRepository } from '@/shared/repositories/prisma-user-cleanup.repository';
 import { PrismaAuthRepository } from './prisma-auth.repository';
+import {
+  createLockObserver,
+  untilBlockedByOrSettled,
+  withConnections,
+} from '@/shared/testing/lock-observer';
 
 const describeDb = process.env.DATABASE_URL ? describe : describe.skip;
 
 describeDb('logout and the user-row lock (real Postgres)', () => {
   const prisma = new PrismaService();
-  const raw = new PrismaClient();
+  const raw = new PrismaClient({
+    datasources: {
+      db: { url: withConnections(process.env.DATABASE_URL, 3) },
+    },
+  });
+  const observer = createLockObserver(process.env.DATABASE_URL);
   const repository = new PrismaAuthRepository(prisma);
   const users = new PrismaUserRepository(prisma);
   const cleanup = new PrismaUserCleanupRepository(prisma);
@@ -19,30 +29,8 @@ describeDb('logout and the user-row lock (real Postgres)', () => {
     await raw.user.deleteMany({ where: { email: { startsWith: tag } } });
     await prisma.$disconnect();
     await raw.$disconnect();
+    await observer.$disconnect();
   });
-
-  const untilBlockedByOrSettled = async (
-    lockHolderPid: number,
-    contender: Promise<unknown>,
-  ) => {
-    let settled = false;
-    const markSettled = () => {
-      settled = true;
-    };
-    contender.then(markSettled, markSettled);
-    const deadline = Date.now() + BLOCKED_WAIT_LIMIT_MS;
-    while (!settled) {
-      const [{ blocked }] = await raw.$queryRaw<{ blocked: bigint }[]>`
-        SELECT count(*) AS blocked FROM pg_stat_activity
-        WHERE ${lockHolderPid}::int = ANY(pg_blocking_pids(pid))`;
-      if (blocked > 0n) return;
-      if (Date.now() > deadline) {
-        throw new Error(
-          `logout neither settled nor waited on backend ${lockHolderPid} within ${BLOCKED_WAIT_LIMIT_MS}ms`,
-        );
-      }
-    }
-  };
 
   const revocations: [
     string,
@@ -85,7 +73,12 @@ describeDb('logout and the user-row lock (real Postgres)', () => {
         >`SELECT pg_backend_pid() AS pid`;
         await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
         revocation = revoke(user.id, session.id);
-        await untilBlockedByOrSettled(pid, revocation);
+        await untilBlockedByOrSettled(
+          observer,
+          pid,
+          revocation,
+          BLOCKED_WAIT_LIMIT_MS,
+        );
         liveWhileHeld = await tx.session.count({ where: live });
       });
       await revocation;

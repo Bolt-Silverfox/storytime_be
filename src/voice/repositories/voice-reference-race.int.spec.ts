@@ -9,12 +9,22 @@ import {
   lockLiveVoiceForReference,
   lockVoiceForDelete,
 } from './voice-row-lock';
+import {
+  createLockObserver,
+  untilBlockedByOrSettled,
+  withConnections,
+} from '@/shared/testing/lock-observer';
 
 const describeDb = process.env.DATABASE_URL ? describe : describe.skip;
 
 describeDb('voice references racing a voice delete (real Postgres)', () => {
   const prisma = new PrismaService();
-  const raw = new PrismaClient();
+  const raw = new PrismaClient({
+    datasources: {
+      db: { url: withConnections(process.env.DATABASE_URL, 3) },
+    },
+  });
+  const observer = createLockObserver(process.env.DATABASE_URL);
   const voices = new PrismaVoiceRepository(prisma);
   const users = new PrismaVoiceUserRepository(prisma);
   const kids = new PrismaKidRepository(prisma);
@@ -61,6 +71,7 @@ describeDb('voice references racing a voice delete (real Postgres)', () => {
   afterAll(async () => {
     await prisma.$disconnect();
     await raw.$disconnect();
+    await observer.$disconnect();
   });
 
   const softDelete = (id: string) =>
@@ -79,29 +90,6 @@ describeDb('voice references racing a voice delete (real Postgres)', () => {
 
   const BLOCKED_WAIT_LIMIT_MS = 5000;
 
-  const untilBlockedByOrSettled = async (
-    lockHolderPid: number,
-    contender: Promise<unknown>,
-  ) => {
-    let settled = false;
-    const markSettled = () => {
-      settled = true;
-    };
-    contender.then(markSettled, markSettled);
-    const deadline = Date.now() + BLOCKED_WAIT_LIMIT_MS;
-    while (!settled) {
-      const [{ blocked }] = await raw.$queryRaw<{ blocked: bigint }[]>`
-        SELECT count(*) AS blocked FROM pg_stat_activity
-        WHERE ${lockHolderPid}::int = ANY(pg_blocking_pids(pid))`;
-      if (blocked > 0n) return;
-      if (Date.now() > deadline) {
-        throw new Error(
-          `the contender neither settled nor waited on backend ${lockHolderPid} within ${BLOCKED_WAIT_LIMIT_MS}ms`,
-        );
-      }
-    }
-  };
-
   const contendWhileHolding = async <T>(
     lockAndWrite: (tx: Prisma.TransactionClient) => Promise<unknown>,
     contend: () => Promise<T>,
@@ -113,7 +101,12 @@ describeDb('voice references racing a voice delete (real Postgres)', () => {
       >`SELECT pg_backend_pid() AS pid`;
       await lockAndWrite(tx);
       contender = contend();
-      await untilBlockedByOrSettled(pid, contender);
+      await untilBlockedByOrSettled(
+        observer,
+        pid,
+        contender,
+        BLOCKED_WAIT_LIMIT_MS,
+      );
     });
     return contender as Promise<T>;
   };
