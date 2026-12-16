@@ -16,7 +16,10 @@ import {
 const describeDb = process.env.DATABASE_URL ? describe : describe.skip;
 
 describeDb('logout and the user-row lock (real Postgres)', () => {
-  const prisma = new PrismaService();
+  const prisma = clientWithConnections(
+    process.env.DATABASE_URL,
+    3,
+  ) as unknown as PrismaService;
   const raw = clientWithConnections(process.env.DATABASE_URL, 3);
   const observer = createLockObserver(process.env.DATABASE_URL);
   const repository = new PrismaAuthRepository(prisma);
