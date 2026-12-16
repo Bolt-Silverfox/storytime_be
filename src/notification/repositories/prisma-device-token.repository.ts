@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
 import { lockUserForLiveSession } from '@/prisma/live-session';
 import type { IDeviceTokenRepository } from './device-token.repository.interface';
-import type { DeviceToken, DevicePlatform, Prisma } from '@prisma/client';
+import { Prisma, type DeviceToken, type DevicePlatform } from '@prisma/client';
 
 @Injectable()
 export class PrismaDeviceTokenRepository implements IDeviceTokenRepository {
@@ -183,6 +183,8 @@ export class PrismaDeviceTokenRepository implements IDeviceTokenRepository {
   async executeTransaction<T>(
     fn: (tx: Prisma.TransactionClient) => Promise<T>,
   ): Promise<T> {
-    return this.prisma.$transaction(fn);
+    return this.prisma.$transaction(fn, {
+      isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+    });
   }
 }

@@ -104,16 +104,19 @@ export class PrismaUserRepository implements IUserRepository {
     sessionId: string,
     pinHash: string,
   ): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
-      await lockUserForLiveSession(tx, userId, sessionId);
-      const { count } = await tx.user.updateMany({
-        where: { id: userId, isDeleted: false },
-        data: { pinHash, onboardingStatus: 'pin_setup' },
-      });
-      if (count === 0) {
-        throw new NotFoundException('User not found');
-      }
-    });
+    await this.prisma.$transaction(
+      async (tx) => {
+        await lockUserForLiveSession(tx, userId, sessionId);
+        const { count } = await tx.user.updateMany({
+          where: { id: userId, isDeleted: false },
+          data: { pinHash, onboardingStatus: 'pin_setup' },
+        });
+        if (count === 0) {
+          throw new NotFoundException('User not found');
+        }
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 
   async updateActiveUserSimple(
