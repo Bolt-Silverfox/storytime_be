@@ -24,6 +24,7 @@ import { MAX_CUSTOM_VOICES_PER_USER, VOICE_CONFIG } from '../voice.constants';
 import { ElevenLabsTTSProvider } from '../providers/eleven-labs-tts.provider';
 import { VoiceResponseMapper } from './voice-response.mapper';
 import { VOICE_REPOSITORY, IVoiceRepository } from '../repositories';
+import { LiveSessionRef, SessionRevokedError } from '@/prisma/live-session';
 import { withResilience } from '@/shared/resilience';
 import { CircuitBreakerService } from '@/shared/services/circuit-breaker.service';
 import type { Voice } from '@prisma/client';
@@ -51,14 +52,15 @@ export class VoiceLibraryService {
   ) {}
 
   async uploadVoiceFile(
-    owner: UploadOwner,
+    owner: UploadOwner & LiveSessionRef,
     file: Express.Multer.File,
     dto: UploadVoiceDto,
   ): Promise<{
     voice: VoiceResponseDto;
     cloudinary: { url: string; publicId: string };
   }> {
-    const { userId } = owner;
+    const { userId, sessionId } = owner;
+    const caller = { userId, sessionId };
     const isPremium = await this.subscriptionService.isPremiumUser(userId);
     if (!isPremium && FREE_TIER_LIMITS.VOICES.CUSTOM_SLOTS <= 0) {
       throw new ForbiddenException(
@@ -70,7 +72,7 @@ export class VoiceLibraryService {
       : FREE_TIER_LIMITS.VOICES.CUSTOM_SLOTS;
 
     const reserved = await this.voiceRepository.createUploadedVoiceWithinCap(
-      userId,
+      caller,
       { userId, name: dto.name, type: VoiceSourceType.UPLOADED },
       cap,
     );
@@ -85,11 +87,15 @@ export class VoiceLibraryService {
     try {
       upload = await this.uploadService.uploadFile(file, owner);
       elevenLabsId = await this.cloneVoice(dto.name, file.buffer);
-      const voice = await this.voiceRepository.updateVoice(reserved.id, {
-        url: upload.secure_url,
-        publicId: upload.public_id,
-        elevenLabsVoiceId: elevenLabsId,
-      });
+      const voice = await this.voiceRepository.completeUploadedVoice(
+        caller,
+        reserved.id,
+        {
+          url: upload.secure_url,
+          publicId: upload.public_id,
+          elevenLabsVoiceId: elevenLabsId,
+        },
+      );
       return {
         voice: this.mapper.toVoiceResponse(voice),
         cloudinary: { url: upload.secure_url, publicId: upload.public_id },
@@ -119,7 +125,14 @@ export class VoiceLibraryService {
           `Failed to release reserved voice ${reserved.id}: ${e instanceof Error ? e.message : String(e)}`,
         );
       });
+      await this.throwIfSessionRevoked(caller);
       throw error;
+    }
+  }
+
+  private async throwIfSessionRevoked(caller: LiveSessionRef): Promise<void> {
+    if (!(await this.voiceRepository.isSessionLive(caller).catch(() => true))) {
+      throw new SessionRevokedError();
     }
   }
 

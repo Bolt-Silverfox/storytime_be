@@ -1,7 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
+import {
+  isSessionLive,
+  LiveSessionRef,
+  lockUserForLiveSession,
+} from '@/prisma/live-session';
 import type { IVoiceRepository } from './voice.repository.interface';
-import type { Voice, Prisma } from '@prisma/client';
+import { Prisma, type Voice } from '@prisma/client';
 import { lockVoiceForDelete } from './voice-row-lock';
 import { VoiceSourceType } from '../dto/voice.dto';
 import { PENDING_VOICE_GRACE_MS } from '../voice.constants';
@@ -28,32 +33,54 @@ export class PrismaVoiceRepository implements IVoiceRepository {
   }
 
   async createUploadedVoiceWithinCap(
-    userId: string,
+    { userId, sessionId }: LiveSessionRef,
     data: Prisma.VoiceUncheckedCreateInput,
     cap: number,
   ): Promise<Voice | null> {
-    return this.prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`voice-upload:${userId}`}))`;
-      const cutoff = new Date(Date.now() - PENDING_VOICE_GRACE_MS);
-      await tx.voice.deleteMany({
-        where: {
-          userId,
-          type: 'uploaded',
-          url: null,
-          createdAt: { lt: cutoff },
-        },
-      });
-      const existing = await tx.voice.count({
-        where: {
-          userId,
-          type: 'uploaded',
-          isDeleted: false,
-          OR: [{ url: { not: null } }, { createdAt: { gte: cutoff } }],
-        },
-      });
-      if (existing >= cap) return null;
-      return tx.voice.create({ data });
-    });
+    return this.prisma.$transaction(
+      async (tx) => {
+        await lockUserForLiveSession(tx, userId, sessionId);
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`voice-upload:${userId}`}))`;
+        const cutoff = new Date(Date.now() - PENDING_VOICE_GRACE_MS);
+        await tx.voice.deleteMany({
+          where: {
+            userId,
+            type: 'uploaded',
+            url: null,
+            createdAt: { lt: cutoff },
+          },
+        });
+        const existing = await tx.voice.count({
+          where: {
+            userId,
+            type: 'uploaded',
+            isDeleted: false,
+            OR: [{ url: { not: null } }, { createdAt: { gte: cutoff } }],
+          },
+        });
+        if (existing >= cap) return null;
+        return tx.voice.create({ data });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
+  }
+
+  async completeUploadedVoice(
+    { userId, sessionId }: LiveSessionRef,
+    id: string,
+    data: Prisma.VoiceUncheckedUpdateInput,
+  ): Promise<Voice> {
+    return this.prisma.$transaction(
+      async (tx) => {
+        await lockUserForLiveSession(tx, userId, sessionId);
+        return tx.voice.update({ where: { id }, data });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
+  }
+
+  isSessionLive({ userId, sessionId }: LiveSessionRef): Promise<boolean> {
+    return isSessionLive(this.prisma, userId, sessionId);
   }
 
   async updateVoice(

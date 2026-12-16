@@ -62,7 +62,7 @@ describe('VoiceController', () => {
   let service: typeof mockVoiceService;
 
   const mockRequest = {
-    authUserData: { userId: 'user-1' },
+    authUserData: { userId: 'user-1', authSessionId: 'session-1' },
   } as AuthenticatedRequest;
 
   beforeEach(async () => {
@@ -454,7 +454,7 @@ describe('VoiceController', () => {
       );
 
       expect(mockVoiceService.uploadVoiceFile).toHaveBeenCalledWith(
-        { userId: 'user-1', exempt: false },
+        { userId: 'user-1', exempt: false, sessionId: 'session-1' },
         file,
         { name: 'Dad' },
       );
@@ -463,13 +463,17 @@ describe('VoiceController', () => {
 
     it('exempts an admin from the quota', async () => {
       const admin = {
-        authUserData: { userId: 'a-1', userRole: 'admin' },
+        authUserData: {
+          userId: 'a-1',
+          userRole: 'admin',
+          authSessionId: 'session-a',
+        },
       } as AuthenticatedRequest;
 
       await controller.uploadVoiceFile(file, { name: 'Dad' }, admin);
 
       expect(mockVoiceService.uploadVoiceFile).toHaveBeenCalledWith(
-        { userId: 'a-1', exempt: true },
+        { userId: 'a-1', exempt: true, sessionId: 'session-a' },
         file,
         { name: 'Dad' },
       );

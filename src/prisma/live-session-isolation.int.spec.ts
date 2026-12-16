@@ -5,6 +5,7 @@ import { PrismaAvatarRepository } from '@/avatar/repositories/prisma-avatar.repo
 import { PrismaDeviceTokenRepository } from '@/notification/repositories/prisma-device-token.repository';
 import { DeviceTokenService } from '@/notification/services/device-token.service';
 import { PrismaUserRepository } from '@/user/repositories/prisma-user.repository';
+import { PrismaVoiceRepository } from '@/voice/repositories/prisma-voice.repository';
 import {
   createLockObserver,
   untilBlockedByOrSettled,
@@ -21,6 +22,7 @@ describeDb(
     let repeatableRead: PrismaClient;
     let avatars: PrismaAvatarRepository;
     let users: PrismaUserRepository;
+    let voices: PrismaVoiceRepository;
     let devices: DeviceTokenService;
 
     beforeAll(() => {
@@ -32,6 +34,7 @@ describeDb(
       const prisma = repeatableRead as unknown as PrismaService;
       avatars = new PrismaAvatarRepository(prisma);
       users = new PrismaUserRepository(prisma);
+      voices = new PrismaVoiceRepository(prisma);
       devices = new DeviceTokenService(new PrismaDeviceTokenRepository(prisma));
     });
 
@@ -158,6 +161,42 @@ describeDb(
               `${tag}_${counter++}`,
             ),
           written: async (userId) => (await userRow(userId)).avatarId !== null,
+        },
+      ],
+      [
+        'reserving an uploaded voice',
+        {
+          write: (caller) =>
+            voices.createUploadedVoiceWithinCap(
+              caller,
+              { userId: caller.userId, name: 'Dad', type: 'uploaded' },
+              5,
+            ),
+          written: async (userId) =>
+            (await raw.voice.count({ where: { userId } })) > 0,
+        },
+      ],
+      [
+        'completing an uploaded voice',
+        {
+          prepare: async (userId) => {
+            await raw.voice.create({
+              data: { userId, name: 'Dad', type: 'uploaded' },
+            });
+          },
+          write: async (caller) =>
+            voices.completeUploadedVoice(
+              caller,
+              (
+                await raw.voice.findFirstOrThrow({
+                  where: { userId: caller.userId },
+                })
+              ).id,
+              { url: 'https://cdn/v.mp3' },
+            ),
+          written: async (userId) =>
+            (await raw.voice.count({ where: { userId, url: { not: null } } })) >
+            0,
         },
       ],
       [
