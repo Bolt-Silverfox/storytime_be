@@ -43,7 +43,7 @@ describe('POST /avatars', () => {
       expect.anything(),
       true,
       undefined,
-      { userId: ADMIN, exempt: true },
+      { userId: ADMIN, exempt: true, sessionId: `session-${ADMIN}` },
     );
   });
 });

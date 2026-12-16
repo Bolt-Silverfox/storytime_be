@@ -1,9 +1,10 @@
 import { PayloadTooLargeException } from '@nestjs/common';
+import { SessionRevokedError } from '@/prisma/live-session';
 import { PassThrough } from 'stream';
 import { v2 as cloudinary } from 'cloudinary';
 import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { UploadService } from './upload.service';
+import { UploadService, uploadOwner } from './upload.service';
 
 jest.mock('@/shared/constants/upload.constants', () => ({
   ...jest.requireActual('@/shared/constants/upload.constants'),
@@ -48,6 +49,7 @@ describeDb('user_uploads (real Postgres)', () => {
       stream.resume();
       return stream;
     }) as never);
+    jest.spyOn(cloudinary.uploader, 'remove_tag').mockResolvedValue({});
   });
 
   afterEach(async () => {
@@ -118,5 +120,181 @@ describeDb('user_uploads (real Postgres)', () => {
     ).rejects.toMatchObject({ code: 'P2002' });
     await raw.user.delete({ where: { id: userId } });
     expect(await raw.userUpload.count({ where: { userId } })).toBe(0);
+  });
+
+  describe('when the reservation is cancelled while the file uploads', () => {
+    let sessionId: string;
+
+    beforeEach(async () => {
+      sessionId = (
+        await raw.session.create({
+          data: {
+            userId,
+            token: `${tag}_session_${counter}`,
+            expiresAt: new Date(Date.now() + 60_000),
+          },
+        })
+      ).id;
+      jest
+        .spyOn(cloudinary.uploader, 'destroy')
+        .mockResolvedValue({ result: 'ok' });
+    });
+
+    const uploadAfterCancelling = (
+      cancel: () => Promise<unknown>,
+      respond: (cb: (e: unknown, r?: unknown) => void) => void,
+    ) => {
+      let failFixture!: (error: Error) => void;
+      const fixtureFailed = new Promise<never>((_, reject) => {
+        failFixture = reject;
+      });
+      jest.spyOn(cloudinary.uploader, 'upload_stream').mockImplementation(((
+        _o: unknown,
+        cb: (e: unknown, r?: unknown) => void,
+      ) => {
+        const stream = new PassThrough();
+        stream.on('finish', () => {
+          cancel().then(
+            () => respond(cb),
+            (error: unknown) =>
+              failFixture(
+                new Error('the test could not cancel the reservation', {
+                  cause: error,
+                }),
+              ),
+          );
+        });
+        stream.resume();
+        return stream;
+      }) as never);
+      return Promise.race([
+        service.uploadImage(file(MB), 'avatars', { userId, sessionId }),
+        fixtureFailed,
+      ]);
+    };
+
+    const uploadWhile = (cancel: () => Promise<unknown>) =>
+      uploadAfterCancelling(cancel, (cb) =>
+        cb(undefined, {
+          public_id: `${tag}_cancelled_${counter}`,
+          resource_type: 'image',
+          secure_url: 'u',
+          bytes: MB,
+        }),
+      );
+
+    it('answers session revoked when a takeover revoked the session', async () => {
+      await expect(
+        uploadWhile(async () => {
+          await raw.session.deleteMany({ where: { userId } });
+          await raw.userUpload.deleteMany({ where: { userId, pending: true } });
+        }),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+      expect(cloudinary.uploader.destroy).toHaveBeenCalledWith(
+        `${tag}_cancelled_${counter}`,
+        { resource_type: 'image' },
+      );
+      expect(await raw.userUpload.count({ where: { userId } })).toBe(0);
+    });
+
+    it('keeps the original error when the session is still live', async () => {
+      await expect(
+        uploadWhile(() =>
+          raw.userUpload.deleteMany({ where: { userId, pending: true } }),
+        ),
+      ).rejects.toMatchObject({ code: 'P2025' });
+    });
+
+    it('keeps the original error when the session lookup fails', async () => {
+      jest
+        .spyOn(prisma.session, 'count')
+        .mockRejectedValue(new Error('database unavailable'));
+
+      await expect(
+        uploadWhile(async () => {
+          await raw.session.deleteMany({ where: { userId } });
+          await raw.userUpload.deleteMany({ where: { userId, pending: true } });
+        }),
+      ).rejects.toMatchObject({ code: 'P2025' });
+    });
+
+    it('answers session revoked when only this session was revoked', async () => {
+      await raw.session.create({
+        data: {
+          userId,
+          token: `${tag}_other_session_${counter}`,
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      });
+
+      await expect(
+        uploadWhile(async () => {
+          await raw.session.delete({ where: { id: sessionId } });
+          await raw.userUpload.deleteMany({ where: { userId, pending: true } });
+        }),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+    });
+
+    const failedUploadWhile = (cancel: () => Promise<unknown>) =>
+      uploadAfterCancelling(cancel, (cb) => cb(new Error('cdn down')));
+
+    it('answers session revoked when the upload fails after a takeover revoked the session', async () => {
+      await expect(
+        failedUploadWhile(() => raw.session.deleteMany({ where: { userId } })),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+      expect(await raw.userUpload.count({ where: { userId } })).toBe(0);
+    });
+
+    it('keeps the upload error when the upload fails under a live session', async () => {
+      await expect(failedUploadWhile(() => Promise.resolve())).rejects.toThrow(
+        'Image upload failed: cdn down',
+      );
+    });
+
+    const overQuota = () =>
+      raw.userUpload.create({
+        data: { userId, bytes: 150 * MB, pending: false },
+      });
+
+    it('answers session revoked when the session was revoked before the upload hit the quota', async () => {
+      await overQuota();
+      await raw.session.deleteMany({ where: { userId } });
+
+      await expect(
+        service.uploadImage(file(120 * MB), 'avatars', { userId, sessionId }),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+    });
+
+    it('keeps the quota error under a live session', async () => {
+      await overQuota();
+
+      await expect(
+        service.uploadImage(file(120 * MB), 'avatars', { userId, sessionId }),
+      ).rejects.toBeInstanceOf(PayloadTooLargeException);
+    });
+
+    it('keeps the quota error when the session lookup fails', async () => {
+      await overQuota();
+      await raw.session.deleteMany({ where: { userId } });
+      jest
+        .spyOn(prisma.session, 'count')
+        .mockRejectedValue(new Error('database unavailable'));
+
+      await expect(
+        service.uploadImage(file(120 * MB), 'avatars', { userId, sessionId }),
+      ).rejects.toBeInstanceOf(PayloadTooLargeException);
+    });
+  });
+
+  it('carries the session of the caller into the upload owner', () => {
+    expect(
+      uploadOwner({
+        userId: 'u-1',
+        userRole: 'user',
+        email: 'a@b.c',
+        expiry: 0,
+        authSessionId: 's-1',
+      }),
+    ).toEqual({ userId: 'u-1', exempt: false, sessionId: 's-1' });
   });
 });
