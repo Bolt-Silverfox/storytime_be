@@ -132,4 +132,38 @@ describeDb('logout and the user-row lock (real Postgres)', () => {
     },
     TEST_LIMIT_MS,
   );
+
+  it('two overlapping logouts of one session both succeed', async () => {
+    const email = `${tag}_overlap@example.com`;
+    const user = await raw.user.create({ data: { email, passwordHash: 'x' } });
+    const session = await raw.session.create({
+      data: {
+        userId: user.id,
+        token: `${email}_token`,
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+    let logouts: Promise<boolean[]> | undefined;
+
+    await raw.$transaction(async (tx) => {
+      const [{ pid }] = await tx.$queryRaw<
+        { pid: number }[]
+      >`SELECT pg_backend_pid() AS pid`;
+      await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
+      logouts = Promise.all([
+        tokens.deleteSession(session.id),
+        tokens.deleteSession(session.id),
+      ]);
+      await untilBlockedByOrSettled(
+        observer,
+        pid,
+        logouts,
+        BLOCKED_WAIT_LIMIT_MS,
+        2,
+      );
+    });
+
+    expect((await logouts)?.sort()).toEqual([false, true]);
+    expect(await raw.session.count({ where: { id: session.id } })).toBe(0);
+  });
 });

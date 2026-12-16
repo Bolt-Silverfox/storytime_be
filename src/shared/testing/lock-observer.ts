@@ -28,6 +28,7 @@ export const untilBlockedByOrSettled = async (
   lockHolderPid: number,
   contender: Promise<unknown>,
   limitMs: number,
+  waiters = 1,
 ): Promise<void> => {
   const settled = contender.then(
     () => true,
@@ -36,9 +37,14 @@ export const untilBlockedByOrSettled = async (
   const deadline = Date.now() + limitMs;
   for (;;) {
     const blocked = observer.$queryRaw<{ blocked: bigint }[]>`
+      WITH direct AS (
+        SELECT pid FROM pg_stat_activity
+        WHERE ${lockHolderPid}::int = ANY(pg_blocking_pids(pid))
+      )
       SELECT count(*) AS blocked FROM pg_stat_activity
-      WHERE ${lockHolderPid}::int = ANY(pg_blocking_pids(pid))`.then(
-      ([row]) => row.blocked > 0n,
+      WHERE pg_blocking_pids(pid)
+        && (ARRAY[${lockHolderPid}::int] || ARRAY(SELECT pid FROM direct))`.then(
+      ([row]) => row.blocked >= BigInt(waiters),
     );
     if (await Promise.race([settled, blocked])) return;
     if (Date.now() > deadline) {

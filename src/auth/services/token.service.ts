@@ -6,6 +6,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
 import { JwtService } from '@nestjs/jwt';
 import { UserDto } from '../dto/auth.dto';
 import * as crypto from 'crypto';
@@ -185,6 +186,12 @@ export class TokenService {
       await this.authRepository.deleteSession(sessionId);
       return true;
     } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2025'
+      ) {
+        return false;
+      }
       this.logger.error('Error deleting session:', error);
       throw this.revocationUnavailable();
     }
