@@ -101,26 +101,46 @@ export class VoiceLibraryService {
         cloudinary: { url: upload.secure_url, publicId: upload.public_id },
       };
     } catch (error) {
+      let keptCloneId: string | null = null;
       if (elevenLabsId) {
         const orphanedVoiceId = elevenLabsId;
-        await this.elevenLabsProvider
+        keptCloneId = await this.elevenLabsProvider
           .deleteVoice(orphanedVoiceId)
-          .catch((e) => {
-            this.logger.error(
-              `Failed to delete orphaned ElevenLabs voice ${orphanedVoiceId}: ${e instanceof Error ? e.message : String(e)}`,
-            );
-          });
+          .then(
+            () => null,
+            (e) => {
+              this.logger.error(
+                `Failed to delete orphaned ElevenLabs voice ${orphanedVoiceId}: ${e instanceof Error ? e.message : String(e)}`,
+              );
+              return orphanedVoiceId;
+            },
+          );
       }
+      let keptPublicId: string | null = null;
       if (upload) {
-        await this.uploadService
-          .deleteImage(upload.public_id, upload.resource_type)
-          .catch((e) => {
-            this.logger.error(
-              `Failed to delete orphaned Cloudinary file ${upload?.public_id}: ${e instanceof Error ? e.message : String(e)}`,
-            );
-          });
+        const orphanedFile = upload;
+        keptPublicId = await this.uploadService
+          .deleteImage(orphanedFile.public_id, orphanedFile.resource_type)
+          .then(
+            () => null,
+            (e) => {
+              this.logger.error(
+                `Failed to delete orphaned Cloudinary file ${orphanedFile.public_id}: ${e instanceof Error ? e.message : String(e)}`,
+              );
+              return orphanedFile.public_id;
+            },
+          );
       }
-      await this.voiceRepository.hardDeleteVoice(reserved.id).catch((e) => {
+      const release =
+        keptCloneId || keptPublicId
+          ? this.voiceRepository.updateVoice(reserved.id, {
+              elevenLabsVoiceId: keptCloneId,
+              publicId: keptPublicId,
+              isDeleted: true,
+              deletedAt: new Date(),
+            })
+          : this.voiceRepository.hardDeleteVoice(reserved.id);
+      await release.catch((e) => {
         this.logger.error(
           `Failed to release reserved voice ${reserved.id}: ${e instanceof Error ? e.message : String(e)}`,
         );

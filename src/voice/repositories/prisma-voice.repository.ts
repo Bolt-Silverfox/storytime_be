@@ -47,6 +47,8 @@ export class PrismaVoiceRepository implements IVoiceRepository {
             userId,
             type: 'uploaded',
             url: null,
+            elevenLabsVoiceId: null,
+            publicId: null,
             createdAt: { lt: cutoff },
           },
         });

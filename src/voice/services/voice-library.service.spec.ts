@@ -318,32 +318,70 @@ describe('VoiceLibraryService', () => {
       expect(mockVoiceRepository.hardDeleteVoice).toHaveBeenCalledWith('v1');
     });
 
-    it('logs and still reports the original error when deleting the cloned voice fails', async () => {
-      const failure = new Error('db down');
-      mockVoiceRepository.completeUploadedVoice.mockRejectedValue(failure);
-      mockElevenLabsProvider.deleteVoice.mockRejectedValue(
-        new Error('elevenlabs down'),
-      );
-      const logged = jest.spyOn(Logger.prototype, 'error').mockImplementation();
+    it.each([
+      ['the clone', true, false, { elevenLabsVoiceId: 'el-1', publicId: null }],
+      [
+        'the Cloudinary file',
+        false,
+        true,
+        { elevenLabsVoiceId: null, publicId: 'storytime/x' },
+      ],
+      [
+        'both',
+        true,
+        true,
+        { elevenLabsVoiceId: 'el-1', publicId: 'storytime/x' },
+      ],
+    ])(
+      'keeps a deleted reservation holding the ids of %s it could not delete and reports the original error',
+      async (_label, cloneFails, fileFails, kept) => {
+        const failure = new Error('db down');
+        mockVoiceRepository.completeUploadedVoice.mockRejectedValue(failure);
+        if (cloneFails) {
+          mockElevenLabsProvider.deleteVoice.mockRejectedValue(
+            new Error('elevenlabs down'),
+          );
+        }
+        if (fileFails) {
+          mockUploadService.deleteImage.mockRejectedValue(
+            new Error('cdn down'),
+          );
+        }
+        mockVoiceRepository.updateVoice.mockResolvedValue({});
+        const logged = jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation();
 
-      await expect(service.uploadVoiceFile(owner, file, dto)).rejects.toBe(
-        failure,
-      );
+        await expect(service.uploadVoiceFile(owner, file, dto)).rejects.toBe(
+          failure,
+        );
 
-      expect(logged).toHaveBeenCalledWith(expect.stringContaining('el-1'));
-      expect(mockVoiceRepository.hardDeleteVoice).toHaveBeenCalledWith('v1');
-      logged.mockRestore();
-    });
+        expect(mockVoiceRepository.updateVoice).toHaveBeenCalledWith('v1', {
+          ...kept,
+          isDeleted: true,
+          deletedAt: expect.any(Date),
+        });
+        expect(mockVoiceRepository.hardDeleteVoice).not.toHaveBeenCalled();
+        logged.mockRestore();
+      },
+    );
 
-    it('still releases the reserved row and reports the clone failure when Cloudinary cleanup fails', async () => {
+    it('keeps a deleted reservation holding the file and reports the clone failure when Cloudinary cleanup fails', async () => {
       mockElevenLabsProvider.addVoice.mockRejectedValue(new Error('boom'));
       mockUploadService.deleteImage.mockRejectedValue(new Error('cdn down'));
+      mockVoiceRepository.updateVoice.mockResolvedValue({});
 
       await expect(service.uploadVoiceFile(owner, file, dto)).rejects.toThrow(
         'Voice cloning failed',
       );
 
-      expect(mockVoiceRepository.hardDeleteVoice).toHaveBeenCalledWith('v1');
+      expect(mockVoiceRepository.updateVoice).toHaveBeenCalledWith('v1', {
+        elevenLabsVoiceId: null,
+        publicId: 'storytime/x',
+        isDeleted: true,
+        deletedAt: expect.any(Date),
+      });
+      expect(mockVoiceRepository.hardDeleteVoice).not.toHaveBeenCalled();
     });
 
     it('answers session revoked when the clone fails after the session was revoked', async () => {

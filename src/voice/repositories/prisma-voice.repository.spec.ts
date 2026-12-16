@@ -120,6 +120,8 @@ describe('PrismaVoiceRepository.createUploadedVoiceWithinCap', () => {
         userId: 'user-1',
         type: 'uploaded',
         url: null,
+        elevenLabsVoiceId: null,
+        publicId: null,
         createdAt: { lt: CUTOFF },
       },
     });
