@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import {
   InternalServerErrorException,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -440,17 +441,25 @@ describe('TokenService', () => {
       expect(authRepository.deleteSession).not.toHaveBeenCalled();
     });
 
-    it('should return false when an error occurs', async () => {
-      // Arrange
+    it('reports a retryable failure instead of success when the session lookup fails', async () => {
       authRepository.findSessionById.mockRejectedValue(
         new Error('Database error'),
       );
 
-      // Act
-      const result = await service.deleteSession('session-1');
+      await expect(service.deleteSession('session-1')).rejects.toBeInstanceOf(
+        ServiceUnavailableException,
+      );
+    });
 
-      // Assert
-      expect(result).toBe(false);
+    it('reports a retryable failure instead of success when the delete fails', async () => {
+      authRepository.findSessionById.mockResolvedValue(mockSession);
+      authRepository.deleteSession.mockRejectedValue(
+        new Error('Database error'),
+      );
+
+      await expect(service.deleteSession('session-1')).rejects.toBeInstanceOf(
+        ServiceUnavailableException,
+      );
     });
   });
 
@@ -469,17 +478,14 @@ describe('TokenService', () => {
       );
     });
 
-    it('should return false when an error occurs', async () => {
-      // Arrange
+    it('reports a retryable failure instead of success when the delete fails', async () => {
       authRepository.deleteAllUserSessions.mockRejectedValue(
         new Error('Database error'),
       );
 
-      // Act
-      const result = await service.deleteAllUserSessions('user-1');
-
-      // Assert
-      expect(result).toBe(false);
+      await expect(
+        service.deleteAllUserSessions('user-1'),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
     });
   });
 

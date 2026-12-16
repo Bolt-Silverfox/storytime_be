@@ -3,6 +3,7 @@ import {
   Inject,
   Logger,
   InternalServerErrorException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
@@ -185,7 +186,7 @@ export class TokenService {
       return true;
     } catch (error) {
       this.logger.error('Error deleting session:', error);
-      return false;
+      throw this.revocationUnavailable();
     }
   }
 
@@ -198,8 +199,14 @@ export class TokenService {
       return true;
     } catch (error) {
       this.logger.error('Error deleting all user sessions:', error);
-      return false;
+      throw this.revocationUnavailable();
     }
+  }
+
+  private revocationUnavailable(): ServiceUnavailableException {
+    return new ServiceUnavailableException(
+      'Could not sign out right now. Please try again.',
+    );
   }
 
   /**

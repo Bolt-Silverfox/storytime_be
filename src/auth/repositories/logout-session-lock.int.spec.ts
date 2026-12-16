@@ -1,4 +1,8 @@
+import { ServiceUnavailableException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '@/prisma/prisma.service';
+import { TokenService } from '../services/token.service';
 import { PrismaUserRepository } from '@/user/repositories/prisma-user.repository';
 import { PrismaUserCleanupRepository } from '@/shared/repositories/prisma-user-cleanup.repository';
 import { PrismaAuthRepository } from './prisma-auth.repository';
@@ -81,5 +85,51 @@ describeDb('logout and the user-row lock (real Postgres)', () => {
       expect(liveWhileHeld).toBe(1);
       expect(await raw.session.count({ where: live })).toBe(0);
     },
+  );
+
+  const tokens = new TokenService(
+    new JwtService({ secret: 'int-secret' }),
+    repository,
+    new ConfigService(),
+  );
+  const PRISMA_DEFAULT_TRANSACTION_TIMEOUT_MS = 5_000;
+  const HOLD_MS = PRISMA_DEFAULT_TRANSACTION_TIMEOUT_MS + 1_000;
+  const TEST_LIMIT_MS = HOLD_MS + 10_000;
+
+  it.each<[string, (userId: string, sessionId: string) => Promise<boolean>]>([
+    ['logout', (_userId, sessionId) => tokens.deleteSession(sessionId)],
+    ['logout-all', (userId) => tokens.deleteAllUserSessions(userId)],
+  ])(
+    '%s reports a retryable failure instead of success when it cannot get the user row',
+    async (label, revoke) => {
+      const email = `${tag}_stuck_${label.replace(/\W/g, '')}@example.com`;
+      const user = await raw.user.create({
+        data: { email, passwordHash: 'x' },
+      });
+      const session = await raw.session.create({
+        data: {
+          userId: user.id,
+          token: `${email}_token`,
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      });
+      let revocation: Promise<boolean> | undefined;
+
+      await raw.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
+          revocation = revoke(user.id, session.id);
+          revocation.catch(() => undefined);
+          await new Promise((resolve) => setTimeout(resolve, HOLD_MS));
+        },
+        { timeout: TEST_LIMIT_MS },
+      );
+
+      await expect(revocation).rejects.toBeInstanceOf(
+        ServiceUnavailableException,
+      );
+      expect(await raw.session.count({ where: { id: session.id } })).toBe(1);
+    },
+    TEST_LIMIT_MS,
   );
 });
