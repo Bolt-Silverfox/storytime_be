@@ -5,6 +5,7 @@ import { TokenService } from '../services/token.service';
 import { PrismaUserRepository } from '@/user/repositories/prisma-user.repository';
 import { PrismaUserCleanupRepository } from '@/shared/repositories/prisma-user-cleanup.repository';
 import { PrismaAuthRepository } from './prisma-auth.repository';
+import { revocationTransaction } from '@/prisma/live-session';
 import {
   createLockObserver,
   untilBlockedByOrSettled,
@@ -246,5 +247,103 @@ describeDb('logout and the user-row lock (real Postgres)', () => {
 
     await expect(loggingOut).resolves.toBe(false);
     expect(await raw.session.count({ where: { id: successor.id } })).toBe(1);
+  });
+
+  it(
+    'logout-all without the user row does not revoke a session issued after its own was revoked',
+    async () => {
+      const email = `${tag}_fallback_successor@example.com`;
+      const user = await raw.user.create({
+        data: { email, passwordHash: 'x' },
+      });
+      const admitted = await raw.session.create({
+        data: {
+          userId: user.id,
+          token: `${email}_admitted`,
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      });
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => (release = resolve));
+      let holder: Promise<string> | undefined;
+      const interleaving = clientWithConnections(
+        process.env.DATABASE_URL,
+        3,
+      ).$extends({
+        query: {
+          session: {
+            async deleteMany({ args, query }) {
+              release();
+              await holder;
+              return query(args);
+            },
+          },
+        },
+      });
+      const lockWait = revocationTransaction.lockWaitMs;
+      revocationTransaction.lockWaitMs = 300;
+      try {
+        let loggingOut: Promise<boolean> | undefined;
+        holder = raw.$transaction(
+          async (tx) => {
+            await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
+            loggingOut = new PrismaAuthRepository(
+              interleaving as unknown as PrismaService,
+            ).deleteAllSessionsOfLiveSession(user.id, admitted.id);
+            loggingOut.catch(() => undefined);
+            await released;
+            await tx.session.delete({ where: { id: admitted.id } });
+            const successor = await tx.session.create({
+              data: {
+                userId: user.id,
+                token: `${email}_successor`,
+                expiresAt: new Date(Date.now() + 60_000),
+              },
+            });
+            return successor.id;
+          },
+          { timeout: TEST_LIMIT_MS },
+        );
+        const successorId = await holder;
+
+        await expect(loggingOut).resolves.toBe(false);
+        expect(await raw.session.count({ where: { id: successorId } })).toBe(1);
+      } finally {
+        revocationTransaction.lockWaitMs = lockWait;
+        await interleaving.$disconnect();
+      }
+    },
+    TEST_LIMIT_MS,
+  );
+
+  it.each([
+    ['marked deleted', { isDeleted: true }],
+    ['stamped deleted', { deletedAt: new Date() }],
+    ['expired', { expiresAt: new Date(Date.now() - 1_000) }],
+  ])('logout-all from a session %s revokes nothing', async (label, state) => {
+    const email = `${tag}_dead_${label.replace(/\W/g, '')}@example.com`;
+    const user = await raw.user.create({
+      data: { email, passwordHash: 'x' },
+    });
+    const caller = await raw.session.create({
+      data: {
+        userId: user.id,
+        token: `${email}_caller`,
+        expiresAt: new Date(Date.now() + 60_000),
+        ...state,
+      },
+    });
+    const other = await raw.session.create({
+      data: {
+        userId: user.id,
+        token: `${email}_other`,
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+
+    await expect(
+      repository.deleteAllSessionsOfLiveSession(user.id, caller.id),
+    ).resolves.toBe(false);
+    expect(await raw.session.count({ where: { id: other.id } })).toBe(1);
   });
 });

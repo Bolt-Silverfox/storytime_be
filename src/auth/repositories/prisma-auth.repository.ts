@@ -17,7 +17,6 @@ import type {
 } from '@prisma/client';
 import { OnboardingStatus, Prisma } from '@prisma/client';
 import {
-  isSessionLive,
   lockUser,
   lockUserForLiveSession,
   revokeSessions,
@@ -416,9 +415,22 @@ export class PrismaAuthRepository implements IAuthRepository {
       this.prisma,
       (tx) => lockUser(tx, userId),
       async (client) => {
-        if (!(await isSessionLive(client, userId, sessionId))) return false;
-        await client.session.deleteMany({ where: { userId } });
-        return true;
+        const { count } = await client.session.deleteMany({
+          where: {
+            userId,
+            user: {
+              auth: {
+                some: {
+                  id: sessionId,
+                  isDeleted: false,
+                  deletedAt: null,
+                  expiresAt: { gt: new Date() },
+                },
+              },
+            },
+          },
+        });
+        return count > 0;
       },
     );
   }
