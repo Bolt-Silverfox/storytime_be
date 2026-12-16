@@ -11,7 +11,7 @@ import {
 import {
   lockUser,
   lockUserForLiveSession,
-  revocationTransaction,
+  revokeSessions,
 } from '@/prisma/live-session';
 import { PrismaService } from '@/prisma/prisma.service';
 import { retireAvatarIfUnreferenced } from '@/avatar/retire-avatar';
@@ -288,10 +288,11 @@ export class PrismaUserRepository implements IUserRepository {
   // ==================== Session Operations ====================
 
   async deleteAllUserSessions(userId: string): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
-      await lockUser(tx, userId);
-      await tx.session.deleteMany({ where: { userId } });
-    }, revocationTransaction);
+    await revokeSessions(
+      this.prisma,
+      (tx) => lockUser(tx, userId),
+      (client) => client.session.deleteMany({ where: { userId } }),
+    );
   }
 
   // ==================== Token Operations ====================

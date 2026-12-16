@@ -19,7 +19,7 @@ import { OnboardingStatus, Prisma } from '@prisma/client';
 import {
   lockUser,
   lockUserForLiveSession,
-  revocationTransaction,
+  revokeSessions,
 } from '../../prisma/live-session';
 import { isTokenExpired } from '../services/token-expiry';
 import { TokenType } from '../dto/auth.dto';
@@ -390,34 +390,38 @@ export class PrismaAuthRepository implements IAuthRepository {
   }
 
   async deleteSession(id: string): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`
+    await revokeSessions(
+      this.prisma,
+      (tx) => tx.$queryRaw`
         SELECT users.id FROM users JOIN sessions ON sessions."userId" = users.id
-        WHERE sessions.id = ${id} FOR UPDATE OF users`;
-      await tx.session.delete({ where: { id } });
-    }, revocationTransaction);
+        WHERE sessions.id = ${id} FOR UPDATE OF users`,
+      (client) => client.session.delete({ where: { id } }),
+    );
   }
 
   async deleteAllUserSessions(userId: string): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
-      await lockUser(tx, userId);
-      await tx.session.deleteMany({ where: { userId } });
-    }, revocationTransaction);
+    await revokeSessions(
+      this.prisma,
+      (tx) => lockUser(tx, userId),
+      (client) => client.session.deleteMany({ where: { userId } }),
+    );
   }
 
   async deleteOtherSessions(
     userId: string,
     exceptSessionId: string,
   ): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
-      await lockUser(tx, userId);
-      await tx.session.deleteMany({
-        where: {
-          userId,
-          id: { not: exceptSessionId },
-        },
-      });
-    }, revocationTransaction);
+    await revokeSessions(
+      this.prisma,
+      (tx) => lockUser(tx, userId),
+      (client) =>
+        client.session.deleteMany({
+          where: {
+            userId,
+            id: { not: exceptSessionId },
+          },
+        }),
+    );
   }
 
   // ==================== Token Operations ====================

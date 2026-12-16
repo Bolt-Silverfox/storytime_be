@@ -1,4 +1,3 @@
-import { ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '@/prisma/prisma.service';
@@ -173,25 +172,48 @@ describeDb('logout and the user-row lock (real Postgres)', () => {
     TEST_LIMIT_MS,
   );
 
-  it.each(revocationsByToken)(
-    '%s reports a retryable failure when the user row is held past its transaction limit',
+  it.each(revocationsOfEveryKind)(
+    '%s still revokes, without the user row, when a writer holds that row past the lock wait',
     async (label, revoke) => {
-      const limit = revocationTransaction.timeout;
-      revocationTransaction.timeout = 1_000;
+      const email = `${tag}_fallback_${label.replace(/\W/g, '')}@example.com`;
+      const user = await raw.user.create({
+        data: { email, passwordHash: 'x' },
+      });
+      const session = await raw.session.create({
+        data: {
+          userId: user.id,
+          token: `${email}_token`,
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      });
+      const lockWait = revocationTransaction.lockWaitMs;
+      revocationTransaction.lockWaitMs = 500;
+      let outcome: unknown;
+      let liveWhileHeld = -1;
       try {
-        const { revocation, remaining } = await revokeWhileUserRowHeld(
-          label,
-          revoke,
-          2_000,
+        await raw.$transaction(
+          async (tx) => {
+            await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
+            const revocation = revoke(user.id, session.id);
+            revocation.catch(() => undefined);
+            outcome = await Promise.race([
+              revocation,
+              new Promise((resolve) =>
+                setTimeout(() => resolve('still waiting'), 3_000),
+              ),
+            ]);
+            liveWhileHeld = await tx.session.count({
+              where: { id: session.id, isDeleted: false },
+            });
+          },
+          { timeout: TEST_LIMIT_MS },
         );
-
-        await expect(revocation).rejects.toBeInstanceOf(
-          ServiceUnavailableException,
-        );
-        expect(await remaining()).toBe(1);
       } finally {
-        revocationTransaction.timeout = limit;
+        revocationTransaction.lockWaitMs = lockWait;
       }
+
+      expect(outcome).toBe(true);
+      expect(liveWhileHeld).toBe(0);
     },
     TEST_LIMIT_MS,
   );
