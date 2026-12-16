@@ -402,12 +402,13 @@ describe('VoiceLibraryService', () => {
       expect(mockVoiceRepository.hardDeleteVoice).toHaveBeenCalledWith('v1');
     });
 
-    it('logs and still reports the original error when deleting the cloned voice fails', async () => {
+    it('logs, keeps the clone id on a deleted reservation and reports the original error when deleting the cloned voice fails', async () => {
       const failure = new Error('db down');
       mockVoiceRepository.completeUploadedVoice.mockRejectedValue(failure);
       mockElevenLabsProvider.deleteVoice.mockRejectedValue(
         new Error('elevenlabs down'),
       );
+      mockVoiceRepository.updateVoice.mockResolvedValue({});
       const logged = jest.spyOn(Logger.prototype, 'error').mockImplementation();
 
       await expect(
@@ -415,7 +416,12 @@ describe('VoiceLibraryService', () => {
       ).rejects.toBe(failure);
 
       expect(logged).toHaveBeenCalledWith(expect.stringContaining('el-1'));
-      expect(mockVoiceRepository.hardDeleteVoice).toHaveBeenCalledWith('v1');
+      expect(mockVoiceRepository.updateVoice).toHaveBeenCalledWith('v1', {
+        elevenLabsVoiceId: 'el-1',
+        isDeleted: true,
+        deletedAt: expect.any(Date),
+      });
+      expect(mockVoiceRepository.hardDeleteVoice).not.toHaveBeenCalled();
       logged.mockRestore();
     });
 

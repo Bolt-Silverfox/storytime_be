@@ -110,15 +110,20 @@ export class VoiceLibraryService {
         cloudinary: { url: upload.secure_url, publicId: upload.public_id },
       };
     } catch (error) {
+      let cloneKept = false;
       if (elevenLabsId) {
         const orphanedVoiceId = elevenLabsId;
-        await this.elevenLabsProvider
+        cloneKept = await this.elevenLabsProvider
           .deleteVoice(orphanedVoiceId)
-          .catch((e) => {
-            this.logger.error(
-              `Failed to delete orphaned ElevenLabs voice ${orphanedVoiceId}: ${e instanceof Error ? e.message : String(e)}`,
-            );
-          });
+          .then(
+            () => false,
+            (e) => {
+              this.logger.error(
+                `Failed to delete orphaned ElevenLabs voice ${orphanedVoiceId}: ${e instanceof Error ? e.message : String(e)}`,
+              );
+              return true;
+            },
+          );
       }
       if (upload) {
         await this.uploadService
@@ -129,7 +134,14 @@ export class VoiceLibraryService {
             );
           });
       }
-      await this.voiceRepository.hardDeleteVoice(reserved.id).catch((e) => {
+      const release = cloneKept
+        ? this.voiceRepository.updateVoice(reserved.id, {
+            elevenLabsVoiceId: elevenLabsId,
+            isDeleted: true,
+            deletedAt: new Date(),
+          })
+        : this.voiceRepository.hardDeleteVoice(reserved.id);
+      await release.catch((e) => {
         this.logger.error(
           `Failed to release reserved voice ${reserved.id}: ${e instanceof Error ? e.message : String(e)}`,
         );

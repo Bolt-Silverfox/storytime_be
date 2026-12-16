@@ -659,6 +659,62 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     expect(await prisma.voice.count({ where: { userId: id } })).toBe(0);
   });
 
+  it('keeps the clone id on a deleted voice when the clone cannot be released after a takeover', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    const { id } = await account(email);
+    const cloneId = `el-${run}-${seq}`;
+    let owner: Session | undefined;
+    elevenLabs.addVoice.mockImplementationOnce(async () => {
+      owner = (await googleSignIn(email, `g-${email}`)).body.data as Session;
+      return cloneId;
+    });
+    elevenLabs.deleteVoice.mockRejectedValueOnce(new Error('provider down'));
+
+    await expect(
+      voiceLibrary.uploadVoiceFile(
+        { userId: id },
+        sessionOf(session.jwt),
+        voiceFile,
+        { name: 'Eve' },
+      ),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+
+    const kept = await prisma.voice.findFirstOrThrow({ where: { userId: id } });
+    expect(kept).toMatchObject({
+      elevenLabsVoiceId: cloneId,
+      isDeleted: true,
+      url: null,
+    });
+    const voices = new PrismaVoiceRepository(
+      prisma as unknown as PrismaService,
+    );
+    expect(await voices.findManyByUserNotDeleted(id)).toEqual([]);
+
+    await prisma.voice.update({
+      where: { id: kept.id },
+      data: { createdAt: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+    });
+    elevenLabs.addVoice.mockResolvedValueOnce(`${cloneId}-next`);
+    await voiceLibrary.uploadVoiceFile(
+      { userId: id },
+      sessionOf(owner!.jwt),
+      voiceFile,
+      { name: 'Next' },
+    );
+    expect(
+      await prisma.voice.count({
+        where: { id: kept.id, elevenLabsVoiceId: cloneId },
+      }),
+    ).toBe(1);
+
+    await voiceLibrary.deleteVoice(id, kept.id);
+    expect(elevenLabs.deleteVoice).toHaveBeenLastCalledWith(cloneId);
+    expect(
+      await prisma.voice.findUniqueOrThrow({ where: { id: kept.id } }),
+    ).toMatchObject({ elevenLabsVoiceId: null });
+  });
+
   it('answers 401 when the owner takes over mid voice upload and cloning then fails', async () => {
     const email = nextEmail();
     const session = await register(email);
