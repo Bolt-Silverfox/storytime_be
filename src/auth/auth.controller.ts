@@ -189,7 +189,11 @@ export class AuthController {
   @ApiResponse({ status: 200, description: 'Logged out from all devices.' })
   async logoutAll(@Req() req: AuthenticatedRequest) {
     const userId = req.authUserData['userId'];
-    return this.authService.logoutAllDevices(userId);
+    const sessionId = req.authUserData['authSessionId'];
+    if (!sessionId) {
+      throw new UnauthorizedException('Invalid token');
+    }
+    return this.authService.logoutAllDevices(userId, sessionId);
   }
 
   @Post('verify-email')

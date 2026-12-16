@@ -243,8 +243,15 @@ describeDb(
       },
     );
 
-    const revocations: [string, (userId: string) => Promise<unknown>][] = [
-      ['logout-all', (userId) => auth.deleteAllUserSessions(userId)],
+    const revocations: [
+      string,
+      (userId: string, sessionId: string) => Promise<unknown>,
+    ][] = [
+      [
+        'logout-all',
+        (userId, sessionId) =>
+          auth.deleteAllSessionsOfLiveSession(userId, sessionId),
+      ],
       [
         'revoking the other sessions',
         (userId) => auth.deleteOtherSessions(userId, 'another-session'),
@@ -259,7 +266,7 @@ describeDb(
     it.each(revocations)(
       '%s also revokes a session created while it waited for the user row',
       async (_label, revoke) => {
-        const { userId } = await newUserWithSession();
+        const { userId, sessionId } = await newUserWithSession();
         const lateToken = `${tag}_${counter++}_late`;
 
         const { settled: revoking } = await contendWhileUserRowHeld(
@@ -272,7 +279,7 @@ describeDb(
                 expiresAt: new Date(Date.now() + 60_000),
               },
             }),
-          () => revoke(userId),
+          () => revoke(userId, sessionId),
         );
         await revoking;
 

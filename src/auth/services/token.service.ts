@@ -200,10 +200,15 @@ export class TokenService {
   /**
    * Delete all sessions for a user
    */
-  async deleteAllUserSessions(userId: string): Promise<boolean> {
+  async deleteAllUserSessions(
+    userId: string,
+    sessionId: string,
+  ): Promise<boolean> {
     try {
-      await this.authRepository.deleteAllUserSessions(userId);
-      return true;
+      return await this.authRepository.deleteAllSessionsOfLiveSession(
+        userId,
+        sessionId,
+      );
     } catch (error) {
       this.logger.error('Error deleting all user sessions:', error);
       throw this.revocationUnavailable();

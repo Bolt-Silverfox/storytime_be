@@ -35,9 +35,9 @@ export const revocationTransaction: {
   lockWaitMs: number;
   isolationLevel: Prisma.TransactionIsolationLevel;
 } = {
-  maxWait: 10_000,
-  timeout: 30_000,
-  lockWaitMs: 20_000,
+  maxWait: 2_000,
+  timeout: 10_000,
+  lockWaitMs: 2_000,
   isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
 };
 

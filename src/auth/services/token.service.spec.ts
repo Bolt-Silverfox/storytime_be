@@ -70,6 +70,7 @@ describe('TokenService', () => {
       findSessionById: jest.fn(),
       deleteSession: jest.fn(),
       deleteAllUserSessions: jest.fn(),
+      deleteAllSessionsOfLiveSession: jest.fn(),
       deleteOtherSessions: jest.fn(),
     };
 
@@ -464,27 +465,32 @@ describe('TokenService', () => {
   });
 
   describe('deleteAllUserSessions', () => {
-    it('should delete all sessions and return true', async () => {
-      // Arrange
-      authRepository.deleteAllUserSessions.mockResolvedValue(undefined);
+    it.each([true, false])(
+      'answers %s as the repository reports for the caller session',
+      async (revoked) => {
+        authRepository.deleteAllSessionsOfLiveSession.mockResolvedValue(
+          revoked,
+        );
 
-      // Act
-      const result = await service.deleteAllUserSessions('user-1');
+        const result = await service.deleteAllUserSessions(
+          'user-1',
+          'session-1',
+        );
 
-      // Assert
-      expect(result).toBe(true);
-      expect(authRepository.deleteAllUserSessions).toHaveBeenCalledWith(
-        'user-1',
-      );
-    });
+        expect(result).toBe(revoked);
+        expect(
+          authRepository.deleteAllSessionsOfLiveSession,
+        ).toHaveBeenCalledWith('user-1', 'session-1');
+      },
+    );
 
     it('reports a retryable failure instead of success when the delete fails', async () => {
-      authRepository.deleteAllUserSessions.mockRejectedValue(
+      authRepository.deleteAllSessionsOfLiveSession.mockRejectedValue(
         new Error('Database error'),
       );
 
       await expect(
-        service.deleteAllUserSessions('user-1'),
+        service.deleteAllUserSessions('user-1', 'session-1'),
       ).rejects.toBeInstanceOf(ServiceUnavailableException);
     });
   });

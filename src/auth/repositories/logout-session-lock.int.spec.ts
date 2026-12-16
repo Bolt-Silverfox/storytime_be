@@ -2,7 +2,6 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '@/prisma/prisma.service';
 import { TokenService } from '../services/token.service';
-import { revocationTransaction } from '@/prisma/live-session';
 import { PrismaUserRepository } from '@/user/repositories/prisma-user.repository';
 import { PrismaUserCleanupRepository } from '@/shared/repositories/prisma-user-cleanup.repository';
 import { PrismaAuthRepository } from './prisma-auth.repository';
@@ -39,7 +38,11 @@ describeDb('logout and the user-row lock (real Postgres)', () => {
     (userId: string, sessionId: string) => Promise<unknown>,
   ][] = [
     ['logout', (_userId, sessionId) => repository.deleteSession(sessionId)],
-    ['logout-all', (userId) => repository.deleteAllUserSessions(userId)],
+    [
+      'logout-all',
+      (userId, sessionId) =>
+        repository.deleteAllSessionsOfLiveSession(userId, sessionId),
+    ],
     [
       'revoking the other sessions',
       (userId) => repository.deleteOtherSessions(userId, 'another-session'),
@@ -95,47 +98,19 @@ describeDb('logout and the user-row lock (real Postgres)', () => {
     repository,
     new ConfigService(),
   );
-  const PRISMA_DEFAULT_TRANSACTION_TIMEOUT_MS = 5_000;
   const TEST_LIMIT_MS = 20_000;
+  const REVOKED_WHILE_HELD_WITHIN_MS = 3_500;
 
   const revocationsByToken: [
     string,
     (userId: string, sessionId: string) => Promise<boolean>,
   ][] = [
     ['logout', (_userId, sessionId) => tokens.deleteSession(sessionId)],
-    ['logout-all', (userId) => tokens.deleteAllUserSessions(userId)],
+    [
+      'logout-all',
+      (userId, sessionId) => tokens.deleteAllUserSessions(userId, sessionId),
+    ],
   ];
-
-  const revokeWhileUserRowHeld = async (
-    label: string,
-    revoke: (userId: string, sessionId: string) => Promise<boolean>,
-    holdMs: number,
-  ) => {
-    const email = `${tag}_held_${holdMs}_${label.replace(/\W/g, '')}@example.com`;
-    const user = await raw.user.create({ data: { email, passwordHash: 'x' } });
-    const session = await raw.session.create({
-      data: {
-        userId: user.id,
-        token: `${email}_token`,
-        expiresAt: new Date(Date.now() + 60_000),
-      },
-    });
-    let revocation: Promise<boolean> | undefined;
-    await raw.$transaction(
-      async (tx) => {
-        await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
-        revocation = revoke(user.id, session.id);
-        revocation.catch(() => undefined);
-        await new Promise((resolve) => setTimeout(resolve, holdMs));
-      },
-      { timeout: TEST_LIMIT_MS },
-    );
-    return {
-      revocation: revocation as Promise<boolean>,
-      remaining: () =>
-        raw.session.count({ where: { id: session.id, isDeleted: false } }),
-    };
-  };
 
   const revocationsOfEveryKind: [
     string,
@@ -158,21 +133,6 @@ describeDb('logout and the user-row lock (real Postgres)', () => {
   ];
 
   it.each(revocationsOfEveryKind)(
-    '%s waits out a writer holding the user row past the default transaction timeout',
-    async (label, revoke) => {
-      const { revocation, remaining } = await revokeWhileUserRowHeld(
-        label,
-        revoke,
-        PRISMA_DEFAULT_TRANSACTION_TIMEOUT_MS + 1_000,
-      );
-
-      await expect(revocation).resolves.toBe(true);
-      expect(await remaining()).toBe(0);
-    },
-    TEST_LIMIT_MS,
-  );
-
-  it.each(revocationsOfEveryKind)(
     '%s still revokes, without the user row, when a writer holds that row past the lock wait',
     async (label, revoke) => {
       const email = `${tag}_fallback_${label.replace(/\W/g, '')}@example.com`;
@@ -186,31 +146,28 @@ describeDb('logout and the user-row lock (real Postgres)', () => {
           expiresAt: new Date(Date.now() + 60_000),
         },
       });
-      const lockWait = revocationTransaction.lockWaitMs;
-      revocationTransaction.lockWaitMs = 500;
       let outcome: unknown;
       let liveWhileHeld = -1;
-      try {
-        await raw.$transaction(
-          async (tx) => {
-            await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
-            const revocation = revoke(user.id, session.id);
-            revocation.catch(() => undefined);
-            outcome = await Promise.race([
-              revocation,
-              new Promise((resolve) =>
-                setTimeout(() => resolve('still waiting'), 3_000),
+      await raw.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
+          const revocation = revoke(user.id, session.id);
+          revocation.catch(() => undefined);
+          outcome = await Promise.race([
+            revocation,
+            new Promise((resolve) =>
+              setTimeout(
+                () => resolve('still waiting'),
+                REVOKED_WHILE_HELD_WITHIN_MS,
               ),
-            ]);
-            liveWhileHeld = await tx.session.count({
-              where: { id: session.id, isDeleted: false },
-            });
-          },
-          { timeout: TEST_LIMIT_MS },
-        );
-      } finally {
-        revocationTransaction.lockWaitMs = lockWait;
-      }
+            ),
+          ]);
+          liveWhileHeld = await tx.session.count({
+            where: { id: session.id, isDeleted: false },
+          });
+        },
+        { timeout: TEST_LIMIT_MS },
+      );
 
       expect(outcome).toBe(true);
       expect(liveWhileHeld).toBe(0);
@@ -250,5 +207,44 @@ describeDb('logout and the user-row lock (real Postgres)', () => {
 
     expect((await logouts)?.sort()).toEqual([false, true]);
     expect(await raw.session.count({ where: { id: session.id } })).toBe(0);
+  });
+
+  it('logout-all from a session revoked while it waited leaves the successor session alone', async () => {
+    const email = `${tag}_successor@example.com`;
+    const user = await raw.user.create({ data: { email, passwordHash: 'x' } });
+    const admitted = await raw.session.create({
+      data: {
+        userId: user.id,
+        token: `${email}_admitted`,
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+    let loggingOut: Promise<boolean> | undefined;
+
+    const successor = await raw.$transaction(async (tx) => {
+      const [{ pid }] = await tx.$queryRaw<
+        { pid: number }[]
+      >`SELECT pg_backend_pid() AS pid`;
+      await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
+      loggingOut = tokens.deleteAllUserSessions(user.id, admitted.id);
+      loggingOut.catch(() => undefined);
+      await untilBlockedByOrSettled(
+        observer,
+        pid,
+        loggingOut,
+        BLOCKED_WAIT_LIMIT_MS,
+      );
+      await tx.session.delete({ where: { id: admitted.id } });
+      return tx.session.create({
+        data: {
+          userId: user.id,
+          token: `${email}_successor`,
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      });
+    });
+
+    await expect(loggingOut).resolves.toBe(false);
+    expect(await raw.session.count({ where: { id: successor.id } })).toBe(1);
   });
 });

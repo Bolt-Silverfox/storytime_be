@@ -100,7 +100,7 @@ export class AuthService {
     return this.tokenService.deleteSession(sessionId);
   }
 
-  async logoutAllDevices(userId: string): Promise<boolean> {
-    return this.tokenService.deleteAllUserSessions(userId);
+  async logoutAllDevices(userId: string, sessionId: string): Promise<boolean> {
+    return this.tokenService.deleteAllUserSessions(userId, sessionId);
   }
 }

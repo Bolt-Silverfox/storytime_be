@@ -147,6 +147,10 @@ export interface IAuthRepository {
   findSessionById(id: string): Promise<Session | null>;
   deleteSession(id: string): Promise<void>;
   deleteAllUserSessions(userId: string): Promise<void>;
+  deleteAllSessionsOfLiveSession(
+    userId: string,
+    sessionId: string,
+  ): Promise<boolean>;
   deleteOtherSessions(userId: string, exceptSessionId: string): Promise<void>;
 
   // Security / IP tracking operations

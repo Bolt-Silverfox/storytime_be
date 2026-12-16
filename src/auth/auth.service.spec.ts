@@ -157,10 +157,13 @@ describe('AuthService', () => {
     it('should logout all devices successfully', async () => {
       tokenService.deleteAllUserSessions.mockResolvedValue(true);
 
-      const result = await service.logoutAllDevices('user-1');
+      const result = await service.logoutAllDevices('user-1', 'session-1');
 
       expect(result).toBe(true);
-      expect(tokenService.deleteAllUserSessions).toHaveBeenCalledWith('user-1');
+      expect(tokenService.deleteAllUserSessions).toHaveBeenCalledWith(
+        'user-1',
+        'session-1',
+      );
     });
   });
 });
