@@ -45,7 +45,7 @@ export const untilBlockedByOrSettled = async (
     const [{ blocked }] = await observer.$queryRaw<{ blocked: bigint }[]>`
       SELECT count(*) AS blocked FROM pg_stat_activity
       WHERE ${lockHolderPid}::int = ANY(pg_blocking_pids(pid))`;
-    if (blocked > 0n) return;
+    if (blocked > 0n || settled) return;
     if (Date.now() > deadline) {
       throw new Error(
         `the contender neither settled nor waited on backend ${lockHolderPid} within ${limitMs}ms`,
