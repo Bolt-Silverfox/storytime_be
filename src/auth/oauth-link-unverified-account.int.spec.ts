@@ -66,7 +66,7 @@ import { VoiceLibraryService } from '@/voice/services/voice-library.service';
 import { VoiceResponseMapper } from '@/voice/services/voice-response.mapper';
 import {
   createLockObserver,
-  withConnections,
+  clientWithConnections,
 } from '@/shared/testing/lock-observer';
 
 jest.mock('google-auth-library', () => ({
@@ -219,9 +219,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     (OAuth2Client as unknown as jest.Mock).mockImplementation(() => ({
       verifyIdToken: verifyGoogle,
     }));
-    prisma = new PrismaClient({
-      datasources: { db: { url: withConnections(dbUrl, 5) } },
-    });
+    prisma = clientWithConnections(dbUrl, 5);
     observer = createLockObserver(dbUrl);
     await prisma.$connect();
     const config: Record<string, string> = {

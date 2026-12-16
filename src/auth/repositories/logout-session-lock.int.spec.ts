@@ -1,4 +1,3 @@
-import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { PrismaUserRepository } from '@/user/repositories/prisma-user.repository';
 import { PrismaUserCleanupRepository } from '@/shared/repositories/prisma-user-cleanup.repository';
@@ -6,18 +5,14 @@ import { PrismaAuthRepository } from './prisma-auth.repository';
 import {
   createLockObserver,
   untilBlockedByOrSettled,
-  withConnections,
+  clientWithConnections,
 } from '@/shared/testing/lock-observer';
 
 const describeDb = process.env.DATABASE_URL ? describe : describe.skip;
 
 describeDb('logout and the user-row lock (real Postgres)', () => {
   const prisma = new PrismaService();
-  const raw = new PrismaClient({
-    datasources: {
-      db: { url: withConnections(process.env.DATABASE_URL, 3) },
-    },
-  });
+  const raw = clientWithConnections(process.env.DATABASE_URL, 3);
   const observer = createLockObserver(process.env.DATABASE_URL);
   const repository = new PrismaAuthRepository(prisma);
   const users = new PrismaUserRepository(prisma);

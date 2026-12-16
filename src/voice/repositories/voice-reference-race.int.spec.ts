@@ -1,5 +1,5 @@
 import { NotFoundException } from '@nestjs/common';
-import { Prisma, PrismaClient } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { PrismaKidRepository } from '@/kid/repositories/prisma-kid.repository';
 import { PrismaVoiceRepository } from './prisma-voice.repository';
@@ -12,18 +12,14 @@ import {
 import {
   createLockObserver,
   untilBlockedByOrSettled,
-  withConnections,
+  clientWithConnections,
 } from '@/shared/testing/lock-observer';
 
 const describeDb = process.env.DATABASE_URL ? describe : describe.skip;
 
 describeDb('voice references racing a voice delete (real Postgres)', () => {
   const prisma = new PrismaService();
-  const raw = new PrismaClient({
-    datasources: {
-      db: { url: withConnections(process.env.DATABASE_URL, 3) },
-    },
-  });
+  const raw = clientWithConnections(process.env.DATABASE_URL, 3);
   const observer = createLockObserver(process.env.DATABASE_URL);
   const voices = new PrismaVoiceRepository(prisma);
   const users = new PrismaVoiceUserRepository(prisma);

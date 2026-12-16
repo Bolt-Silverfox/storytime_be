@@ -11,7 +11,7 @@ import { PrismaVoiceRepository } from '@/voice/repositories/prisma-voice.reposit
 import {
   createLockObserver,
   untilBlockedByOrSettled,
-  withConnections,
+  clientWithConnections,
 } from '@/shared/testing/lock-observer';
 
 const describeDb = process.env.DATABASE_URL ? describe : describe.skip;
@@ -19,11 +19,7 @@ const describeDb = process.env.DATABASE_URL ? describe : describe.skip;
 describeDb(
   'session liveness under a REPEATABLE READ default (real Postgres)',
   () => {
-    const raw = new PrismaClient({
-      datasources: {
-        db: { url: withConnections(process.env.DATABASE_URL, 3) },
-      },
-    });
+    const raw = clientWithConnections(process.env.DATABASE_URL, 3);
     const observer = createLockObserver(process.env.DATABASE_URL);
     let repeatableRead: PrismaClient;
     let auth: PrismaAuthRepository;
@@ -34,17 +30,11 @@ describeDb(
     let devices: DeviceTokenService;
 
     beforeAll(() => {
-      repeatableRead = new PrismaClient({
-        datasources: {
-          db: {
-            url: withConnections(
-              process.env.DATABASE_URL,
-              3,
-              '-c default_transaction_isolation=repeatable\\ read',
-            ),
-          },
-        },
-      });
+      repeatableRead = clientWithConnections(
+        process.env.DATABASE_URL,
+        3,
+        '-c default_transaction_isolation=repeatable\\ read',
+      );
       const prisma = repeatableRead as unknown as PrismaService;
       auth = new PrismaAuthRepository(prisma);
       avatars = new PrismaAvatarRepository(prisma);
