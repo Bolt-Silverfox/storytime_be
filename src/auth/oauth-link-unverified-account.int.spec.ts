@@ -49,6 +49,12 @@ import { UserDataExportService } from '@/user/services/user-data-export.service'
 import { UserPinService } from '@/user/services/user-pin.service';
 import { UserController } from '@/user/user.controller';
 import { UserService } from '@/user/user.service';
+import { AvatarAssignmentController } from '@/avatar/avatar-assignment.controller';
+import { AvatarService } from '@/avatar/avatar.service';
+import {
+  AVATAR_REPOSITORY,
+  PrismaAvatarRepository,
+} from '@/avatar/repositories';
 
 jest.mock('google-auth-library', () => ({
   OAuth2Client: jest.fn(),
@@ -202,7 +208,12 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     };
 
     const moduleRef = await Test.createTestingModule({
-      controllers: [AuthController, DeviceController, UserController],
+      controllers: [
+        AuthController,
+        DeviceController,
+        UserController,
+        AvatarAssignmentController,
+      ],
       providers: [
         AuthService,
         OAuthService,
@@ -241,6 +252,13 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
         { provide: UploadService, useValue: uploads },
         { provide: UserDataExportService, useValue: {} },
         AccessControlService,
+        AvatarService,
+        {
+          provide: AVATAR_REPOSITORY,
+          useValue: new PrismaAvatarRepository(
+            prisma as unknown as PrismaService,
+          ),
+        },
         { provide: EventEmitter2, useValue: new EventEmitter2() },
         {
           provide: ConfigService,
@@ -488,19 +506,87 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       expect((await account(email)).avatarId).toBeNull();
       expect(uploads.deleteImage).toHaveBeenCalledWith(`avatars/${run}-${seq}`);
     });
+
+    it('cannot set its avatar through the avatar upload after the takeover revoked its session', async () => {
+      const { email, id, session } = await registrant();
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/avatars/upload/user')
+          .set(bearer(session.jwt))
+          .attach('image', png, {
+            filename: 'a.png',
+            contentType: 'image/png',
+          }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect((await account(email)).avatarId).toBeNull();
+      expect(uploads.deleteImage).toHaveBeenCalledWith(`avatars/${run}-${seq}`);
+    });
+
+    it('cannot set a kid avatar after the takeover revoked its session', async () => {
+      const { id, session } = await registrant();
+      const kid = await prisma.kid.create({
+        data: { parentId: id, name: 'Kid' },
+      });
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/avatars/upload/kid')
+          .set(bearer(session.jwt))
+          .field('kidId', kid.id)
+          .attach('image', png, {
+            filename: 'a.png',
+            contentType: 'image/png',
+          }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect(
+        (await prisma.kid.findUniqueOrThrow({ where: { id: kid.id } }))
+          .avatarId,
+      ).toBeNull();
+      expect(uploads.deleteImage).toHaveBeenCalledWith(`avatars/${run}-${seq}`);
+    });
   });
 
-  it('still sets an avatar under a live session', async () => {
+  it.each([
+    ['/api/v1/user/me/upload-avatar', 'file'],
+    ['/api/v1/avatars/upload/user', 'image'],
+  ])(
+    'still sets an avatar through %s under a live session',
+    async (path, field) => {
+      const email = nextEmail();
+      const session = await register(email);
+
+      const res = await http()
+        .post(path)
+        .set(bearer(session.jwt))
+        .attach(field, png, { filename: 'a.png', contentType: 'image/png' });
+
+      expect([200, 201]).toContain(res.status);
+      expect((await account(email)).avatarId).not.toBeNull();
+    },
+  );
+
+  it('still sets a kid avatar under a live session', async () => {
     const email = nextEmail();
     const session = await register(email);
+    const kid = await prisma.kid.create({
+      data: { parentId: (await account(email)).id, name: 'Kid' },
+    });
 
     const res = await http()
-      .post('/api/v1/user/me/upload-avatar')
+      .post('/api/v1/avatars/upload/kid')
       .set(bearer(session.jwt))
-      .attach('file', png, { filename: 'a.png', contentType: 'image/png' });
+      .field('kidId', kid.id)
+      .attach('image', png, { filename: 'a.png', contentType: 'image/png' });
 
-    expect(res.status).toBe(201);
-    expect((await account(email)).avatarId).not.toBeNull();
+    expect([200, 201]).toContain(res.status);
+    expect(
+      (await prisma.kid.findUniqueOrThrow({ where: { id: kid.id } })).avatarId,
+    ).not.toBeNull();
   });
 
   it('refuses to set a PIN for a user soft-deleted under a live session', async () => {

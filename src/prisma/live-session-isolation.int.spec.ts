@@ -1,6 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 import { PrismaService } from './prisma.service';
 import { SessionRevokedError } from './live-session';
+import { PrismaAvatarRepository } from '@/avatar/repositories/prisma-avatar.repository';
 import { PrismaDeviceTokenRepository } from '@/notification/repositories/prisma-device-token.repository';
 import { DeviceTokenService } from '@/notification/services/device-token.service';
 import { PrismaUserRepository } from '@/user/repositories/prisma-user.repository';
@@ -18,6 +19,7 @@ describeDb(
     const raw = clientWithConnections(process.env.DATABASE_URL, 3);
     const observer = createLockObserver(process.env.DATABASE_URL);
     let repeatableRead: PrismaClient;
+    let avatars: PrismaAvatarRepository;
     let users: PrismaUserRepository;
     let devices: DeviceTokenService;
 
@@ -28,6 +30,7 @@ describeDb(
         '-c default_transaction_isolation=repeatable\\ read',
       );
       const prisma = repeatableRead as unknown as PrismaService;
+      avatars = new PrismaAvatarRepository(prisma);
       users = new PrismaUserRepository(prisma);
       devices = new DeviceTokenService(new PrismaDeviceTokenRepository(prisma));
     });
@@ -37,7 +40,11 @@ describeDb(
     const BLOCKED_WAIT_LIMIT_MS = 5000;
 
     afterAll(async () => {
+      await raw.kid.deleteMany({
+        where: { parent: { email: { startsWith: tag } } },
+      });
       await raw.user.deleteMany({ where: { email: { startsWith: tag } } });
+      await raw.avatar.deleteMany({ where: { name: { startsWith: tag } } });
       await raw.avatar.deleteMany({ where: { publicId: { startsWith: tag } } });
       await raw.$disconnect();
       await observer.$disconnect();
@@ -100,10 +107,46 @@ describeDb(
       prepare?: (userId: string) => Promise<void>;
     };
 
+    const kidAvatar = async (userId: string) =>
+      (await raw.kid.findFirstOrThrow({ where: { parentId: userId } }))
+        .avatarId;
     const userRow = (userId: string) =>
       raw.user.findUniqueOrThrow({ where: { id: userId } });
 
     const writers: [string, Writer][] = [
+      [
+        "replacing the user's avatar",
+        {
+          write: (caller) =>
+            avatars.replaceAndAssignUserAvatar(
+              caller.userId,
+              `${tag}_${counter++}`,
+              { url: 'https://cdn/a.png', isSystemAvatar: false },
+              caller,
+            ),
+          written: async (userId) => (await userRow(userId)).avatarId !== null,
+        },
+      ],
+      [
+        "replacing a kid's avatar",
+        {
+          prepare: async (userId) => {
+            await raw.kid.create({ data: { parentId: userId, name: 'Kid' } });
+          },
+          write: async (caller) =>
+            avatars.replaceAndAssignKidAvatar(
+              (
+                await raw.kid.findFirstOrThrow({
+                  where: { parentId: caller.userId },
+                })
+              ).id,
+              `${tag}_${counter++}`,
+              { url: 'https://cdn/k.png', isSystemAvatar: false },
+              caller,
+            ),
+          written: async (userId) => (await kidAvatar(userId)) !== null,
+        },
+      ],
       [
         'uploading an avatar',
         {
