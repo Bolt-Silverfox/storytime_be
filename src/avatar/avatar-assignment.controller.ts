@@ -31,6 +31,7 @@ import {
 import {
   AuthSessionGuard,
   AuthenticatedRequest,
+  requireSessionId,
 } from '@/shared/guards/auth.guard';
 import { AccessControlService } from '@/shared/access/access-control.service';
 import { SuccessResponse } from '@/shared/dtos/api-response.dto';
@@ -383,6 +384,7 @@ export class AvatarAssignmentController {
       userId,
       file,
       uploadOwner(req.authUserData),
+      requireSessionId(req.authUserData),
     );
     return new SuccessResponse(200, user, 'User avatar uploaded successfully');
   }
@@ -493,6 +495,7 @@ export class AvatarAssignmentController {
       kidId,
       file,
       uploadOwner(req.authUserData),
+      requireSessionId(req.authUserData),
     );
     return new SuccessResponse(
       200,

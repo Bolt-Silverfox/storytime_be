@@ -41,6 +41,7 @@ describe('AvatarService user responses', () => {
       .mockResolvedValue({ secure_url: 'https://x/y.png', public_id: 'p' }),
   };
   const service = new AvatarService(repo as never, upload as never);
+  const owner = { userId: 'u1', exempt: false };
 
   it('assignAvatarToUser never returns passwordHash or pinHash', async () => {
     const result = await service.assignAvatarToUser('u1', 'a1');
@@ -49,16 +50,26 @@ describe('AvatarService user responses', () => {
   });
 
   it('uploadAndAssignUserAvatar never returns passwordHash or pinHash', async () => {
-    const result = await service.uploadAndAssignUserAvatar('u1', {} as never);
+    const result = await service.uploadAndAssignUserAvatar(
+      'u1',
+      {} as never,
+      owner,
+      's1',
+    );
     expect(JSON.stringify(result)).not.toMatch(/passwordHash|pinHash/);
     expect(result).toMatchObject({ id: 'u1' });
   });
 
   it('uploadAndAssignUserAvatar passes the upload owner to the upload service', async () => {
     upload.uploadImage.mockClear();
-    const owner = { userId: 'u1', exempt: false };
-    await service.uploadAndAssignUserAvatar('u1', {} as never, owner);
+    await service.uploadAndAssignUserAvatar('u1', {} as never, owner, 's1');
     expect(upload.uploadImage).toHaveBeenCalledWith({}, 'avatars', owner);
+    expect(repo.replaceAndAssignUserAvatar).toHaveBeenCalledWith(
+      'u1',
+      'user-avatar-u1',
+      expect.any(Object),
+      { userId: 'u1', sessionId: 's1' },
+    );
   });
 
   it('createAvatar passes the upload owner to the upload service', async () => {
@@ -81,9 +92,12 @@ describe('AvatarService user responses', () => {
     it.each([
       [
         'user avatar',
-        () => service.uploadAndAssignUserAvatar('u1', {} as never),
+        () => service.uploadAndAssignUserAvatar('u1', {} as never, owner, 's1'),
       ],
-      ['kid avatar', () => service.uploadAndAssignKidAvatar('k1', {} as never)],
+      [
+        'kid avatar',
+        () => service.uploadAndAssignKidAvatar('k1', {} as never, owner, 's1'),
+      ],
       [
         'create avatar',
         () => service.createAvatar({ name: 'x' }, {} as never, false),
@@ -100,10 +114,7 @@ describe('AvatarService user responses', () => {
       upload.deleteImage.mockClear();
       repo.replaceAndAssignUserAvatar.mockRejectedValueOnce(failure);
       await expect(
-        service.uploadAndAssignUserAvatar('u1', {} as never, {
-          userId: 'u1',
-          exempt: false,
-        }),
+        service.uploadAndAssignUserAvatar('u1', {} as never, owner, 's1'),
       ).rejects.toBe(failure);
       expect(upload.deleteImage).toHaveBeenCalledWith('p');
     });
