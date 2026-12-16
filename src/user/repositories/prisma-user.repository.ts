@@ -240,41 +240,45 @@ export class PrismaUserRepository implements IUserRepository {
 
   async createAndAssignAvatar(
     userId: string,
+    sessionId: string,
     url: string,
     publicId: string,
   ): Promise<{ user: UserWithAvatar; retiredPublicId: string | null }> {
-    return this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
-      const user = await tx.user.findUnique({
-        where: { id: userId, isDeleted: false },
-        select: { avatarId: true },
-      });
+    return this.prisma.$transaction(
+      async (tx) => {
+        await lockUserForLiveSession(tx, userId, sessionId);
+        const user = await tx.user.findUnique({
+          where: { id: userId, isDeleted: false },
+          select: { avatarId: true },
+        });
 
-      if (!user) {
-        throw new NotFoundException(`User ${userId} not found or deleted`);
-      }
+        if (!user) {
+          throw new NotFoundException(`User ${userId} not found or deleted`);
+        }
 
-      const avatar = await tx.avatar.create({
-        data: {
-          url,
-          publicId,
-          name: `user_avatar_${userId}_${randomUUID()}`,
-          isSystemAvatar: false,
-        },
-      });
+        const avatar = await tx.avatar.create({
+          data: {
+            url,
+            publicId,
+            name: `user_avatar_${userId}_${randomUUID()}`,
+            isSystemAvatar: false,
+          },
+        });
 
-      const updated = await tx.user.update({
-        where: { id: userId, isDeleted: false },
-        data: { avatarId: avatar.id },
-        include: { avatar: true },
-      });
+        const updated = await tx.user.update({
+          where: { id: userId, isDeleted: false },
+          data: { avatarId: avatar.id },
+          include: { avatar: true },
+        });
 
-      const retiredPublicId = user.avatarId
-        ? await retireAvatarIfUnreferenced(tx, user.avatarId)
-        : null;
+        const retiredPublicId = user.avatarId
+          ? await retireAvatarIfUnreferenced(tx, user.avatarId)
+          : null;
 
-      return { user: updated, retiredPublicId };
-    });
+        return { user: updated, retiredPublicId };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 
   // ==================== Session Operations ====================

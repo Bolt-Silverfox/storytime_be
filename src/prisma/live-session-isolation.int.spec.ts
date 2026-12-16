@@ -38,6 +38,7 @@ describeDb(
 
     afterAll(async () => {
       await raw.user.deleteMany({ where: { email: { startsWith: tag } } });
+      await raw.avatar.deleteMany({ where: { publicId: { startsWith: tag } } });
       await raw.$disconnect();
       await observer.$disconnect();
       await repeatableRead.$disconnect();
@@ -103,6 +104,19 @@ describeDb(
       raw.user.findUniqueOrThrow({ where: { id: userId } });
 
     const writers: [string, Writer][] = [
+      [
+        'uploading an avatar',
+        {
+          write: (caller) =>
+            users.createAndAssignAvatar(
+              caller.userId,
+              caller.sessionId,
+              'https://cdn/u.png',
+              `${tag}_${counter++}`,
+            ),
+          written: async (userId) => (await userRow(userId)).avatarId !== null,
+        },
+      ],
       [
         'setting a PIN',
         {

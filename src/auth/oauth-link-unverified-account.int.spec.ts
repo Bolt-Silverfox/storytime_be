@@ -68,6 +68,11 @@ const attackerPassword = 'Att4cker#pw';
 
 type Session = { jwt: string; refreshToken: string };
 
+const png = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+  'base64',
+);
+
 const sessionOf = (jwt: string): string =>
   (
     JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString()) as {
@@ -267,11 +272,24 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     await app.init();
   });
 
+  beforeEach(() => {
+    uploads.uploadImage.mockImplementation(() =>
+      Promise.resolve({
+        secure_url: `https://cdn.test/${run}/${seq}.png`,
+        public_id: `avatars/${run}-${seq}`,
+      }),
+    );
+    uploads.deleteImage.mockReset().mockResolvedValue(undefined);
+  });
+
   afterAll(async () => {
     try {
       await app?.close();
       await prisma?.user.deleteMany({
         where: { email: { endsWith: domain } },
+      });
+      await prisma?.avatar.deleteMany({
+        where: { publicId: { startsWith: `avatars/${run}-` } },
       });
     } finally {
       await prisma?.$disconnect();
@@ -455,6 +473,34 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       expect(res).toMatchObject({ status: 401 });
       expect((await account(email)).pinHash).toBeNull();
     });
+
+    it('cannot set its avatar after the takeover revoked its session', async () => {
+      const { email, id, session } = await registrant();
+
+      const res = await racingTakeover(id, () =>
+        http()
+          .post('/api/v1/user/me/upload-avatar')
+          .set(bearer(session.jwt))
+          .attach('file', png, { filename: 'a.png', contentType: 'image/png' }),
+      );
+
+      expect(res).toMatchObject({ status: 401 });
+      expect((await account(email)).avatarId).toBeNull();
+      expect(uploads.deleteImage).toHaveBeenCalledWith(`avatars/${run}-${seq}`);
+    });
+  });
+
+  it('still sets an avatar under a live session', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+
+    const res = await http()
+      .post('/api/v1/user/me/upload-avatar')
+      .set(bearer(session.jwt))
+      .attach('file', png, { filename: 'a.png', contentType: 'image/png' });
+
+    expect(res.status).toBe(201);
+    expect((await account(email)).avatarId).not.toBeNull();
   });
 
   it('refuses to set a PIN for a user soft-deleted under a live session', async () => {
