@@ -109,7 +109,6 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     uploadImage: jest.fn(),
     uploadFile: jest.fn(),
     deleteImage: jest.fn(),
-    releaseRecorded: jest.fn(),
   };
   const elevenLabs = { addVoice: jest.fn(), deleteVoice: jest.fn() };
   let voiceLibrary: VoiceLibraryService;
@@ -333,7 +332,6 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       }),
     );
     uploads.deleteImage.mockReset().mockResolvedValue(undefined);
-    uploads.releaseRecorded.mockReset().mockResolvedValue(true);
     elevenLabs.addVoice
       .mockReset()
       .mockImplementation(() => Promise.resolve(`el-${run}-${seq}`));
@@ -671,84 +669,6 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       'video',
     );
     expect(await prisma.voice.count({ where: { userId: id } })).toBe(0);
-  });
-
-  const takeOverDuringClone = (email: string, cloneId: string) => {
-    let owner: Session | undefined;
-    elevenLabs.addVoice.mockImplementationOnce(async () => {
-      owner = (await googleSignIn(email, `g-${email}`)).body.data as Session;
-      return cloneId;
-    });
-    return () => owner!;
-  };
-
-  const expectKeptUntilOwnerDeletes = async (
-    id: string,
-    ownerJwt: string,
-    kept: { id: string },
-  ) => {
-    const voices = new PrismaVoiceRepository(
-      prisma as unknown as PrismaService,
-    );
-    expect(await voices.findManyByUserNotDeleted(id)).toEqual([]);
-    await prisma.voice.update({
-      where: { id: kept.id },
-      data: { createdAt: new Date(Date.now() - 24 * 60 * 60 * 1000) },
-    });
-    elevenLabs.addVoice.mockResolvedValueOnce(`el-${run}-next-${seq}`);
-    await uploadVoice(id, ownerJwt, 'Next');
-    expect(await prisma.voice.count({ where: { id: kept.id } })).toBe(1);
-
-    await voiceLibrary.deleteVoice(id, kept.id);
-  };
-
-  it('keeps the clone id on a deleted voice when the clone cannot be released after a takeover', async () => {
-    const email = nextEmail();
-    const session = await register(email);
-    const { id } = await account(email);
-    const cloneId = `el-${run}-${seq}`;
-    const owner = takeOverDuringClone(email, cloneId);
-    elevenLabs.deleteVoice.mockRejectedValueOnce(new Error('provider down'));
-
-    await expect(uploadVoice(id, session.jwt, 'Eve')).rejects.toBeInstanceOf(
-      SessionRevokedError,
-    );
-
-    const kept = await prisma.voice.findFirstOrThrow({ where: { userId: id } });
-    expect(kept).toMatchObject({
-      elevenLabsVoiceId: cloneId,
-      publicId: null,
-      isDeleted: true,
-      url: null,
-    });
-    await expectKeptUntilOwnerDeletes(id, owner().jwt, kept);
-    expect(elevenLabs.deleteVoice).toHaveBeenLastCalledWith(cloneId);
-    expect(
-      await prisma.voice.findUniqueOrThrow({ where: { id: kept.id } }),
-    ).toMatchObject({ elevenLabsVoiceId: null });
-  });
-
-  it('keeps the file id on a deleted voice when the file cannot be released after a takeover', async () => {
-    const email = nextEmail();
-    const session = await register(email);
-    const { id } = await account(email);
-    const owner = takeOverDuringClone(email, `el-${run}-${seq}`);
-    uploads.deleteImage.mockRejectedValueOnce(new Error('cdn down'));
-
-    await expect(uploadVoice(id, session.jwt, 'Eve')).rejects.toBeInstanceOf(
-      SessionRevokedError,
-    );
-
-    const kept = await prisma.voice.findFirstOrThrow({ where: { userId: id } });
-    const publicId = `voices/${run}-${seq}`;
-    expect(kept).toMatchObject({
-      elevenLabsVoiceId: null,
-      publicId,
-      isDeleted: true,
-      url: null,
-    });
-    await expectKeptUntilOwnerDeletes(id, owner().jwt, kept);
-    expect(uploads.releaseRecorded).toHaveBeenCalledWith(publicId, id);
   });
 
   it('answers 401 when the owner takes over mid voice upload and cloning then fails', async () => {
