@@ -1,3 +1,4 @@
+import { SessionRevokedError } from '@/prisma/live-session';
 import { Test, TestingModule } from '@nestjs/testing';
 import {
   ConflictException,
@@ -33,6 +34,7 @@ const mockVoiceRepository: Record<keyof IVoiceRepository, jest.Mock> = {
   findVoiceIdElevenLabsPairs: jest.fn(),
   findElevenLabsIdById: jest.fn(),
   createUploadedVoiceWithinCap: jest.fn(),
+  isSessionLive: jest.fn(),
   updateVoice: jest.fn(),
   hardDeleteVoice: jest.fn(),
   findByIdAndUser: jest.fn(),
@@ -210,6 +212,7 @@ describe('VoiceLibraryService', () => {
         elevenLabsVoiceId: 'el-1',
       });
       mockVoiceRepository.hardDeleteVoice.mockResolvedValue(undefined);
+      mockVoiceRepository.isSessionLive.mockResolvedValue(true);
     });
 
     it('rejects a non-premium user with 403 before any upload, clone or write', async () => {
@@ -224,6 +227,28 @@ describe('VoiceLibraryService', () => {
       ).not.toHaveBeenCalled();
       expect(mockUploadService.uploadFile).not.toHaveBeenCalled();
       expect(mockElevenLabsProvider.addVoice).not.toHaveBeenCalled();
+    });
+
+    it('answers session revoked instead of 403 when the session was revoked', async () => {
+      mockSubscriptionService.isPremiumUser.mockResolvedValue(false);
+      mockVoiceRepository.isSessionLive.mockResolvedValue(false);
+
+      await expect(
+        service.uploadVoiceFile(owner, file, dto),
+      ).rejects.toBeInstanceOf(SessionRevokedError);
+      expect(mockVoiceRepository.isSessionLive).toHaveBeenCalledWith({
+        userId: 'user-1',
+        sessionId: 'session-1',
+      });
+    });
+
+    it('keeps the 403 when the session lookup fails', async () => {
+      mockSubscriptionService.isPremiumUser.mockResolvedValue(false);
+      mockVoiceRepository.isSessionLive.mockRejectedValue(new Error('db down'));
+
+      await expect(service.uploadVoiceFile(owner, file, dto)).rejects.toThrow(
+        ForbiddenException,
+      );
     });
 
     it('reserves a slot under the premium cap, then uploads, clones and stores the voice', async () => {
