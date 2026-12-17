@@ -24,7 +24,7 @@ import { MAX_CUSTOM_VOICES_PER_USER, VOICE_CONFIG } from '../voice.constants';
 import { ElevenLabsTTSProvider } from '../providers/eleven-labs-tts.provider';
 import { VoiceResponseMapper } from './voice-response.mapper';
 import { VOICE_REPOSITORY, IVoiceRepository } from '../repositories';
-import { LiveSessionRef } from '@/prisma/live-session';
+import { LiveSessionRef, SessionRevokedError } from '@/prisma/live-session';
 import { withResilience } from '@/shared/resilience';
 import { CircuitBreakerService } from '@/shared/services/circuit-breaker.service';
 import type { Voice } from '@prisma/client';
@@ -60,8 +60,14 @@ export class VoiceLibraryService {
     cloudinary: { url: string; publicId: string };
   }> {
     const { userId, sessionId } = owner;
-    const isPremium = await this.subscriptionService.isPremiumUser(userId);
+    const isPremium = await this.subscriptionService
+      .isPremiumUser(userId)
+      .catch(async (error: unknown) => {
+        await this.throwIfSessionRevoked({ userId, sessionId });
+        throw error;
+      });
     if (!isPremium && FREE_TIER_LIMITS.VOICES.CUSTOM_SLOTS <= 0) {
+      await this.throwIfSessionRevoked({ userId, sessionId });
       throw new ForbiddenException(
         'Custom voices are available on premium plans only.',
       );
@@ -121,6 +127,12 @@ export class VoiceLibraryService {
         );
       });
       throw error;
+    }
+  }
+
+  private async throwIfSessionRevoked(caller: LiveSessionRef): Promise<void> {
+    if (!(await this.voiceRepository.isSessionLive(caller).catch(() => true))) {
+      throw new SessionRevokedError();
     }
   }
 

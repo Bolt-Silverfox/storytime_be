@@ -1,6 +1,7 @@
 import * as bcrypt from 'bcryptjs';
 import { randomBytes } from 'crypto';
 import {
+  ForbiddenException,
   INestApplication,
   NotFoundException,
   ValidationPipe,
@@ -110,6 +111,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     deleteImage: jest.fn(),
   };
   const elevenLabs = { addVoice: jest.fn(), deleteVoice: jest.fn() };
+  const isPremiumUser = jest.fn();
   let voiceLibrary: VoiceLibraryService;
 
   const http = () => request(app.getHttpServer() as Server);
@@ -309,9 +311,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       elevenLabs as unknown as ElevenLabsTTSProvider,
       new VoiceResponseMapper(),
       {} as CircuitBreakerService,
-      {
-        isPremiumUser: () => Promise.resolve(true),
-      } as unknown as SubscriptionService,
+      { isPremiumUser } as unknown as SubscriptionService,
       uploads as unknown as UploadService,
     );
   });
@@ -335,6 +335,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       .mockReset()
       .mockImplementation(() => Promise.resolve(`el-${run}-${seq}`));
     elevenLabs.deleteVoice.mockReset().mockResolvedValue(undefined);
+    isPremiumUser.mockReset().mockResolvedValue(true);
   });
 
   const uploadVoice = (userId: string, jwt: string, name: string) =>
@@ -660,6 +661,54 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       url: `https://cdn.test/${run}/${seq}.mp3`,
       elevenLabsVoiceId: `el-${run}-${seq}`,
       isDeleted: false,
+    });
+  });
+
+  describe('a voice upload refused before its reservation', () => {
+    const lookupFailure = new Error('subscription lookup failed');
+
+    it.each([
+      ['the free-tier refusal', () => isPremiumUser.mockResolvedValue(false)],
+      [
+        'the subscription lookup failure',
+        () => isPremiumUser.mockRejectedValue(lookupFailure),
+      ],
+    ])(
+      'answers session revoked instead of %s once the owner took over',
+      async (_label, refuse) => {
+        const email = nextEmail();
+        const session = await register(email);
+        const { id } = await account(email);
+        await googleSignIn(email, `g-${email}`);
+        refuse();
+
+        await expect(
+          uploadVoice(id, session.jwt, 'Eve'),
+        ).rejects.toBeInstanceOf(SessionRevokedError);
+        expect(await prisma.voice.count({ where: { userId: id } })).toBe(0);
+      },
+    );
+
+    it('keeps the free-tier refusal under a live session', async () => {
+      const email = nextEmail();
+      const session = await register(email);
+      const { id } = await account(email);
+      isPremiumUser.mockResolvedValue(false);
+
+      await expect(uploadVoice(id, session.jwt, 'Mine')).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+    });
+
+    it('keeps the subscription lookup failure under a live session', async () => {
+      const email = nextEmail();
+      const session = await register(email);
+      const { id } = await account(email);
+      isPremiumUser.mockRejectedValue(lookupFailure);
+
+      await expect(uploadVoice(id, session.jwt, 'Mine')).rejects.toBe(
+        lookupFailure,
+      );
     });
   });
 
