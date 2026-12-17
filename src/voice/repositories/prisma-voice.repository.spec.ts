@@ -63,7 +63,7 @@ describe('PrismaVoiceRepository.createUploadedVoiceWithinCap', () => {
     };
   }
 
-  it('takes the per-user lock before counting and creating', async () => {
+  it('takes the per-user lock before the user row lock, counting and creating', async () => {
     const { repo, calls } = build(1);
 
     const result = await repo.createUploadedVoiceWithinCap(
@@ -73,9 +73,9 @@ describe('PrismaVoiceRepository.createUploadedVoiceWithinCap', () => {
     );
 
     expect(calls).toEqual([
+      'lock',
       'lock-user',
       'session',
-      'lock',
       'sweep',
       'count',
       'create',

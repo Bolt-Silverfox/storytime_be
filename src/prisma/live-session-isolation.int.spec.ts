@@ -232,5 +232,36 @@ describeDb(
         expect(await written(caller.userId)).toBe(true);
       },
     );
+
+    it('reserves a voice behind a reservation that holds the voice-upload lock and then inserts its voice', async () => {
+      const caller = await newUserWithSession();
+      let reserving: Promise<unknown> | undefined;
+
+      await raw.$transaction(async (tx) => {
+        const [{ pid }] = await tx.$queryRaw<
+          { pid: number }[]
+        >`SELECT pg_backend_pid() AS pid`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`voice-upload:${caller.userId}`}))`;
+        reserving = voices.createUploadedVoiceWithinCap(
+          caller,
+          { userId: caller.userId, name: 'New', type: 'uploaded' },
+          5,
+        );
+        await untilBlockedByOrSettled(
+          observer,
+          pid,
+          reserving,
+          BLOCKED_WAIT_LIMIT_MS,
+        );
+        await tx.voice.create({
+          data: { userId: caller.userId, name: 'Old', type: 'uploaded' },
+        });
+      });
+
+      await expect(reserving).resolves.toMatchObject({ name: 'New' });
+      expect(await raw.voice.count({ where: { userId: caller.userId } })).toBe(
+        2,
+      );
+    });
   },
 );

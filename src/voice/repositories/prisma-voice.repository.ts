@@ -35,8 +35,8 @@ export class PrismaVoiceRepository implements IVoiceRepository {
   ): Promise<Voice | null> {
     return this.prisma.$transaction(
       async (tx) => {
-        await lockUserForLiveSession(tx, userId, sessionId);
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`voice-upload:${userId}`}))`;
+        await lockUserForLiveSession(tx, userId, sessionId);
         const cutoff = new Date(Date.now() - PENDING_VOICE_GRACE_MS);
         await tx.voice.deleteMany({
           where: {
