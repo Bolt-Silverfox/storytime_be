@@ -1,10 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
-import {
-  isSessionLive,
-  LiveSessionRef,
-  lockUserForLiveSession,
-} from '@/prisma/live-session';
+import { LiveSessionRef, lockUserForLiveSession } from '@/prisma/live-session';
 import type { IVoiceRepository } from './voice.repository.interface';
 import { Prisma, type Voice } from '@prisma/client';
 import { lockVoiceForDelete } from './voice-row-lock';
@@ -63,24 +59,6 @@ export class PrismaVoiceRepository implements IVoiceRepository {
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
     );
-  }
-
-  async completeUploadedVoice(
-    { userId, sessionId }: LiveSessionRef,
-    id: string,
-    data: Prisma.VoiceUncheckedUpdateInput,
-  ): Promise<Voice> {
-    return this.prisma.$transaction(
-      async (tx) => {
-        await lockUserForLiveSession(tx, userId, sessionId);
-        return tx.voice.update({ where: { id }, data });
-      },
-      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
-    );
-  }
-
-  isSessionLive({ userId, sessionId }: LiveSessionRef): Promise<boolean> {
-    return isSessionLive(this.prisma, userId, sessionId);
   }
 
   async updateVoice(

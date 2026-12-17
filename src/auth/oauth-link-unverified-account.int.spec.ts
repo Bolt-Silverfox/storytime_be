@@ -2,7 +2,6 @@ import * as bcrypt from 'bcryptjs';
 import { randomBytes } from 'crypto';
 import {
   INestApplication,
-  InternalServerErrorException,
   NotFoundException,
   ValidationPipe,
 } from '@nestjs/common';
@@ -646,60 +645,6 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     expect(
       (await prisma.kid.findUniqueOrThrow({ where: { id: kid.id } })).avatarId,
     ).not.toBeNull();
-  });
-
-  it('releases the clone, the file and the reservation when the owner takes over mid voice upload', async () => {
-    const email = nextEmail();
-    const session = await register(email);
-    const { id } = await account(email);
-    const cloneId = `el-${run}-${seq}`;
-    elevenLabs.addVoice.mockImplementation(async () => {
-      await googleSignIn(email, `g-${email}`);
-      return cloneId;
-    });
-
-    await expect(uploadVoice(id, session.jwt, 'Eve')).rejects.toBeInstanceOf(
-      SessionRevokedError,
-    );
-
-    expect((await account(email)).googleId).toBe(`g-${email}`);
-    expect(elevenLabs.deleteVoice).toHaveBeenCalledWith(cloneId);
-    expect(uploads.deleteImage).toHaveBeenCalledWith(
-      `voices/${run}-${seq}`,
-      'video',
-    );
-    expect(await prisma.voice.count({ where: { userId: id } })).toBe(0);
-  });
-
-  it('answers 401 when the owner takes over mid voice upload and cloning then fails', async () => {
-    const email = nextEmail();
-    const session = await register(email);
-    const { id } = await account(email);
-    elevenLabs.addVoice.mockImplementation(async () => {
-      await googleSignIn(email, `g-${email}`);
-      throw new Error('clone rejected');
-    });
-
-    await expect(uploadVoice(id, session.jwt, 'Eve')).rejects.toBeInstanceOf(
-      SessionRevokedError,
-    );
-
-    expect(uploads.deleteImage).toHaveBeenCalledWith(
-      `voices/${run}-${seq}`,
-      'video',
-    );
-    expect(await prisma.voice.count({ where: { userId: id } })).toBe(0);
-  });
-
-  it('keeps the cloning error when cloning fails under a live session', async () => {
-    const email = nextEmail();
-    const session = await register(email);
-    const { id } = await account(email);
-    elevenLabs.addVoice.mockRejectedValue(new Error('clone rejected'));
-
-    await expect(uploadVoice(id, session.jwt, 'Eve')).rejects.toBeInstanceOf(
-      InternalServerErrorException,
-    );
   });
 
   it('still uploads a voice under a live session', async () => {

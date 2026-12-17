@@ -19,14 +19,6 @@ export interface IVoiceRepository {
     cap: number,
   ): Promise<Voice | null>;
 
-  completeUploadedVoice(
-    caller: LiveSessionRef,
-    id: string,
-    data: Prisma.VoiceUncheckedUpdateInput,
-  ): Promise<Voice>;
-
-  isSessionLive(caller: LiveSessionRef): Promise<boolean>;
-
   updateVoice(
     id: string,
     data: Prisma.VoiceUncheckedUpdateInput,

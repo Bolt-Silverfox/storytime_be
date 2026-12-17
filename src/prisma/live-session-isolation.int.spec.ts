@@ -177,29 +177,6 @@ describeDb(
         },
       ],
       [
-        'completing an uploaded voice',
-        {
-          prepare: async (userId) => {
-            await raw.voice.create({
-              data: { userId, name: 'Dad', type: 'uploaded' },
-            });
-          },
-          write: async (caller) =>
-            voices.completeUploadedVoice(
-              caller,
-              (
-                await raw.voice.findFirstOrThrow({
-                  where: { userId: caller.userId },
-                })
-              ).id,
-              { url: 'https://cdn/v.mp3' },
-            ),
-          written: async (userId) =>
-            (await raw.voice.count({ where: { userId, url: { not: null } } })) >
-            0,
-        },
-      ],
-      [
         'setting a PIN',
         {
           write: (caller) =>
