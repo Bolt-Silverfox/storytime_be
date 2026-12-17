@@ -330,7 +330,6 @@ jobs:
       - name: Run tests with coverage
         env:
           OAUTH_LINK_SCRATCH_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/storytime_test?connection_limit=5
-          VOICE_CLEANUP_SCRATCH_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/storytime_test?connection_limit=5
         run: pnpm test --coverage
 
       # No Codecov upload here on purpose: this job runs untrusted pull-request

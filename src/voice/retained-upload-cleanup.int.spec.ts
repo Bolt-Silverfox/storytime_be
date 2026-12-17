@@ -4,11 +4,10 @@ import { UploadService } from '@/upload/upload.service';
 import { ElevenLabsTTSProvider } from './providers/eleven-labs-tts.provider';
 import { RetainedUploadCleanup } from './retained-upload-cleanup.service';
 
-const dbUrl = process.env.VOICE_CLEANUP_SCRATCH_DATABASE_URL;
-const describeDb = dbUrl ? describe : describe.skip;
+const describeDb = process.env.DATABASE_URL ? describe : describe.skip;
 
 describeDb('RetainedUploadCleanup (real Postgres)', () => {
-  const raw = new PrismaClient({ datasources: { db: { url: dbUrl } } });
+  const raw = new PrismaClient();
   const elevenLabs = { deleteVoice: jest.fn() };
   const uploads = { releaseRecorded: jest.fn() };
   const cleanup = new RetainedUploadCleanup(
