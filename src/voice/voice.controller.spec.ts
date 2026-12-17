@@ -1,4 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { PrismaService } from '@/prisma/prisma.service';
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { VoiceController } from './voice.controller';
 import { VoiceService } from './voice.service';
@@ -69,6 +70,7 @@ describe('VoiceController', () => {
     const module: TestingModule = await Test.createTestingModule({
       controllers: [VoiceController],
       providers: [
+        { provide: PrismaService, useValue: {} },
         { provide: VoiceService, useValue: mockVoiceService },
         { provide: StoryService, useValue: mockStoryService },
         { provide: UploadService, useValue: mockUploadService },
