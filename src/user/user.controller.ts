@@ -57,6 +57,7 @@ import {
   ValidatePinResetOtpDto,
 } from './dto/pin-reset-otp.dto';
 import { UserDataExportService } from './services/user-data-export.service';
+import { RevokedSessionInterceptor } from '@/shared/interceptors/revoked-session.interceptor';
 
 export enum UserRole {
   ADMIN = 'admin',
@@ -215,6 +216,7 @@ export class UserController {
   })
   @ApiOperation({ summary: 'Upload and assign a new avatar image' })
   @UseInterceptors(
+    RevokedSessionInterceptor,
     FileInterceptor('file', {
       limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB max
       fileFilter: (_req, file, cb) => {
