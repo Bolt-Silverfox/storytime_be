@@ -22,6 +22,7 @@ import { SSMLFormatter } from './utils/ssml-formatter';
 import { TextChunker } from './utils/text-chunker';
 import { StreamConverter } from './utils/stream-converter';
 import { VoiceQuotaService } from './voice-quota.service';
+import { RetainedUploadCleanup } from './retained-upload-cleanup.service';
 import { VoiceResponseMapper } from './services/voice-response.mapper';
 import { VoiceCatalogService } from './services/voice-catalog.service';
 import { VoicePreferenceService } from './services/voice-preference.service';
@@ -78,6 +79,7 @@ import {
     TextChunker,
     StreamConverter,
     VoiceQuotaService,
+    RetainedUploadCleanup,
     TtsBatchRedisProvider,
     TtsBatchQueueService,
     TtsBatchProcessor,
