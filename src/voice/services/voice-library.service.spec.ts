@@ -182,7 +182,8 @@ describe('VoiceLibraryService', () => {
   describe('uploadVoiceFile', () => {
     const file = { buffer: Buffer.from('audio') } as Express.Multer.File;
     const dto = { name: 'Dad' };
-    const owner = { userId: 'user-1', exempt: false };
+    const owner = { userId: 'user-1', exempt: false, sessionId: 'session-1' };
+    const caller = { userId: 'user-1', sessionId: 'session-1' };
     const reserved = {
       id: 'v1',
       userId: 'user-1',
@@ -231,7 +232,7 @@ describe('VoiceLibraryService', () => {
       expect(
         mockVoiceRepository.createUploadedVoiceWithinCap,
       ).toHaveBeenCalledWith(
-        'user-1',
+        caller,
         expect.objectContaining({ userId: 'user-1', name: 'Dad' }),
         MAX_CUSTOM_VOICES_PER_USER,
       );
@@ -338,7 +339,7 @@ describe('VoiceLibraryService', () => {
     });
 
     it('charges an admin upload as exempt from the upload quota', async () => {
-      const admin = { userId: 'admin-1', exempt: true };
+      const admin = { userId: 'admin-1', exempt: true, sessionId: 'session-a' };
 
       await service.uploadVoiceFile(admin, file, dto);
 

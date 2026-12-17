@@ -5,6 +5,7 @@ import { PrismaAvatarRepository } from '@/avatar/repositories/prisma-avatar.repo
 import { PrismaDeviceTokenRepository } from '@/notification/repositories/prisma-device-token.repository';
 import { DeviceTokenService } from '@/notification/services/device-token.service';
 import { PrismaUserRepository } from '@/user/repositories/prisma-user.repository';
+import { PrismaVoiceRepository } from '@/voice/repositories/prisma-voice.repository';
 import {
   createLockObserver,
   untilBlockedByOrSettled,
@@ -21,6 +22,7 @@ describeDb(
     let repeatableRead: PrismaClient;
     let avatars: PrismaAvatarRepository;
     let users: PrismaUserRepository;
+    let voices: PrismaVoiceRepository;
     let devices: DeviceTokenService;
 
     beforeAll(() => {
@@ -32,6 +34,7 @@ describeDb(
       const prisma = repeatableRead as unknown as PrismaService;
       avatars = new PrismaAvatarRepository(prisma);
       users = new PrismaUserRepository(prisma);
+      voices = new PrismaVoiceRepository(prisma);
       devices = new DeviceTokenService(new PrismaDeviceTokenRepository(prisma));
     });
 
@@ -161,6 +164,19 @@ describeDb(
         },
       ],
       [
+        'reserving an uploaded voice',
+        {
+          write: (caller) =>
+            voices.createUploadedVoiceWithinCap(
+              caller,
+              { userId: caller.userId, name: 'Dad', type: 'uploaded' },
+              5,
+            ),
+          written: async (userId) =>
+            (await raw.voice.count({ where: { userId } })) > 0,
+        },
+      ],
+      [
         'setting a PIN',
         {
           write: (caller) =>
@@ -216,5 +232,36 @@ describeDb(
         expect(await written(caller.userId)).toBe(true);
       },
     );
+
+    it('reserves a voice behind a reservation that holds the voice-upload lock and then inserts its voice', async () => {
+      const caller = await newUserWithSession();
+      let reserving: Promise<unknown> | undefined;
+
+      await raw.$transaction(async (tx) => {
+        const [{ pid }] = await tx.$queryRaw<
+          { pid: number }[]
+        >`SELECT pg_backend_pid() AS pid`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`voice-upload:${caller.userId}`}))`;
+        reserving = voices.createUploadedVoiceWithinCap(
+          caller,
+          { userId: caller.userId, name: 'New', type: 'uploaded' },
+          5,
+        );
+        await untilBlockedByOrSettled(
+          observer,
+          pid,
+          reserving,
+          BLOCKED_WAIT_LIMIT_MS,
+        );
+        await tx.voice.create({
+          data: { userId: caller.userId, name: 'Old', type: 'uploaded' },
+        });
+      });
+
+      await expect(reserving).resolves.toMatchObject({ name: 'New' });
+      expect(await raw.voice.count({ where: { userId: caller.userId } })).toBe(
+        2,
+      );
+    });
   },
 );

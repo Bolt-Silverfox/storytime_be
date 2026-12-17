@@ -6,6 +6,7 @@ import {
   VoiceResponseDto,
 } from './dto/voice.dto';
 import type { UploadOwner } from '@/upload/upload.service';
+import type { LiveSessionRef } from '@/prisma/live-session';
 import { VoiceLibraryService } from './services/voice-library.service';
 import { VoicePreferenceService } from './services/voice-preference.service';
 import { VoiceCatalogService } from './services/voice-catalog.service';
@@ -28,7 +29,7 @@ export class VoiceService {
   ) {}
 
   uploadVoiceFile(
-    owner: UploadOwner,
+    owner: UploadOwner & LiveSessionRef,
     file: Express.Multer.File,
     dto: UploadVoiceDto,
   ) {

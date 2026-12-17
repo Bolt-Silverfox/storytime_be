@@ -36,6 +36,7 @@ import { Throttle } from '@nestjs/throttler';
 import {
   AuthSessionGuard,
   AuthenticatedRequest,
+  requireSessionId,
 } from '@/shared/guards/auth.guard';
 import { OptionalAuth } from '@/shared/decorators/optional-auth.decorator';
 import { FREE_TIER_LIMITS } from '@/shared/constants/free-tier.constants';
@@ -165,7 +166,10 @@ export class VoiceController {
     @Req() req: AuthenticatedRequest,
   ) {
     const { voice, cloudinary } = await this.voiceService.uploadVoiceFile(
-      uploadOwner(req.authUserData),
+      {
+        ...uploadOwner(req.authUserData),
+        sessionId: requireSessionId(req.authUserData),
+      },
       file,
       dto,
     );

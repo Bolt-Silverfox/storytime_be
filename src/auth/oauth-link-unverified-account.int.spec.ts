@@ -55,6 +55,13 @@ import {
   AVATAR_REPOSITORY,
   PrismaAvatarRepository,
 } from '@/avatar/repositories';
+import { HttpService } from '@nestjs/axios';
+import { SubscriptionService } from '@/subscription/subscription.service';
+import { CircuitBreakerService } from '@/shared/services/circuit-breaker.service';
+import { ElevenLabsTTSProvider } from '@/voice/providers/eleven-labs-tts.provider';
+import { PrismaVoiceRepository } from '@/voice/repositories/prisma-voice.repository';
+import { VoiceLibraryService } from '@/voice/services/voice-library.service';
+import { VoiceResponseMapper } from '@/voice/services/voice-response.mapper';
 
 jest.mock('google-auth-library', () => ({
   OAuth2Client: jest.fn(),
@@ -78,6 +85,10 @@ const png = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
   'base64',
 );
+const voiceFile = {
+  buffer: Buffer.from('audio'),
+  size: 5,
+} as Express.Multer.File;
 
 const sessionOf = (jwt: string): string =>
   (
@@ -98,6 +109,8 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     uploadFile: jest.fn(),
     deleteImage: jest.fn(),
   };
+  const elevenLabs = { addVoice: jest.fn(), deleteVoice: jest.fn() };
+  let voiceLibrary: VoiceLibraryService;
 
   const http = () => request(app.getHttpServer() as Server);
   const nextEmail = () => `victim${(seq += 1)}@${domain}`;
@@ -288,6 +301,19 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     app.useGlobalInterceptors(new SuccessResponseInterceptor());
     app.useGlobalFilters(new HttpExceptionFilter());
     await app.init();
+
+    voiceLibrary = new VoiceLibraryService(
+      new PrismaVoiceRepository(prisma as unknown as PrismaService),
+      { get: () => undefined } as unknown as ConfigService,
+      {} as HttpService,
+      elevenLabs as unknown as ElevenLabsTTSProvider,
+      new VoiceResponseMapper(),
+      {} as CircuitBreakerService,
+      {
+        isPremiumUser: () => Promise.resolve(true),
+      } as unknown as SubscriptionService,
+      uploads as unknown as UploadService,
+    );
   });
 
   beforeEach(() => {
@@ -297,8 +323,26 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
         public_id: `avatars/${run}-${seq}`,
       }),
     );
+    uploads.uploadFile.mockImplementation(() =>
+      Promise.resolve({
+        secure_url: `https://cdn.test/${run}/${seq}.mp3`,
+        public_id: `voices/${run}-${seq}`,
+        resource_type: 'video',
+      }),
+    );
     uploads.deleteImage.mockReset().mockResolvedValue(undefined);
+    elevenLabs.addVoice
+      .mockReset()
+      .mockImplementation(() => Promise.resolve(`el-${run}-${seq}`));
+    elevenLabs.deleteVoice.mockReset().mockResolvedValue(undefined);
   });
+
+  const uploadVoice = (userId: string, jwt: string, name: string) =>
+    voiceLibrary.uploadVoiceFile(
+      { userId, sessionId: sessionOf(jwt) },
+      voiceFile,
+      { name },
+    );
 
   afterAll(async () => {
     try {
@@ -549,6 +593,20 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
       ).toBeNull();
       expect(uploads.deleteImage).toHaveBeenCalledWith(`avatars/${run}-${seq}`);
     });
+
+    it('cannot reserve a voice upload after the takeover revoked its session', async () => {
+      const { id, session } = await registrant();
+      uploads.uploadFile.mockClear();
+
+      const outcome = await racingTakeover(id, () =>
+        uploadVoice(id, session.jwt, 'Eve'),
+      );
+
+      expect(outcome).toBeInstanceOf(SessionRevokedError);
+      expect(await prisma.voice.count({ where: { userId: id } })).toBe(0);
+      expect(uploads.uploadFile).not.toHaveBeenCalled();
+      expect(elevenLabs.addVoice).not.toHaveBeenCalled();
+    });
   });
 
   it.each([
@@ -587,6 +645,22 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     expect(
       (await prisma.kid.findUniqueOrThrow({ where: { id: kid.id } })).avatarId,
     ).not.toBeNull();
+  });
+
+  it('still uploads a voice under a live session', async () => {
+    const email = nextEmail();
+    const session = await register(email);
+    const { id } = await account(email);
+
+    const { voice } = await uploadVoice(id, session.jwt, 'Mine');
+
+    expect(
+      await prisma.voice.findUniqueOrThrow({ where: { id: voice.id } }),
+    ).toMatchObject({
+      url: `https://cdn.test/${run}/${seq}.mp3`,
+      elevenLabsVoiceId: `el-${run}-${seq}`,
+      isDeleted: false,
+    });
   });
 
   it('refuses to set a PIN for a user soft-deleted under a live session', async () => {

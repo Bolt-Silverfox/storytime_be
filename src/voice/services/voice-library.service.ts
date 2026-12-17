@@ -24,6 +24,7 @@ import { MAX_CUSTOM_VOICES_PER_USER, VOICE_CONFIG } from '../voice.constants';
 import { ElevenLabsTTSProvider } from '../providers/eleven-labs-tts.provider';
 import { VoiceResponseMapper } from './voice-response.mapper';
 import { VOICE_REPOSITORY, IVoiceRepository } from '../repositories';
+import { LiveSessionRef } from '@/prisma/live-session';
 import { withResilience } from '@/shared/resilience';
 import { CircuitBreakerService } from '@/shared/services/circuit-breaker.service';
 import type { Voice } from '@prisma/client';
@@ -51,14 +52,14 @@ export class VoiceLibraryService {
   ) {}
 
   async uploadVoiceFile(
-    owner: UploadOwner,
+    owner: UploadOwner & LiveSessionRef,
     file: Express.Multer.File,
     dto: UploadVoiceDto,
   ): Promise<{
     voice: VoiceResponseDto;
     cloudinary: { url: string; publicId: string };
   }> {
-    const { userId } = owner;
+    const { userId, sessionId } = owner;
     const isPremium = await this.subscriptionService.isPremiumUser(userId);
     if (!isPremium && FREE_TIER_LIMITS.VOICES.CUSTOM_SLOTS <= 0) {
       throw new ForbiddenException(
@@ -70,7 +71,7 @@ export class VoiceLibraryService {
       : FREE_TIER_LIMITS.VOICES.CUSTOM_SLOTS;
 
     const reserved = await this.voiceRepository.createUploadedVoiceWithinCap(
-      userId,
+      { userId, sessionId },
       { userId, name: dto.name, type: VoiceSourceType.UPLOADED },
       cap,
     );
