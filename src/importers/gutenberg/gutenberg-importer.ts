@@ -169,10 +169,11 @@ export class GutenbergImporter {
         entries = [hit];
       }
     }
+    const planned = new Set<string>();
     for (const entry of entries) {
       let item: ReportItem;
       try {
-        item = await this.one(entry, mode, opts);
+        item = await this.one(entry, mode, opts, planned);
       } catch (err) {
         item = {
           ebookId: entry.ebookId,
@@ -196,6 +197,7 @@ export class GutenbergImporter {
     entry: AllowListEntry,
     mode: 'dry-run' | 'commit',
     opts: RunOptions,
+    planned: Set<string>,
   ): Promise<ReportItem> {
     const base = { ebookId: entry.ebookId, title: entry.title, written: false };
     const eff = effectiveStatus(entry, this.now());
@@ -236,50 +238,16 @@ export class GutenbergImporter {
     }
 
     const hash = contentHashOf(processed.content);
-    const existing = await this.deps.store.findBySource(entry.ebookId);
-    if (existing?.isDeleted) {
-      return {
-        ...withNotes,
-        outcome: 'needs-review',
-        reason: 'deleted story holds this source id',
-      };
-    }
-    if (existing && !existing.contentHash) {
-      return {
-        ...withNotes,
-        outcome: 'needs-review',
-        reason: 'stored story has no content hash to compare',
-        storyId: existing.id,
-      };
-    }
-    if (existing) {
-      if (existing.contentHash !== hash) {
-        return {
-          ...withNotes,
-          outcome: 'changed',
-          reason:
-            'upstream content differs from the stored story; needs human review',
-          storyId: existing.id,
-        };
-      }
-      return { ...withNotes, outcome: 'skip-exists', storyId: existing.id };
-    }
-    const dupe = await this.deps.store.findByHash(hash);
-    if (dupe?.isDeleted) {
-      return {
-        ...withNotes,
-        outcome: 'needs-review',
-        reason: 'deleted story holds this content hash',
-      };
-    }
-    if (dupe) {
+    const known = await this.knownStory(entry.ebookId, hash, withNotes);
+    if (known) return known;
+    if (planned.has(hash)) {
       return {
         ...withNotes,
         outcome: 'skip-duplicate',
-        reason: 'same content hash as an existing story',
-        storyId: dupe.id,
+        reason: 'same content hash as an earlier work in this run',
       };
     }
+    planned.add(hash);
 
     const tax = await this.deps.store.resolveTaxonomy(
       entry.categories,
@@ -334,6 +302,8 @@ export class GutenbergImporter {
       };
     } catch (err) {
       if (err instanceof DuplicateStoryError) {
+        const winner = await this.knownStory(entry.ebookId, hash, withNotes);
+        if (winner) return winner;
         return {
           ...withNotes,
           outcome: 'skip-exists',
@@ -342,6 +312,58 @@ export class GutenbergImporter {
       }
       throw err;
     }
+  }
+
+  private async knownStory(
+    ebookId: string,
+    hash: string,
+    withNotes: Omit<ReportItem, 'outcome'>,
+  ): Promise<ReportItem | null> {
+    const existing = await this.deps.store.findBySource(ebookId);
+    if (existing?.isDeleted) {
+      return {
+        ...withNotes,
+        outcome: 'needs-review',
+        reason: 'deleted story holds this source id',
+      };
+    }
+    if (existing && !existing.contentHash) {
+      return {
+        ...withNotes,
+        outcome: 'needs-review',
+        reason: 'stored story has no content hash to compare',
+        storyId: existing.id,
+      };
+    }
+    if (existing) {
+      if (existing.contentHash !== hash) {
+        return {
+          ...withNotes,
+          outcome: 'changed',
+          reason:
+            'upstream content differs from the stored story; needs human review',
+          storyId: existing.id,
+        };
+      }
+      return { ...withNotes, outcome: 'skip-exists', storyId: existing.id };
+    }
+    const dupe = await this.deps.store.findByHash(hash);
+    if (dupe?.isDeleted) {
+      return {
+        ...withNotes,
+        outcome: 'needs-review',
+        reason: 'deleted story holds this content hash',
+      };
+    }
+    if (dupe) {
+      return {
+        ...withNotes,
+        outcome: 'skip-duplicate',
+        reason: 'same content hash as an existing story',
+        storyId: dupe.id,
+      };
+    }
+    return null;
   }
 
   private async load(

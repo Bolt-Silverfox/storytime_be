@@ -422,6 +422,47 @@ describe('GutenbergImporter', () => {
     expect(store.rows).toHaveLength(1);
   });
 
+  it('a create that loses the race to different content reports changed', async () => {
+    const { importer, store } = setup();
+    await importer.run({ mode: 'commit', only: '90001' });
+    store.rows[0].contentHash = 'winner-hash';
+    const realBySource = store.findBySource.bind(store);
+    const realByHash = store.findByHash.bind(store);
+    let firstLookup = true;
+    store.findBySource = (id: string) => {
+      if (firstLookup) {
+        firstLookup = false;
+        return Promise.resolve(null);
+      }
+      return realBySource(id);
+    };
+    store.findByHash = (h: string) =>
+      firstLookup ? Promise.resolve(null) : realByHash(h);
+    const r = await importer.run({ mode: 'commit', only: '90001' });
+    expect(r.items[0]).toEqual(
+      expect.objectContaining({ outcome: 'changed', storyId: 's1' }),
+    );
+    expect(store.rows).toHaveLength(1);
+  });
+
+  it('a dry run reports the second work with the same content as skip-duplicate', async () => {
+    const texts = TEXTS();
+    const store = new MemoryStore();
+    const imp = new GutenbergImporter({
+      source: new FakeGutenbergSource({ ...texts, '90002': texts['90001'] }),
+      cache: new FakeCache(),
+      store,
+      payloads: new MemoryPayloads(),
+      allowList: [LIST[0], { ...LIST[0], ebookId: '90002' }],
+    });
+    const r = await imp.run({ mode: 'dry-run' });
+    expect(outcomes(r)).toEqual({
+      '90001': 'create',
+      '90002': 'skip-duplicate',
+    });
+    expect(store.rows).toHaveLength(0);
+  });
+
   it('a stored story without a content hash is needs-review, not skip-exists', async () => {
     const { importer, store } = setup();
     await importer.run({ mode: 'commit', only: '90001' });
