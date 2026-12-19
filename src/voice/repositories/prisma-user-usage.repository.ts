@@ -5,7 +5,7 @@ import type {
   UsageCounterField,
 } from './user-usage.repository.interface';
 import type { UserUsage } from '@prisma/client';
-import { lockLiveVoiceForReference } from './voice-row-lock';
+import { lockLiveVoiceForReference, lockOwningUser } from './voice-row-lock';
 
 @Injectable()
 export class PrismaUserUsageRepository implements IUserUsageRepository {
@@ -62,6 +62,7 @@ export class PrismaUserUsageRepository implements IUserUsageRepository {
     voiceUuid: string,
   ): Promise<{ count: number }> {
     return this.prisma.$transaction(async (tx) => {
+      await lockOwningUser(tx, userId);
       if (!(await lockLiveVoiceForReference(tx, voiceUuid))) {
         return { count: 0 };
       }

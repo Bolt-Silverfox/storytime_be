@@ -7,7 +7,10 @@ import {
   CreateKidData,
   UpdateKidData,
 } from './kid.repository.interface';
-import { lockLiveVoiceForReference } from '@/voice/repositories/voice-row-lock';
+import {
+  lockLiveVoiceForReference,
+  lockOwningUser,
+} from '@/voice/repositories/voice-row-lock';
 import { HIDE_PENDING_UPLOADS } from '@/voice/repositories/prisma-voice.repository';
 
 const kidRelationsBasic = {
@@ -83,11 +86,15 @@ export class PrismaKidRepository implements IKidRepository {
     const { preferredCategoryIds, preferredVoiceId, avatarId, ...rest } = data;
 
     return this.prisma.$transaction(async (tx) => {
-      if (
-        preferredVoiceId &&
-        !(await lockLiveVoiceForReference(tx, preferredVoiceId))
-      ) {
-        throw new NotFoundException('Voice not found');
+      if (preferredVoiceId) {
+        const kid = await tx.kid.findUnique({
+          where: { id },
+          select: { parentId: true },
+        });
+        if (kid?.parentId) await lockOwningUser(tx, kid.parentId);
+        if (!(await lockLiveVoiceForReference(tx, preferredVoiceId))) {
+          throw new NotFoundException('Voice not found');
+        }
       }
       return tx.kid.update({
         where: { id },

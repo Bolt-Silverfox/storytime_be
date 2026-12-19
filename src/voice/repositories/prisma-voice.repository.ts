@@ -7,7 +7,7 @@ import {
 } from '@/prisma/live-session';
 import type { IVoiceRepository } from './voice.repository.interface';
 import { Prisma, type Voice } from '@prisma/client';
-import { lockVoiceForDelete } from './voice-row-lock';
+import { lockOwningUser, lockVoiceForDelete } from './voice-row-lock';
 import { VoiceSourceType } from '../dto/voice.dto';
 import { PENDING_VOICE_GRACE_MS } from '../voice.constants';
 
@@ -172,6 +172,7 @@ export class PrismaVoiceRepository implements IVoiceRepository {
     options?: { releaseOwnersFreeTierLock: boolean },
   ): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
+      await lockOwningUser(tx, userId);
       // Postgres re-reads the references only in a statement that starts after this lock is granted.
       await lockVoiceForDelete(tx, id);
       const { count } = await tx.voice.updateMany({
