@@ -100,6 +100,12 @@ export class VoiceLibraryService {
           elevenLabsVoiceId: elevenLabsId,
         },
       );
+      if (!voice) {
+        await this.throwIfSessionRevoked({ userId, sessionId });
+        throw new ConflictException(
+          'This voice was removed before its upload finished.',
+        );
+      }
       return {
         voice: this.mapper.toVoiceResponse(voice),
         cloudinary: { url: upload.secure_url, publicId: upload.public_id },
