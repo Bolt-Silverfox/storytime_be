@@ -16,10 +16,6 @@ import { AUTH_REPOSITORY, IAuthRepository } from '../repositories';
 /**
  * Owns account-linking concerns for authenticated users: listing linked
  * providers and linking/unlinking Google and Apple identities.
- *
- * Extracted verbatim from AuthService to keep that class a thin orchestrator.
- * Behavior (exceptions, messages, atomic guards, transactional unlink) is
- * preserved exactly.
  */
 @Injectable()
 export class AccountLinkingService {
@@ -67,7 +63,7 @@ export class AccountLinkingService {
     };
   }
 
-  async linkGoogle(userId: string, idToken: string) {
+  async linkGoogle(userId: string, sessionId: string, idToken: string) {
     if (!this.googleClient) {
       throw new ServiceUnavailableException('Google client not configured');
     }
@@ -107,6 +103,7 @@ export class AccountLinkingService {
       updated = await this.authRepository.linkGoogleAccountIfUnset(
         userId,
         googleId,
+        { sessionId },
       );
     } catch (err) {
       if (
@@ -134,7 +131,7 @@ export class AccountLinkingService {
     };
   }
 
-  async linkApple(userId: string, idToken: string) {
+  async linkApple(userId: string, sessionId: string, idToken: string) {
     const APPLE_CLIENT_ID = this.configService.get<string>('APPLE_CLIENT_ID');
     const APPLE_SERVICE_ID = this.configService.get<string>('APPLE_SERVICE_ID');
     const audiences = [APPLE_CLIENT_ID, APPLE_SERVICE_ID].filter(Boolean);
@@ -165,6 +162,7 @@ export class AccountLinkingService {
       updated = await this.authRepository.linkAppleAccountIfUnset(
         userId,
         appleId,
+        { sessionId },
       );
     } catch (err) {
       if (

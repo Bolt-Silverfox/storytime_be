@@ -150,7 +150,9 @@ export class KidService {
 
       if (isUuid) {
         const voice = await this.kidRepository.findVoiceById(preferredVoiceId);
-        if (!voice) throw new NotFoundException('Voice not found');
+        if (!voice || (voice.userId !== null && voice.userId !== userId)) {
+          throw new NotFoundException('Voice not found');
+        }
         finalVoiceId = voice.id;
       } else {
         // If not UUID, assume it's ElevenLabs ID and find/create it

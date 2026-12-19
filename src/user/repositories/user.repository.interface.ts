@@ -11,6 +11,11 @@ import type {
 } from '@prisma/client';
 
 // ==================== User Types ====================
+export type PinResetTokenIssue = 'issued' | 'guess_budget_spent';
+
+export type PinResetTokenRedemption =
+  'valid' | 'invalid' | 'expired' | 'pin_changed';
+
 export interface UserWithRelations extends User {
   profile?: Profile | null;
   kids?: Kid[];
@@ -128,6 +133,11 @@ export interface IUserRepository {
       onboardingStatus: string;
     }>,
   ): Promise<User>;
+  setPinUnderLiveSession(
+    userId: string,
+    sessionId: string,
+    pinHash: string,
+  ): Promise<void>;
   updateActiveUserSimple(
     id: string,
     data: Partial<{
@@ -163,9 +173,10 @@ export interface IUserRepository {
   }): Promise<Avatar>;
   createAndAssignAvatar(
     userId: string,
+    sessionId: string,
     url: string,
     publicId: string,
-  ): Promise<UserWithAvatar>;
+  ): Promise<{ user: UserWithAvatar; retiredPublicId: string | null }>;
 
   // Session operations
   deleteAllUserSessions(userId: string): Promise<void>;
@@ -185,6 +196,18 @@ export interface IUserRepository {
   ): Promise<Token | null>;
   deleteToken(id: string): Promise<void>;
   deleteTokensByUserAndType(userId: string, type: string): Promise<void>;
+  issuePinResetToken(input: {
+    userId: string;
+    hashedToken: string;
+    expiresAt: Date;
+    maxFailedAttempts: number;
+  }): Promise<PinResetTokenIssue>;
+  redeemPinResetToken(input: {
+    userId: string;
+    hashedToken: string;
+    maxFailedAttempts: number;
+    newPinHash?: string;
+  }): Promise<PinResetTokenRedemption>;
 
   // Activity log operations
   createActivityLog(data: {

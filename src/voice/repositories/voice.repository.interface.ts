@@ -1,4 +1,5 @@
 import type { Voice, Prisma } from '@prisma/client';
+import type { LiveSessionRef } from '@/prisma/live-session';
 
 // ==================== Repository Interface ====================
 export interface IVoiceRepository {
@@ -9,6 +10,24 @@ export interface IVoiceRepository {
   createVoiceReturningId(
     data: Prisma.VoiceUncheckedCreateInput,
   ): Promise<{ id: string }>;
+
+  // Atomically create an uploaded voice only if the user holds fewer than
+  // `cap` completed or recently reserved uploaded voices; returns null when at the cap
+  createUploadedVoiceWithinCap(
+    caller: LiveSessionRef,
+    data: Prisma.VoiceUncheckedCreateInput,
+    cap: number,
+  ): Promise<Voice | null>;
+
+  isSessionLive(caller: LiveSessionRef): Promise<boolean>;
+
+  updateVoice(
+    id: string,
+    data: Prisma.VoiceUncheckedUpdateInput,
+  ): Promise<Voice>;
+
+  // Permanently remove a voice row (used to release a failed reservation)
+  hardDeleteVoice(id: string): Promise<void>;
 
   // List a user's non-deleted voices
   findManyByUserNotDeleted(userId: string): Promise<Voice[]>;
@@ -49,6 +68,23 @@ export interface IVoiceRepository {
   findElevenLabsIdById(
     id: string,
   ): Promise<{ elevenLabsVoiceId: string | null } | null>;
+
+  findByIdAndUser(id: string, userId: string): Promise<Voice | null>;
+
+  softDeleteOwnedIfUnreferenced(
+    id: string,
+    userId: string,
+    options?: { releaseOwnersFreeTierLock: boolean },
+  ): Promise<boolean>;
+
+  clearElevenLabsVoiceId(id: string, userId: string): Promise<void>;
+
+  isElevenLabsIdUsedByAnotherVoice(
+    elevenLabsVoiceId: string,
+    excludedVoiceId: string,
+  ): Promise<boolean>;
+
+  isElevenLabsIdOfUploadedVoice(elevenLabsVoiceId: string): Promise<boolean>;
 }
 
 export const VOICE_REPOSITORY = Symbol('VOICE_REPOSITORY');

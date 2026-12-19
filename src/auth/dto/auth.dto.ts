@@ -263,6 +263,10 @@ export class UserDto {
   @Optional()
   numberOfKids?: number;
 
+  @ApiProperty({ example: false, required: false })
+  @Optional()
+  biometricsEnabled?: boolean;
+
   constructor(
     user: Partial<UserDto> & {
       profile?: Partial<ProfileDto> | null;
@@ -291,6 +295,7 @@ export class UserDto {
     this.createdAt = user.createdAt as Date;
     this.updatedAt = user.updatedAt as Date;
     this.numberOfKids = user.kids?.length || user.numberOfKids || 0;
+    this.biometricsEnabled = user.biometricsEnabled;
   }
 }
 
@@ -375,7 +380,11 @@ export class RequestResetDto {
 }
 
 export class ValidateResetTokenDto {
-  @ApiProperty({ example: 'reset-token-from-email' })
+  @ApiProperty({
+    example: '123456',
+    description:
+      'The 6-digit reset code from the email. Codes from /api/v2 are not accepted.',
+  })
   @IsNotEmpty()
   token: string;
 
@@ -386,8 +395,22 @@ export class ValidateResetTokenDto {
   email: string;
 }
 
+export class ValidateResetTokenV2Dto extends ValidateResetTokenDto {
+  @ApiProperty({
+    example: '12345678',
+    description:
+      'The 8-digit reset code from the email. Codes from /api/v1 are not accepted.',
+  })
+  @IsNotEmpty()
+  declare token: string;
+}
+
 export class ResetPasswordDto {
-  @ApiProperty({ example: 'reset-token-from-email' })
+  @ApiProperty({
+    example: '123456',
+    description:
+      'The 6-digit reset code from the email. Codes from /api/v2 are not accepted.',
+  })
   @IsNotEmpty()
   token: string;
 
@@ -413,6 +436,16 @@ export class ResetPasswordDto {
   )
   @MaxLength(32, { message: 'Password is too long (max 32 characters)' })
   newPassword: string;
+}
+
+export class ResetPasswordV2Dto extends ResetPasswordDto {
+  @ApiProperty({
+    example: '12345678',
+    description:
+      'The 8-digit reset code from the email. Codes from /api/v1 are not accepted.',
+  })
+  @IsNotEmpty()
+  declare token: string;
 }
 
 export class SendEmailVerificationDto {
