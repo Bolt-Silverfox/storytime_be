@@ -21,7 +21,7 @@ export interface IVoiceRepository {
 
   isSessionLive(caller: LiveSessionRef): Promise<boolean>;
 
-  updateVoice(
+  completeReservedVoice(
     id: string,
     data: Prisma.VoiceUncheckedUpdateInput,
   ): Promise<Voice>;

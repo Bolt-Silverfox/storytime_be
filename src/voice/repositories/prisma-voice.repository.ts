@@ -69,7 +69,7 @@ export class PrismaVoiceRepository implements IVoiceRepository {
     return isSessionLive(this.prisma, userId, sessionId);
   }
 
-  async updateVoice(
+  async completeReservedVoice(
     id: string,
     data: Prisma.VoiceUncheckedUpdateInput,
   ): Promise<Voice> {
