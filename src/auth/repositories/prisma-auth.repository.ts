@@ -30,6 +30,7 @@ import {
   UserLinkedAccountInfo,
   ProviderLinkAuthority,
   AccountClaim,
+  RegistrationVerification,
 } from './auth.repository.interface';
 
 const ONBOARDING_AFTER_RECLAIM: Record<OnboardingStatus, OnboardingStatus> = {
@@ -158,6 +159,7 @@ export class PrismaAuthRepository implements IAuthRepository {
     googleId?: string | null;
     appleId?: string | null;
     isEmailVerified?: boolean;
+    verifyFirstRegisteredAt?: Date;
     profile?: { create: { country: string } };
   }): Promise<UserWithProfileAndAvatar> {
     return withEmailIdentity(this.prisma, data.email, null, (tx) =>
@@ -366,6 +368,73 @@ export class PrismaAuthRepository implements IAuthRepository {
         });
         await this.revokeRegistrantFootholds(tx, userId);
         return 'claimed';
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
+  }
+
+  async reserveTokenAttempt(
+    tokenId: string,
+    now: Date,
+    maxAttempts: number,
+  ): Promise<boolean> {
+    const { count } = await this.prisma.token.updateMany({
+      where: {
+        id: tokenId,
+        expiresAt: { gt: now },
+        failedAttempts: { lt: maxAttempts },
+      },
+      data: { failedAttempts: { increment: 1 } },
+    });
+    return count === 1;
+  }
+
+  verifyRegistration({
+    userId,
+    email,
+    tokenId,
+    replacementPasswordHash,
+  }: RegistrationVerification): Promise<boolean> {
+    return this.prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`voice-upload:${userId}`}))`;
+        const [owner] = await tx.$queryRaw<
+          { onboardingStatus: OnboardingStatus }[]
+        >`
+          SELECT "onboardingStatus" FROM users
+          WHERE id = ${userId} AND lower(email) = lower(${email})
+            AND "isEmailVerified" = false
+            AND "isSuspended" = false AND "isDeleted" = false
+          FOR UPDATE`;
+        if (!owner) return false;
+        const { count } = await tx.token.deleteMany({
+          where: {
+            id: tokenId,
+            userId,
+            type: TokenType.VERIFICATION,
+            expiresAt: { gt: new Date() },
+          },
+        });
+        if (count !== 1) return false;
+        await tx.user.update({
+          where: { id: userId },
+          data: {
+            isEmailVerified: true,
+            onboardingStatus: ONBOARDING_AFTER_RECLAIM[owner.onboardingStatus],
+            pinHash: null,
+            googleId: null,
+            appleId: null,
+            biometricsEnabled: false,
+            ...(replacementPasswordHash === null
+              ? {}
+              : {
+                  passwordHash: replacementPasswordHash,
+                  hasLocalPassword: false,
+                }),
+          },
+        });
+        await this.revokeRegistrantFootholds(tx, userId);
+        return true;
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
     );

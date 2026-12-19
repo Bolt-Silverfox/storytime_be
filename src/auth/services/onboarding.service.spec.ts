@@ -171,6 +171,71 @@ describe('OnboardingService', () => {
     });
   });
 
+  describe('registerV2', () => {
+    const dto = {
+      email: 'new@example.com',
+      password: 'Sup3rSecret#pw',
+      fullName: 'New Parent',
+    };
+
+    it('creates a marked account, sends the code and returns no tokens', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
+      passwordService.hashPassword.mockResolvedValue('hashed');
+      authRepository.createUser.mockResolvedValue(mockUser);
+
+      const result = await service.registerV2(dto);
+
+      expect(tokenService.createTokenPair).not.toHaveBeenCalled();
+      expect(authRepository.createUser).toHaveBeenCalledWith(
+        expect.objectContaining({
+          email: dto.email,
+          passwordHash: 'hashed',
+          verifyFirstRegisteredAt: expect.any(Date),
+        }),
+      );
+      expect(
+        emailVerificationService.sendEmailVerification,
+      ).toHaveBeenCalledWith(mockUser.email);
+      expect(result).toEqual({
+        user: expect.objectContaining({ email: mockUser.email }),
+        requiresEmailVerification: true,
+      });
+      expect(result).not.toHaveProperty('jwt');
+      expect(result).not.toHaveProperty('refreshToken');
+    });
+
+    it('refuses an email that is already registered in any case', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
+        ...mockUser,
+        email: 'NEW@example.com',
+      });
+
+      await expect(service.registerV2(dto)).rejects.toThrow(
+        ResourceAlreadyExistsException,
+      );
+      expect(authRepository.createUser).not.toHaveBeenCalled();
+    });
+
+    it('does not mark accounts created through v1 register', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue(null);
+      passwordService.hashPassword.mockResolvedValue('hashed');
+      authRepository.createUser.mockResolvedValue(mockUser);
+      tokenService.createTokenPair.mockResolvedValue({
+        jwt: 'j',
+        refreshToken: 'r',
+      });
+
+      const result = await service.register(dto);
+
+      expect(authRepository.createUser).toHaveBeenCalledWith(
+        expect.not.objectContaining({
+          verifyFirstRegisteredAt: expect.anything(),
+        }),
+      );
+      expect(result).toMatchObject({ jwt: 'j', refreshToken: 'r' });
+    });
+  });
+
   describe('completeProfile', () => {
     it('should complete profile successfully', async () => {
       authRepository.findUserByIdWithProfile.mockResolvedValue(mockUser);

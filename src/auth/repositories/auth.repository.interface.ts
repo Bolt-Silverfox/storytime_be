@@ -60,6 +60,13 @@ export type ProviderLinkAuthority = VerifiedEmailLink | { sessionId: string };
 
 export type AccountClaim = 'claimed' | 'already-verified' | 'email-moved';
 
+export interface RegistrationVerification {
+  userId: string;
+  email: string;
+  tokenId: string;
+  replacementPasswordHash: string | null;
+}
+
 export interface IAuthRepository {
   // User operations
   findUserByEmail(email: string): Promise<User | null>;
@@ -86,6 +93,7 @@ export interface IAuthRepository {
     googleId?: string | null;
     appleId?: string | null;
     isEmailVerified?: boolean;
+    verifyFirstRegisteredAt?: Date;
     profile?: { create: { country: string } };
   }): Promise<UserWithProfileAndAvatar>;
   updateUser(
@@ -134,6 +142,12 @@ export interface IAuthRepository {
     verifiedEmail: string,
     replacementPasswordHash: string,
   ): Promise<AccountClaim>;
+  reserveTokenAttempt(
+    tokenId: string,
+    now: Date,
+    maxAttempts: number,
+  ): Promise<boolean>;
+  verifyRegistration(input: RegistrationVerification): Promise<boolean>;
 
   // Session operations
   createSession(data: {
