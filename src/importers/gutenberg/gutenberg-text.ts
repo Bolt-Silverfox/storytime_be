@@ -32,8 +32,9 @@ export interface ProcessOptions {
 }
 
 const START =
-  /^[ \t]*\*{3}[ \t]*START OF (?:THE|THIS) PROJECT GUTENBERG EBOOK\b/i;
-const END = /^[ \t]*\*{3}[ \t]*END OF (?:THE|THIS) PROJECT GUTENBERG EBOOK\b/i;
+  /^[ \t]*\*{3}[ \t]*START OF (?:THE|THIS) PROJECT GUTENBERG EBOOK\b.*\*{3}[ \t]*$/i;
+const END =
+  /^[ \t]*\*{3}[ \t]*END OF (?:THE|THIS) PROJECT GUTENBERG EBOOK\b.*\*{3}[ \t]*$/i;
 
 const BOM = new RegExp('^\\ufeff');
 const INVISIBLE = new RegExp('[\\u00ad\\u200b-\\u200d\\u2060\\ufeff]', 'g');
@@ -139,14 +140,20 @@ const BOILERPLATE_START = new RegExp(
   'i',
 );
 
-const lineValue = (lines: string[], field: string): string | null => {
-  const re = new RegExp(`^${field}:[ \\t]*(.+)$`, 'i');
+const lineValues = (lines: string[], field: string): string[] => {
+  const label = `${field.toLowerCase()}:`;
+  const values: string[] = [];
   for (const l of lines) {
-    const m = re.exec(l);
-    if (m) return m[1].trim();
+    const t = l.trimStart();
+    if (t.slice(0, label.length).toLowerCase() !== label) continue;
+    const v = t.slice(label.length).trim();
+    if (v) values.push(v);
   }
-  return null;
+  return values;
 };
+
+const lineValue = (lines: string[], field: string): string | null =>
+  lineValues(lines, field)[0] ?? null;
 
 const COPYRIGHT_SIGNAL =
   /copyrighted\s+project\s+gutenberg|all\s+rights\s+reserved|^contributor:/i;
@@ -155,6 +162,7 @@ const NOT_COPYRIGHTED = /^(?:not\s+copyrighted|public\s+domain)\b/i;
 const TRANSLATION_CREDIT =
   /\b(?:translated|translation|revised|english\s+version)\b[\s\S]{0,100}?\bby\b/gi;
 const CREDIT_END = /^[ \t]*[.)\]]*[ \t]*(?:\n|$)/;
+const CREDIT_CONTINUED = /^[ \t]*[.)\]]*[ \t]*\n[ \t]*(?:and|&)(?:\s|$)/;
 
 function hasCopyrightSignal(head: string[], entry: AllowListEntry): boolean {
   const translator = entry.translator
@@ -172,7 +180,7 @@ function hasCopyrightSignal(head: string[], entry: AllowListEntry): boolean {
       pos + translator.length,
       pos + translator.length + 40,
     );
-    if (!CREDIT_END.test(tail)) return true;
+    if (!CREDIT_END.test(tail) || CREDIT_CONTINUED.test(tail)) return true;
   }
   return head.some((raw) => {
     const l = matchForm(raw).trim();
@@ -340,7 +348,10 @@ function stripIllustrations(p: string): {
     }
     let j = b + 1;
     while (j < p.length && p[j] === ' ') j++;
-    if (p.slice(j, j + 12).toLowerCase() === 'illustration') {
+    if (
+      p.slice(j, j + 12).toLowerCase() === 'illustration' &&
+      !/\p{L}/u.test(p.charAt(j + 12))
+    ) {
       out += p.slice(i, b);
       changed = true;
       let depth = 1;
@@ -455,12 +466,22 @@ export function processGutenbergText(
   if (hTranslator && !entry.translator) {
     return { ok: false, reason: 'unlisted-translator' };
   }
+  const translators = new Set(
+    lineValues(head, 'Translator').map((t) => matchForm(t).toLowerCase()),
+  );
+  if (translators.size > 1) {
+    return { ok: false, reason: 'unlisted-translator' };
+  }
   if (hTranslator && entry.translator) {
     const allowed = new Set([
       ...nameTokens(entry.translator.name),
       ...nameTokens(entry.expect.translator ?? ''),
     ]);
-    const named = nameTokens(hTranslator.replace(/\([^)]*\)/g, ' '));
+    const named = nameTokens(
+      hTranslator.replace(/\(([^)]*)\)/g, (_m, inner: string) =>
+        /\p{L}/u.test(inner) ? ` ${inner} ` : ' ',
+      ),
+    );
     if (!named.every((t) => allowed.has(t))) {
       return { ok: false, reason: 'unlisted-translator' };
     }

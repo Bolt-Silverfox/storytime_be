@@ -98,7 +98,7 @@ describe('processGutenbergText', () => {
     expect(r).toEqual({ ok: false, reason: 'residual-reference' });
   });
 
-  it('property: no Gutenberg string survives for any fixture or random injection', () => {
+  it('routes every injected source reference in a story paragraph to review', () => {
     const base = fx('90001-0.txt').toString('utf8');
     const injections = [
       'Project Gutenberg',
@@ -114,11 +114,11 @@ describe('processGutenbergText', () => {
         'CHAPTER II. THE LANTERN',
         `CHAPTER II. THE LANTERN\n\nA stray line: ${inj} appears here.\n`,
       );
-      const r = processGutenbergText(injected, entry());
-      if (!r.ok) continue;
-      expect(r.content).not.toMatch(GUTENBERG_REFERENCE);
-      expect(r.content).not.toMatch(/eBook\s*#?\s*\d/i);
-      expect(r.content).not.toMatch(/proofreading/i);
+      expect(injected).not.toBe(base);
+      expect(processGutenbergText(injected, entry())).toEqual({
+        ok: false,
+        reason: 'residual-reference',
+      });
     }
   });
 });
@@ -1487,4 +1487,84 @@ describe('processGutenbergText title page round 3', () => {
       AMBIGUOUS,
     );
   });
+});
+
+describe('processGutenbergText header and marker strictness', () => {
+  const listed = (extraHead: string) =>
+    processGutenbergText(
+      wrap(STORY, `Title: Lantern Fox\nAuthor: Ada Example\n${extraHead}`),
+      plain({ translator: { name: 'Bram Sample', deathYear: 1900 } }),
+    );
+
+  it('routes a second, different Translator field to review', () => {
+    expect(listed('Translator: Bram Sample\nTranslator: John Modern')).toEqual({
+      ok: false,
+      reason: 'unlisted-translator',
+    });
+  });
+
+  it('reads an indented Translator field', () => {
+    expect(listed('  Translator: John Modern')).toEqual({
+      ok: false,
+      reason: 'unlisted-translator',
+    });
+  });
+
+  it('checks a name inside parentheses in the Translator field', () => {
+    expect(listed('Translator: Bram Sample (and John Modern)')).toEqual({
+      ok: false,
+      reason: 'unlisted-translator',
+    });
+  });
+
+  it('still accepts life dates in parentheses after the listed translator', () => {
+    expect(listed('Translator: Bram Sample (1820-1900)')).toMatchObject({
+      ok: true,
+    });
+  });
+
+  it('routes a translation credit continued with "and" on the next line to review', () => {
+    expect(listed('Translated by Bram Sample\nand John Modern')).toEqual({
+      ok: false,
+      reason: 'copyright-signal',
+    });
+  });
+
+  it('does not end the body at an END marker line without its closing stars', () => {
+    const body = `${STORY}\n\n*** END OF THE PROJECT GUTENBERG EBOOK X\n\nThe fox slept.`;
+    expect(processGutenbergText(wrap(body), plain())).toEqual({
+      ok: false,
+      reason: 'residual-reference',
+    });
+  });
+
+  it('does not start the body at a START marker line without its closing stars', () => {
+    const text = `Title: Lantern Fox\nAuthor: Ada Example\n\n*** START OF THE PROJECT GUTENBERG EBOOK X\n\n${STORY}\n\n*** END OF THE PROJECT GUTENBERG EBOOK X ***\n`;
+    expect(processGutenbergText(text, plain())).toEqual({
+      ok: false,
+      reason: 'no-start-marker',
+    });
+  });
+
+  it('keeps bracketed prose that only starts with the word illustrations', () => {
+    const line =
+      'The fox wrote [illustrations are in the next room] in her journal.';
+    expect(processGutenbergText(wrap(`${STORY}\n\n${line}`), plain())).toEqual(
+      expect.objectContaining({ ok: true, content: `${STORY}\n\n${line}` }),
+    );
+  });
+
+  it('looks up a header field in linear time', () => {
+    const text = wrap(
+      STORY,
+      `Title:${' '.repeat(40_000)}Lantern\u2028Fox\nAuthor: Ada Example`,
+    );
+    const run = () => {
+      const before = process.cpuUsage();
+      processGutenbergText(text, plain());
+      const used = process.cpuUsage(before);
+      return (used.user + used.system) / 1000;
+    };
+    expect(Math.min(run(), run(), run())).toBeLessThan(200);
+  }, 60_000);
 });
