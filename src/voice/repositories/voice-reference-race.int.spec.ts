@@ -140,6 +140,85 @@ describeDb('voice references racing a voice delete (real Postgres)', () => {
       });
     }, writeReference);
 
+  const contendWithAReclaimRetiringTheVoice = async <T>(
+    contend: () => Promise<T>,
+  ): Promise<T> => {
+    let contender: Promise<T> | undefined;
+    await raw.$transaction(async (tx) => {
+      const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`
+        SELECT pg_backend_pid() AS pid FROM users WHERE id = ${userId} FOR UPDATE`;
+      const owned = { in: [voiceId] };
+      await tx.user.updateMany({
+        where: { id: userId, preferredVoiceId: owned },
+        data: { preferredVoiceId: null },
+      });
+      await tx.kid.updateMany({
+        where: { parentId: userId, preferredVoiceId: owned },
+        data: { preferredVoiceId: null },
+      });
+      await tx.userUsage.updateMany({
+        where: { userId, selectedSecondVoiceId: owned },
+        data: { selectedSecondVoiceId: null },
+      });
+      contender = contend();
+      await untilBlockedByOrSettled(pid, contender);
+      await tx.voice.updateMany({
+        where: { id: voiceId, isDeleted: false },
+        data: { isDeleted: true, deletedAt: new Date() },
+      });
+    });
+    return contender as Promise<T>;
+  };
+
+  describe('a voice write racing a reclaim that retires the voice', () => {
+    it("does not point the user's preference at the retired voice", async () => {
+      const user = await contendWithAReclaimRetiringTheVoice(() =>
+        users.updatePreferredVoiceWithInclude(userId, voiceId),
+      );
+
+      expect(user).toBeNull();
+      expect(await userPreference()).toBeNull();
+      expect(await isDeleted(voiceId)).toBe(true);
+    });
+
+    it("does not point a kid's preference at the retired voice", async () => {
+      const kid = contendWithAReclaimRetiringTheVoice(() =>
+        kids.update(kidId, { preferredVoiceId: voiceId }),
+      );
+
+      await expect(kid).rejects.toBeInstanceOf(NotFoundException);
+      expect(await kidPreference()).toBeNull();
+      expect(await isDeleted(voiceId)).toBe(true);
+    });
+
+    it('does not lock a free user to the retired voice', async () => {
+      const locked = await contendWithAReclaimRetiringTheVoice(() =>
+        usages.lockSecondVoiceIfNull(userId, voiceId),
+      );
+
+      expect(locked).toEqual({ count: 0 });
+      expect(await freeTierLock()).toBeNull();
+      expect(await isDeleted(voiceId)).toBe(true);
+    });
+
+    it('leaves the retirement to the reclaim when the owner deletes the voice they locked', async () => {
+      await raw.userUsage.update({
+        where: { userId },
+        data: { selectedSecondVoiceId: voiceId },
+      });
+
+      const deleted = await contendWithAReclaimRetiringTheVoice(() =>
+        voices.softDeleteOwnedIfUnreferenced(voiceId, userId, {
+          releaseOwnersFreeTierLock: true,
+        }),
+      );
+
+      expect(deleted).toBe(false);
+      expect(await freeTierLock()).toBeNull();
+      expect(await isDeleted(voiceId)).toBe(true);
+    });
+  });
+
   it("sets a live voice as the user's preferred voice", async () => {
     const user = await users.updatePreferredVoiceWithInclude(userId, voiceId);
 
