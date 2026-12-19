@@ -842,6 +842,72 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     },
   );
 
+  const voiceEverywhere = async (id: string) => {
+    const voice = await prisma.voice.create({
+      data: { userId: id, name: 'eve', type: 'uploaded', url: 'u' },
+    });
+    const kid = await prisma.kid.create({
+      data: { parentId: id, name: 'Kid', preferredVoiceId: voice.id },
+    });
+    await prisma.user.update({
+      where: { id },
+      data: { preferredVoiceId: voice.id },
+    });
+    await prisma.userUsage.create({
+      data: {
+        userId: id,
+        currentMonth: '2026-12',
+        selectedSecondVoiceId: voice.id,
+      },
+    });
+    return { voiceId: voice.id, kidId: kid.id };
+  };
+
+  it("retires the registrant's cloned voices and every choice of them when the owner takes over", async () => {
+    const email = nextEmail();
+    await register(email);
+    const { id } = await account(email);
+    const { voiceId, kidId } = await voiceEverywhere(id);
+
+    expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+    expect(
+      await prisma.voice.findUniqueOrThrow({ where: { id: voiceId } }),
+    ).toMatchObject({ isDeleted: true, deletedAt: expect.any(Date) });
+    expect((await account(email)).preferredVoiceId).toBeNull();
+    expect(
+      await prisma.kid.findUniqueOrThrow({ where: { id: kidId } }),
+    ).toMatchObject({ preferredVoiceId: null, isDeleted: false });
+    expect(
+      await prisma.userUsage.findUniqueOrThrow({ where: { userId: id } }),
+    ).toMatchObject({ selectedSecondVoiceId: null });
+  });
+
+  it('keeps the voices and voice choices of an already verified account', async () => {
+    const email = nextEmail();
+    await register(email);
+    const { id } = await prisma.user.update({
+      where: { email },
+      data: { isEmailVerified: true },
+    });
+    const { voiceId, kidId } = await voiceEverywhere(id);
+
+    expect((await googleSignIn(email, `g-${email}`)).status).toBe(200);
+
+    expect(
+      await prisma.voice.findUniqueOrThrow({ where: { id: voiceId } }),
+    ).toMatchObject({ isDeleted: false });
+    expect((await account(email)).preferredVoiceId).toBe(voiceId);
+    expect(
+      (await prisma.kid.findUniqueOrThrow({ where: { id: kidId } }))
+        .preferredVoiceId,
+    ).toBe(voiceId);
+    expect(
+      (await prisma.userUsage.findUniqueOrThrow({ where: { userId: id } }))
+        .selectedSecondVoiceId,
+    ).toBe(voiceId);
+  });
+
   it('neither links nor verifies the account when Google reports the email unverified', async () => {
     const email = nextEmail();
     const attacker = await register(email);

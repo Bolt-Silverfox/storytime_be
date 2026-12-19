@@ -331,6 +331,35 @@ export class PrismaAuthRepository implements IAuthRepository {
   ): Promise<void> {
     await tx.session.deleteMany({ where: { userId } });
     await tx.deviceToken.deleteMany({ where: { userId } });
+    await this.retireRegistrantVoices(tx, userId);
+  }
+
+  private async retireRegistrantVoices(
+    tx: Prisma.TransactionClient,
+    userId: string,
+  ): Promise<void> {
+    const voices = await tx.voice.findMany({
+      where: { userId, isDeleted: false },
+      select: { id: true },
+    });
+    if (voices.length === 0) return;
+    const owned = { in: voices.map(({ id }) => id) };
+    await tx.user.updateMany({
+      where: { id: userId, preferredVoiceId: owned },
+      data: { preferredVoiceId: null },
+    });
+    await tx.kid.updateMany({
+      where: { parentId: userId, preferredVoiceId: owned },
+      data: { preferredVoiceId: null },
+    });
+    await tx.userUsage.updateMany({
+      where: { userId, selectedSecondVoiceId: owned },
+      data: { selectedSecondVoiceId: null },
+    });
+    await tx.voice.updateMany({
+      where: { id: owned, isDeleted: false },
+      data: { isDeleted: true, deletedAt: new Date() },
+    });
   }
 
   // ==================== Session Operations ====================
