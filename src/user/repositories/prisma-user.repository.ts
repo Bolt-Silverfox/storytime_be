@@ -8,7 +8,9 @@ import {
   ActivityLog,
   SupportTicket,
 } from '@prisma/client';
+import { lockUserForLiveSession } from '@/prisma/live-session';
 import { PrismaService } from '@/prisma/prisma.service';
+import { retireAvatarIfUnreferenced } from '@/avatar/retire-avatar';
 import {
   IUserRepository,
   UserWithRelations,
@@ -18,7 +20,11 @@ import {
   UserWithAvatar,
   UserDataExport,
   USER_EXPORT_INCLUDE,
+  PinResetTokenIssue,
+  PinResetTokenRedemption,
 } from './user.repository.interface';
+
+const PIN_RESET_TOKEN_TYPE = 'pin_reset';
 
 @Injectable()
 export class PrismaUserRepository implements IUserRepository {
@@ -91,6 +97,26 @@ export class PrismaUserRepository implements IUserRepository {
       where: { id },
       data: data as Prisma.UserUpdateInput,
     });
+  }
+
+  async setPinUnderLiveSession(
+    userId: string,
+    sessionId: string,
+    pinHash: string,
+  ): Promise<void> {
+    await this.prisma.$transaction(
+      async (tx) => {
+        await lockUserForLiveSession(tx, userId, sessionId);
+        const { count } = await tx.user.updateMany({
+          where: { id: userId, isDeleted: false },
+          data: { pinHash, onboardingStatus: 'pin_setup' },
+        });
+        if (count === 0) {
+          throw new NotFoundException('User not found');
+        }
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 
   async updateActiveUserSimple(
@@ -214,45 +240,45 @@ export class PrismaUserRepository implements IUserRepository {
 
   async createAndAssignAvatar(
     userId: string,
+    sessionId: string,
     url: string,
     publicId: string,
-  ): Promise<UserWithAvatar> {
-    return this.prisma.$transaction(async (tx) => {
-      // Fetch current avatar so we can retire it after assigning the new one
-      const user = await tx.user.findUnique({
-        where: { id: userId, isDeleted: false },
-        select: { avatarId: true },
-      });
-
-      if (!user) {
-        throw new NotFoundException(`User ${userId} not found or deleted`);
-      }
-
-      const avatar = await tx.avatar.create({
-        data: {
-          url,
-          publicId,
-          name: `user_avatar_${userId}_${randomUUID()}`,
-          isSystemAvatar: false,
-        },
-      });
-
-      const updated = await tx.user.update({
-        where: { id: userId, isDeleted: false },
-        data: { avatarId: avatar.id },
-        include: { avatar: true },
-      });
-
-      // Delete the previous custom avatar if it exists and wasn't a system avatar.
-      // deleteMany is idempotent — safe if the record was already deleted concurrently.
-      if (user?.avatarId) {
-        await tx.avatar.deleteMany({
-          where: { id: user.avatarId, isSystemAvatar: false },
+  ): Promise<{ user: UserWithAvatar; retiredPublicId: string | null }> {
+    return this.prisma.$transaction(
+      async (tx) => {
+        await lockUserForLiveSession(tx, userId, sessionId);
+        const user = await tx.user.findUnique({
+          where: { id: userId, isDeleted: false },
+          select: { avatarId: true },
         });
-      }
 
-      return updated;
-    });
+        if (!user) {
+          throw new NotFoundException(`User ${userId} not found or deleted`);
+        }
+
+        const avatar = await tx.avatar.create({
+          data: {
+            url,
+            publicId,
+            name: `user_avatar_${userId}_${randomUUID()}`,
+            isSystemAvatar: false,
+          },
+        });
+
+        const updated = await tx.user.update({
+          where: { id: userId, isDeleted: false },
+          data: { avatarId: avatar.id },
+          include: { avatar: true },
+        });
+
+        const retiredPublicId = user.avatarId
+          ? await retireAvatarIfUnreferenced(tx, user.avatarId)
+          : null;
+
+        return { user: updated, retiredPublicId };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 
   // ==================== Session Operations ====================
@@ -298,6 +324,98 @@ export class PrismaUserRepository implements IUserRepository {
     await this.prisma.token.deleteMany({
       where: { userId, type },
     });
+  }
+
+  async issuePinResetToken(input: {
+    userId: string;
+    hashedToken: string;
+    expiresAt: Date;
+    maxFailedAttempts: number;
+  }): Promise<PinResetTokenIssue> {
+    return this.prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${input.userId} FOR UPDATE`;
+        const existing = await tx.token.findMany({
+          where: { userId: input.userId, type: PIN_RESET_TOKEN_TYPE },
+        });
+        const now = Date.now();
+        const failedAttempts = Math.max(
+          0,
+          ...existing
+            .filter((token) => token.expiresAt.getTime() > now)
+            .map((token) => token.failedAttempts),
+        );
+        if (failedAttempts >= input.maxFailedAttempts) {
+          return 'guess_budget_spent';
+        }
+
+        await tx.token.deleteMany({
+          where: { userId: input.userId, type: PIN_RESET_TOKEN_TYPE },
+        });
+        await tx.token.create({
+          data: {
+            userId: input.userId,
+            token: input.hashedToken,
+            expiresAt: input.expiresAt,
+            type: PIN_RESET_TOKEN_TYPE,
+            failedAttempts,
+          },
+        });
+        return 'issued';
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
+  }
+
+  async redeemPinResetToken(input: {
+    userId: string;
+    hashedToken: string;
+    maxFailedAttempts: number;
+    newPinHash?: string;
+  }): Promise<PinResetTokenRedemption> {
+    return this.prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${input.userId} FOR UPDATE`;
+        const tokens = await tx.token.findMany({
+          where: { userId: input.userId, type: PIN_RESET_TOKEN_TYPE },
+        });
+        const now = Date.now();
+        const presented = tokens.find(
+          (token) => token.token === input.hashedToken,
+        );
+
+        if (!presented) {
+          const liveIds = tokens
+            .filter((token) => token.expiresAt.getTime() > now)
+            .map((token) => token.id);
+          if (liveIds.length > 0) {
+            await tx.token.updateMany({
+              where: { id: { in: liveIds } },
+              data: { failedAttempts: { increment: 1 } },
+            });
+          }
+          return 'invalid';
+        }
+        if (presented.failedAttempts >= input.maxFailedAttempts) {
+          return 'invalid';
+        }
+        if (presented.expiresAt.getTime() <= now) {
+          await tx.token.delete({ where: { id: presented.id } });
+          return 'expired';
+        }
+        if (input.newPinHash === undefined) {
+          return 'valid';
+        }
+
+        await tx.user.update({
+          where: { id: input.userId, isDeleted: false },
+          data: { pinHash: input.newPinHash },
+        });
+        await tx.token.delete({ where: { id: presented.id } });
+        return 'pin_changed';
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 
   // ==================== Activity Log Operations ====================

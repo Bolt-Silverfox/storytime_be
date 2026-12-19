@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { AuthController } from './auth.controller';
+import { PasswordResetV2Controller } from './password-reset-v2.controller';
 import { AuthService } from './auth.service';
 import { JwtModule } from '@nestjs/jwt';
 import { ConfigModule, ConfigService } from '@nestjs/config';
@@ -35,7 +36,7 @@ import { AUTH_REPOSITORY, PrismaAuthRepository } from './repositories';
     // EventEmitterModule is global (configured in app.module.ts)
   ],
 
-  controllers: [AuthController],
+  controllers: [AuthController, PasswordResetV2Controller],
 
   providers: [
     AuthService,

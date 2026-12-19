@@ -39,6 +39,7 @@ describe('DeviceTokenService', () => {
       countActiveWebTokens: jest.fn(),
       createToken: jest.fn(),
       updateByToken: jest.fn(),
+      lockUserForLiveSession: jest.fn(),
       updateById: jest.fn(),
       updateManyTokens: jest.fn(),
       deleteStaleTokens: jest.fn(),
@@ -64,6 +65,28 @@ describe('DeviceTokenService', () => {
       deviceName: 'iPhone 15',
     };
 
+    it('checks the caller session under the user lock before any token write', async () => {
+      const order: string[] = [];
+      repository.lockUserForLiveSession.mockImplementation(() => {
+        order.push('lock');
+        return Promise.resolve();
+      });
+      repository.findUniqueByToken.mockResolvedValue(null);
+      repository.createToken.mockImplementation(() => {
+        order.push('create');
+        return Promise.resolve(mockDeviceToken);
+      });
+
+      await service.registerDeviceToken('user-1', 'session-1', dto);
+
+      expect(repository.lockUserForLiveSession).toHaveBeenCalledWith(
+        'user-1',
+        'session-1',
+        expect.anything(),
+      );
+      expect(order).toEqual(['lock', 'create']);
+    });
+
     it('should reactivate an existing token for the same user', async () => {
       const existingToken = { ...mockDeviceToken, isActive: false };
       const updatedToken = { ...mockDeviceToken, isActive: true };
@@ -71,13 +94,18 @@ describe('DeviceTokenService', () => {
       repository.findUniqueByToken.mockResolvedValue(existingToken);
       repository.updateByToken.mockResolvedValue(updatedToken);
 
-      const result = await service.registerDeviceToken('user-1', dto);
+      const result = await service.registerDeviceToken(
+        'user-1',
+        'session-1',
+        dto,
+      );
 
       expect(result.id).toBe('token-1');
       expect(result.isActive).toBe(true);
       expect(result.platform).toBe('ios');
       expect(repository.findUniqueByToken).toHaveBeenCalledWith(
         'device-token-abc',
+        expect.anything(),
       );
       expect(repository.updateByToken).toHaveBeenCalledWith(
         'device-token-abc',
@@ -86,6 +114,7 @@ describe('DeviceTokenService', () => {
           platform: 'ios',
           deviceName: 'iPhone 15',
         }),
+        expect.anything(),
       );
     });
 
@@ -96,7 +125,11 @@ describe('DeviceTokenService', () => {
       repository.findUniqueByToken.mockResolvedValue(existingToken);
       repository.updateByToken.mockResolvedValue(reassignedToken);
 
-      const result = await service.registerDeviceToken('user-1', dto);
+      const result = await service.registerDeviceToken(
+        'user-1',
+        'session-1',
+        dto,
+      );
 
       expect(result.id).toBe('token-1');
       expect(repository.updateByToken).toHaveBeenCalledWith(
@@ -106,6 +139,7 @@ describe('DeviceTokenService', () => {
           platform: 'ios',
           isActive: true,
         }),
+        expect.anything(),
       );
     });
 
@@ -122,7 +156,11 @@ describe('DeviceTokenService', () => {
         deviceName: 'iPhone 15',
       };
 
-      const result = await service.registerDeviceToken('user-1', newDto);
+      const result = await service.registerDeviceToken(
+        'user-1',
+        'session-1',
+        newDto,
+      );
 
       expect(result.id).toBe('token-1');
       expect(repository.executeTransaction).toHaveBeenCalled();
@@ -167,7 +205,7 @@ describe('DeviceTokenService', () => {
         platform: 'ios',
       };
 
-      await service.registerDeviceToken('user-1', noNameDto);
+      await service.registerDeviceToken('user-1', 'session-1', noNameDto);
 
       expect(repository.updateManyTokens).not.toHaveBeenCalled();
       expect(repository.createToken).toHaveBeenCalledWith(
@@ -194,11 +232,12 @@ describe('DeviceTokenService', () => {
         platform: 'ios',
       };
 
-      await service.registerDeviceToken('user-1', noNameDto);
+      await service.registerDeviceToken('user-1', 'session-1', noNameDto);
 
       expect(repository.updateByToken).toHaveBeenCalledWith(
         'device-token-abc',
         expect.not.objectContaining({ deviceName: expect.anything() }),
+        expect.anything(),
       );
     });
   });

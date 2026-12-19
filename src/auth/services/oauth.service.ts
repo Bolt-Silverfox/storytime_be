@@ -14,12 +14,19 @@ import { UserDto } from '../dto/auth.dto';
 import appleSigninAuth from 'apple-signin-auth';
 import * as crypto from 'crypto';
 import { ConfigService } from '@nestjs/config';
-import { Role } from '@prisma/client';
+import { Prisma, Role, User } from '@prisma/client';
 import {
   AUTH_REPOSITORY,
+  EmailAlreadyRegisteredError,
   IAuthRepository,
   UserWithProfileAndAvatar,
+  VerifiedEmailLink,
 } from '../repositories';
+import { errorKind } from '@/shared/utils/error-kind';
+
+const isUniqueViolation = (error: unknown) =>
+  error instanceof Prisma.PrismaClientKnownRequestError &&
+  error.code === 'P2002';
 
 interface OAuthPayload {
   googleId?: string;
@@ -73,7 +80,9 @@ export class OAuthService {
         audience: validAudiences,
       });
     } catch (err) {
-      this.logger.error('Google id_token verification failed', err);
+      this.logger.error(
+        `Google id_token verification failed (${errorKind(err)})`,
+      );
       this.logger.debug(
         `Expected audiences: ${JSON.stringify(validAudiences)}`,
       );
@@ -147,60 +156,160 @@ export class OAuthService {
         name,
       });
     } catch (err) {
-      this.logger.error('Apple id_token verification failed', err);
+      this.logger.error(
+        `Apple id_token verification failed (${errorKind(err)})`,
+      );
       throw new UnauthorizedException('Invalid Apple id_token');
+    }
+  }
+
+  private findUserByProviderSubject(
+    googleId: string | undefined,
+    appleId: string | undefined,
+  ): Promise<UserWithProfileAndAvatar | null> {
+    if (googleId) return this.authRepository.findUserByGoogleId(googleId);
+    if (appleId) return this.authRepository.findUserByAppleId(appleId);
+    return Promise.resolve(null);
+  }
+
+  private async linkVerifiedProvider(
+    existing: Pick<User, 'id' | 'googleId' | 'appleId' | 'isEmailVerified'>,
+    verifiedEmail: string,
+    googleId: string | undefined,
+    appleId: string | undefined,
+  ): Promise<UserWithProfileAndAvatar | null> {
+    const linkAs = async (): Promise<VerifiedEmailLink> =>
+      existing.isEmailVerified
+        ? { verifiedEmail }
+        : {
+            verifiedEmail,
+            replacementPasswordHash: await this.unguessablePasswordHash(),
+          };
+    const linked =
+      googleId && existing.googleId === null
+        ? await this.linkUnlessTaken(async () =>
+            this.authRepository.linkGoogleAccountIfUnset(
+              existing.id,
+              googleId,
+              await linkAs(),
+            ),
+          )
+        : !googleId && appleId && existing.appleId === null
+          ? await this.linkUnlessTaken(async () =>
+              this.authRepository.linkAppleAccountIfUnset(
+                existing.id,
+                appleId,
+                await linkAs(),
+              ),
+            )
+          : false;
+    if (linked) return this.authRepository.findUserByIdWithProfile(existing.id);
+    const holder = await this.findUserByProviderSubject(googleId, appleId);
+    return holder?.id === existing.id ? holder : null;
+  }
+
+  private unguessablePasswordHash(): Promise<string> {
+    return this.passwordService.hashPassword(
+      crypto.randomBytes(16).toString('hex'),
+    );
+  }
+
+  private async linkUnlessTaken(
+    link: () => Promise<{ count: number }>,
+  ): Promise<boolean> {
+    try {
+      return (await link()).count === 1;
+    } catch (error) {
+      if (isUniqueViolation(error)) return false;
+      throw error;
     }
   }
 
   // ==================== INTERNAL: Unified OAuth upsert logic ====================
 
   private async upsertOrReturnUserFromOAuthPayload(payload: OAuthPayload) {
-    const { googleId, appleId, email, picture, name, emailVerified } = payload;
+    const { googleId, appleId, picture, name, emailVerified } = payload;
+    const sentEmail = payload.email?.trim();
+    const email = sentEmail?.toLowerCase();
 
     let user: UserWithProfileAndAvatar | null = null;
 
     // 1. Try find by googleId or appleId
-    if (googleId) {
-      user = await this.authRepository.findUserByGoogleId(googleId);
-    } else if (appleId) {
-      user = await this.authRepository.findUserByAppleId(appleId);
+    user = await this.findUserByProviderSubject(googleId, appleId);
+
+    if (!user && !sentEmail) {
+      throw new BadRequestException('An email address is required to sign in');
     }
 
     // 2. Try find by email
     if (!user) {
-      const existing = await this.authRepository.findUserByEmail(email);
+      const existing =
+        await this.authRepository.findUserByEmailIgnoringCase(sentEmail);
 
       if (existing) {
-        user = await this.authRepository.updateUserWithRelations(existing.id, {
-          isEmailVerified: emailVerified ? true : existing.isEmailVerified,
-          googleId: googleId || existing.googleId,
-          appleId: appleId || existing.appleId,
-        });
+        user =
+          emailVerified === true
+            ? await this.linkVerifiedProvider(
+                existing,
+                sentEmail,
+                googleId,
+                appleId,
+              )
+            : null;
+        if (!user) {
+          throw new UnauthorizedException(
+            'Sign in with your password to link this provider',
+          );
+        }
       }
     }
 
     // 3. Create new user
     if (!user) {
-      const randomPassword = crypto.randomBytes(16).toString('hex');
-      const hashedPassword =
-        await this.passwordService.hashPassword(randomPassword);
+      if (emailVerified !== true) {
+        throw new BadRequestException(
+          'Your email is not verified with the sign-in provider. Verify it there or choose another sign-in method.',
+        );
+      }
+      const hashedPassword = await this.unguessablePasswordHash();
 
-      user = await this.authRepository.createUser({
-        name: name || email || 'User',
-        email,
-        passwordHash: hashedPassword,
-        isEmailVerified: emailVerified === true,
-        googleId: googleId || null,
-        appleId: appleId || null,
-        role: Role.parent,
-        profile: {
-          create: {
-            country: 'NG',
+      try {
+        user = await this.authRepository.createUser({
+          name: name || email || 'User',
+          email,
+          passwordHash: hashedPassword,
+          isEmailVerified: true,
+          googleId: googleId || null,
+          appleId: appleId || null,
+          role: Role.parent,
+          profile: {
+            create: {
+              country: 'NG',
+            },
           },
-        },
-      });
+        });
+      } catch (error) {
+        if (
+          !isUniqueViolation(error) &&
+          !(error instanceof EmailAlreadyRegisteredError)
+        ) {
+          throw error;
+        }
+        user = await this.findUserByProviderSubject(googleId, appleId);
+        if (!user) {
+          throw new UnauthorizedException(
+            'Sign in with your password to link this provider',
+          );
+        }
+      }
 
       // side-effects are handled by event listeners
+    }
+
+    if (!user.isEmailVerified) {
+      throw new BadRequestException(
+        'Email not verified. Please check your inbox.',
+      );
     }
 
     // 4. Handle avatar from OAuth picture
@@ -208,11 +317,18 @@ export class OAuthService {
       let avatar = await this.authRepository.findAvatarByUrl(picture);
 
       if (!avatar) {
-        avatar = await this.authRepository.createAvatar({
-          url: picture,
-          name: `oauth_${googleId || appleId || user.id}`,
-          isSystemAvatar: false,
-        });
+        const avatarName = `oauth_${googleId || appleId || user.id}`;
+        try {
+          avatar = await this.authRepository.createAvatar({
+            url: picture,
+            name: avatarName,
+            isSystemAvatar: false,
+          });
+        } catch (error) {
+          if (!isUniqueViolation(error)) throw error;
+          avatar = await this.authRepository.findAvatarByName(avatarName);
+          if (!avatar) throw error;
+        }
       }
 
       if (user.avatarId !== avatar.id) {
@@ -220,13 +336,6 @@ export class OAuthService {
           avatarId: avatar.id,
         });
       }
-    }
-
-    // 5. Must be verified
-    if (!user.isEmailVerified) {
-      throw new BadRequestException(
-        'Email not verified. Please check your inbox.',
-      );
     }
 
     // 6. Build response

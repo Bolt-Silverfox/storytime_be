@@ -114,6 +114,7 @@ model User {
   userStoryProgress       UserStoryProgress[]
   questionAnswers         QuestionAnswer[]
   voices                  Voice[]
+  uploads                 UserUpload[]
   preferredVoiceId        String?
   preferredVoice          Voice?                   @relation("PreferredVoice", fields: [preferredVoiceId], references: [id])
   Reward                  Reward[]
@@ -255,6 +256,7 @@ model Token {
   type      String
   expiresAt DateTime
   createdAt DateTime  @default(now())
+  failedAttempts Int  @default(0)
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   // SOFT DELETE FIELDS
   isDeleted Boolean   @default(false)
@@ -766,6 +768,7 @@ model Voice {
   name              String
   type              String
   url               String?
+  publicId          String?
   elevenLabsVoiceId String?
   voiceAvatar       String?
   createdAt         DateTime  @default(now())
@@ -1425,4 +1428,18 @@ model SourceFetchLease {
 
   @@id([sourceName, sourceId])
   @@map("source_fetch_lease")
+}
+
+model UserUpload {
+  id           String   @id @default(uuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  publicId     String?  @unique
+  resourceType String?
+  bytes        Int
+  pending      Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  @@index([userId])
+  @@map("user_uploads")
 }
