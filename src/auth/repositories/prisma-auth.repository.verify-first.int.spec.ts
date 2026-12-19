@@ -47,13 +47,14 @@ describeDb(
     const verify = (
       user: { id: string; email: string },
       tokenId: string,
-      replacementPasswordHash: string | null = null,
+      provenPasswordHash: string | null = 'registrant-hash',
     ) =>
       repo.verifyRegistration({
         userId: user.id,
         email: user.email,
         tokenId,
-        replacementPasswordHash,
+        replacementPasswordHash: 'replacement-hash',
+        provenPasswordHash,
       });
 
     afterAll(async () => {
@@ -138,11 +139,24 @@ describeDb(
         ).toBe(0);
       });
 
-      it('replaces the password when given a replacement', async () => {
+      it('replaces the password when the verifier did not prove it', async () => {
         const user = await registrant();
         const code = await codeFor(user.id);
 
-        expect(await verify(user, code.id, 'replacement-hash')).toBe(true);
+        expect(await verify(user, code.id, null)).toBe(true);
+        expect(
+          await prisma.user.findUniqueOrThrow({ where: { id: user.id } }),
+        ).toMatchObject({
+          passwordHash: 'replacement-hash',
+          hasLocalPassword: false,
+        });
+      });
+
+      it('replaces the password when it changed after the verifier proved it', async () => {
+        const user = await registrant();
+        const code = await codeFor(user.id);
+
+        expect(await verify(user, code.id, 'an-earlier-hash')).toBe(true);
         expect(
           await prisma.user.findUniqueOrThrow({ where: { id: user.id } }),
         ).toMatchObject({
@@ -173,7 +187,7 @@ describeDb(
           const user = await registrant(state);
           const code = await codeFor(user.id);
 
-          expect(await verify(user, code.id, 'replacement-hash')).toBe(false);
+          expect(await verify(user, code.id, null)).toBe(false);
           expect(await prisma.token.count({ where: { id: code.id } })).toBe(1);
           expect(
             await prisma.user.findUniqueOrThrow({ where: { id: user.id } }),

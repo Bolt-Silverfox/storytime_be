@@ -69,6 +69,10 @@ export class RegisterV2Controller {
   @ApiResponse({ status: 200, type: VerifyEmailV2ResponseDto })
   @ApiResponse({ status: 400, description: 'Invalid or expired code' })
   async verifyEmail(@Body() body: VerifyEmailV2Dto) {
-    return this.verifyFirstService.verifyEmail(body.email, body.token);
+    return this.verifyFirstService.verifyEmail(
+      body.email,
+      body.token,
+      body.password,
+    );
   }
 }

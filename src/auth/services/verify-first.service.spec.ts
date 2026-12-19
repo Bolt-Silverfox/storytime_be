@@ -13,6 +13,7 @@ import {
 
 const EMAIL = 'owner@example.com';
 const CODE = '123456';
+const PASSWORD = 'Sup3rSecret#pw';
 const sha256 = (value: string) =>
   crypto.createHash('sha256').update(value).digest('hex');
 
@@ -24,6 +25,7 @@ const account = (overrides: Record<string, unknown> = {}) => ({
   isEmailVerified: false,
   isSuspended: false,
   isDeleted: false,
+  passwordHash: 'registrant-hash',
   verifyFirstRegisteredAt: new Date(),
   ...overrides,
 });
@@ -54,6 +56,9 @@ const build = () => {
   };
   const passwordService = {
     hashPassword: jest.fn().mockResolvedValue('random-hash'),
+    verifyPassword: jest.fn((plain: string, hash: string) =>
+      Promise.resolve(plain === PASSWORD && hash === 'registrant-hash'),
+    ),
   };
   const events = new EventEmitter2();
   const emitted = jest.spyOn(events, 'emit');
@@ -77,10 +82,10 @@ const expectGeneric = async (outcome: Promise<unknown>) => {
 };
 
 describe('VerifyFirstService.verifyEmail', () => {
-  it('verifies a v2 account, keeps its password and opens exactly one session bound to the email', async () => {
+  it('verifies a v2 account, keeps the password its verifier proved and opens exactly one session bound to the email', async () => {
     const { repo, tokenService, emitted, service } = build();
 
-    const result = await service.verifyEmail(EMAIL, CODE);
+    const result = await service.verifyEmail(EMAIL, CODE, PASSWORD);
 
     expect(repo.reserveTokenAttempt).toHaveBeenCalledWith(
       'token-1',
@@ -91,7 +96,8 @@ describe('VerifyFirstService.verifyEmail', () => {
       userId: 'user-1',
       email: EMAIL,
       tokenId: 'token-1',
-      replacementPasswordHash: null,
+      replacementPasswordHash: 'random-hash',
+      provenPasswordHash: 'registrant-hash',
     });
     expect(tokenService.createTokenPairForVerifiedEmail).toHaveBeenCalledTimes(
       1,
@@ -112,16 +118,25 @@ describe('VerifyFirstService.verifyEmail', () => {
     );
   });
 
-  it('replaces the password of an account that was not registered through v2', async () => {
-    const { repo, service } = build();
-    repo.findUserByEmailIgnoringCase.mockResolvedValue(
+  it.each([
+    ['no password is given', account(), undefined],
+    ['the password is wrong', account(), 'not-the-password'],
+    [
+      'the account was not registered through v2',
       account({ verifyFirstRegisteredAt: null }),
-    );
+      PASSWORD,
+    ],
+  ])('replaces the password when %s', async (_label, user, password) => {
+    const { repo, service } = build();
+    repo.findUserByEmailIgnoringCase.mockResolvedValue(user);
 
-    await service.verifyEmail(EMAIL, CODE);
+    await service.verifyEmail(EMAIL, CODE, password);
 
     expect(repo.verifyRegistration).toHaveBeenCalledWith(
-      expect.objectContaining({ replacementPasswordHash: 'random-hash' }),
+      expect.objectContaining({
+        replacementPasswordHash: 'random-hash',
+        provenPasswordHash: null,
+      }),
     );
   });
 

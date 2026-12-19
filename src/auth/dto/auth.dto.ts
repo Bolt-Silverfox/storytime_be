@@ -1,5 +1,5 @@
 import { Optional } from '@nestjs/common';
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsEmail,
   IsNotEmpty,
@@ -333,6 +333,15 @@ export class VerifyEmailV2Dto {
   @IsNotEmpty()
   @MaxLength(64)
   token: string;
+
+  @ApiPropertyOptional({
+    description:
+      'The password chosen at registration. Without it the account keeps no password and signs in by email.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  password?: string;
 }
 
 export class VerifyEmailV2ResponseDto extends LoginResponseDto {

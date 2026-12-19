@@ -114,7 +114,11 @@ describe('API v2 register and verify-email', () => {
     it('serves v2 verify-email bound to the email and returns the login shape', async () => {
       const res = await request(ctx.app.getHttpServer())
         .post('/api/v2/auth/verify-email')
-        .send({ email: 'New@Example.com ', token: '123456' })
+        .send({
+          email: 'New@Example.com ',
+          token: '123456',
+          password: registerBody.password,
+        })
         .expect(200);
       expect(res.body).toEqual({
         message: 'Email verified successfully',
@@ -125,6 +129,7 @@ describe('API v2 register and verify-email', () => {
       expect(ctx.verifyFirst.verifyEmail).toHaveBeenCalledWith(
         'new@example.com',
         '123456',
+        registerBody.password,
       );
     });
 
@@ -228,8 +233,8 @@ describe('API v2 register and verify-email', () => {
       await app.close();
     });
 
-    it('limits v2 verify-email per email', async () => {
-      const { app } = await makeApp(enabled, true);
+    it('limits v2 verify-email per email without the global IP guard', async () => {
+      const { app } = await makeApp(enabled, false);
       const statuses: number[] = [];
       for (let i = 0; i < 6; i++) {
         const res = await request(app.getHttpServer())

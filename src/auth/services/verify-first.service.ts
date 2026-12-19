@@ -24,6 +24,7 @@ export class VerifyFirstService {
   async verifyEmail(
     email: string,
     code: string,
+    password?: string,
   ): Promise<VerifyEmailV2ResponseDto> {
     const user = await this.authRepository.findUserByEmailIgnoringCase(email);
     if (!user || user.isEmailVerified || user.isSuspended || user.isDeleted) {
@@ -49,12 +50,12 @@ export class VerifyFirstService {
       userId: user.id,
       email,
       tokenId: stored.id,
-      replacementPasswordHash:
-        user.verifyFirstRegisteredAt === null
-          ? await this.passwordService.hashPassword(
-              crypto.randomBytes(16).toString('hex'),
-            )
-          : null,
+      replacementPasswordHash: await this.passwordService.hashPassword(
+        crypto.randomBytes(16).toString('hex'),
+      ),
+      provenPasswordHash: (await this.registrantProvedPassword(user, password))
+        ? user.passwordHash
+        : null,
     });
     if (!verified) throw this.invalid();
 
@@ -80,6 +81,16 @@ export class VerifyFirstService {
       jwt: tokens.jwt,
       refreshToken: tokens.refreshToken,
     };
+  }
+
+  private async registrantProvedPassword(
+    user: { verifyFirstRegisteredAt: Date | null; passwordHash: string },
+    password: string | undefined,
+  ): Promise<boolean> {
+    if (user.verifyFirstRegisteredAt === null || password === undefined) {
+      return false;
+    }
+    return this.passwordService.verifyPassword(password, user.passwordHash);
   }
 
   private matches(code: string, storedHash: string): boolean {

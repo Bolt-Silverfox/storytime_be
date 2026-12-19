@@ -64,7 +64,8 @@ export interface RegistrationVerification {
   userId: string;
   email: string;
   tokenId: string;
-  replacementPasswordHash: string | null;
+  replacementPasswordHash: string;
+  provenPasswordHash: string | null;
 }
 
 export interface IAuthRepository {

@@ -394,14 +394,15 @@ export class PrismaAuthRepository implements IAuthRepository {
     email,
     tokenId,
     replacementPasswordHash,
+    provenPasswordHash,
   }: RegistrationVerification): Promise<boolean> {
     return this.prisma.$transaction(
       async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`voice-upload:${userId}`}))`;
         const [owner] = await tx.$queryRaw<
-          { onboardingStatus: OnboardingStatus }[]
+          { onboardingStatus: OnboardingStatus; passwordHash: string }[]
         >`
-          SELECT "onboardingStatus" FROM users
+          SELECT "onboardingStatus", "passwordHash" FROM users
           WHERE id = ${userId} AND lower(email) = lower(${email})
             AND "isEmailVerified" = false
             AND "isSuspended" = false AND "isDeleted" = false
@@ -425,7 +426,7 @@ export class PrismaAuthRepository implements IAuthRepository {
             googleId: null,
             appleId: null,
             biometricsEnabled: false,
-            ...(replacementPasswordHash === null
+            ...(owner.passwordHash === provenPasswordHash
               ? {}
               : {
                   passwordHash: replacementPasswordHash,
