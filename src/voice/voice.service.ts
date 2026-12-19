@@ -57,8 +57,9 @@ export class VoiceService {
   setPreferredVoice(
     userId: string,
     dto: SetPreferredVoiceDto,
+    sessionId: string,
   ): Promise<VoiceResponseDto> {
-    return this.preference.setPreferredVoice(userId, dto);
+    return this.preference.setPreferredVoice(userId, dto, sessionId);
   }
 
   assertSelectableVoice(userId: string, voiceId: string): Promise<void> {

@@ -6,6 +6,8 @@ import { PrismaDeviceTokenRepository } from '@/notification/repositories/prisma-
 import { DeviceTokenService } from '@/notification/services/device-token.service';
 import { PrismaUserRepository } from '@/user/repositories/prisma-user.repository';
 import { PrismaVoiceRepository } from '@/voice/repositories/prisma-voice.repository';
+import { PrismaVoiceUserRepository } from '@/voice/repositories/prisma-user.repository';
+import { PrismaUserUsageRepository } from '@/voice/repositories/prisma-user-usage.repository';
 import {
   createLockObserver,
   untilBlockedByOrSettled,
@@ -24,6 +26,8 @@ describeDb(
     let users: PrismaUserRepository;
     let voices: PrismaVoiceRepository;
     let devices: DeviceTokenService;
+    let voiceUsers: PrismaVoiceUserRepository;
+    let usages: PrismaUserUsageRepository;
 
     beforeAll(() => {
       repeatableRead = clientWithConnections(
@@ -36,6 +40,8 @@ describeDb(
       users = new PrismaUserRepository(prisma);
       voices = new PrismaVoiceRepository(prisma);
       devices = new DeviceTokenService(new PrismaDeviceTokenRepository(prisma));
+      voiceUsers = new PrismaVoiceUserRepository(prisma);
+      usages = new PrismaUserUsageRepository(prisma);
     });
 
     const tag = `rrlive_${Date.now()}`;
@@ -116,7 +122,54 @@ describeDb(
     const userRow = (userId: string) =>
       raw.user.findUniqueOrThrow({ where: { id: userId } });
 
+    const ownVoice = async (userId: string) =>
+      (
+        await raw.voice.findFirstOrThrow({
+          where: { userId },
+          select: { id: true },
+        })
+      ).id;
+    const createOwnVoice = async (userId: string) => {
+      await raw.voice.create({
+        data: { userId, name: 'Dad', type: 'uploaded', url: 'https://cdn/v' },
+      });
+    };
+
     const writers: [string, Writer][] = [
+      [
+        'setting the preferred voice',
+        {
+          prepare: createOwnVoice,
+          write: async (caller) =>
+            voiceUsers.updatePreferredVoiceWithInclude(
+              caller.userId,
+              await ownVoice(caller.userId),
+              caller.sessionId,
+            ),
+          written: async (userId) =>
+            (await userRow(userId)).preferredVoiceId !== null,
+        },
+      ],
+      [
+        'locking the free-tier voice',
+        {
+          prepare: async (userId) => {
+            await createOwnVoice(userId);
+            await raw.userUsage.create({
+              data: { userId, currentMonth: '2026-12' },
+            });
+          },
+          write: async (caller) =>
+            usages.lockSecondVoiceIfNull(
+              caller.userId,
+              await ownVoice(caller.userId),
+              caller.sessionId,
+            ),
+          written: async (userId) =>
+            (await raw.userUsage.findUniqueOrThrow({ where: { userId } }))
+              .selectedSecondVoiceId !== null,
+        },
+      ],
       [
         "replacing the user's avatar",
         {

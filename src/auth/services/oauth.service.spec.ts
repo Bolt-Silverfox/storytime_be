@@ -20,6 +20,7 @@ import { NotificationPreferenceService } from '@/notification/services/notificat
 import { OAuth2Client } from 'google-auth-library';
 import { ConfigService } from '@nestjs/config';
 import { Prisma, Role } from '@prisma/client';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
 
 // Mock google-auth-library
 jest.mock('google-auth-library', () => ({
@@ -46,6 +47,7 @@ describe('OAuthService', () => {
   let tokenService: jest.Mocked<TokenService>;
   let passwordService: { hashPassword: jest.Mock };
   let googleClient: { verifyIdToken: jest.Mock };
+  let cache: { del: jest.Mock };
 
   const mockUser: UserWithProfileAndAvatar = {
     ...makeUser({
@@ -101,9 +103,12 @@ describe('OAuthService', () => {
       }),
     };
 
+    cache = { del: jest.fn().mockResolvedValue(true) };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         OAuthService,
+        { provide: CACHE_MANAGER, useValue: cache },
         { provide: AUTH_REPOSITORY, useValue: mockAuthRepository },
         { provide: TokenService, useValue: mockTokenService },
         { provide: PasswordService, useValue: mockPasswordService },
@@ -396,6 +401,73 @@ describe('OAuthService', () => {
         expect(tokenService.createTokenPair).toHaveBeenCalled();
       },
     );
+
+    it.each(['google', 'apple'] as const)(
+      'drops the cached kid list after a %s link reclaims an unverified account',
+      async (provider) => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
+          ...unlinkedUser,
+          isEmailVerified: false,
+        });
+
+        await verifiedProviderLogin(provider);
+
+        expect(cache.del).toHaveBeenCalledWith(`user:${unlinkedUser.id}:kids`);
+        const linked =
+          provider === 'google'
+            ? authRepository.linkGoogleAccountIfUnset
+            : authRepository.linkAppleAccountIfUnset;
+        expect(cache.del.mock.invocationCallOrder[0]).toBeGreaterThan(
+          linked.mock.invocationCallOrder[0],
+        );
+      },
+    );
+
+    it.each(['google', 'apple'] as const)(
+      'keeps the cached kid list when %s links a verified account',
+      async (provider) => {
+        authRepository.findUserByEmailIgnoringCase.mockResolvedValue(
+          unlinkedUser,
+        );
+
+        await verifiedProviderLogin(provider);
+
+        expect(cache.del).not.toHaveBeenCalled();
+      },
+    );
+
+    it('keeps the cached kid list when the reclaim link is refused', async () => {
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
+        ...unlinkedUser,
+        isEmailVerified: false,
+      });
+      authRepository.linkGoogleAccountIfUnset.mockResolvedValue({ count: 0 });
+
+      await expect(verifiedProviderLogin('google')).rejects.toEqual(
+        linkRefused,
+      );
+
+      expect(cache.del).not.toHaveBeenCalled();
+    });
+
+    it('still signs the owner in and logs when the kid list cannot be dropped', async () => {
+      const logged = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      authRepository.findUserByEmailIgnoringCase.mockResolvedValue({
+        ...unlinkedUser,
+        isEmailVerified: false,
+      });
+      cache.del.mockRejectedValue(new Error('redis down'));
+
+      await verifiedProviderLogin('google');
+
+      expect(tokenService.createTokenPair).toHaveBeenCalled();
+      expect(renderLogCalls(logged.mock.calls)).toContain(
+        `Could not drop the cached kid list of reclaimed account ${unlinkedUser.id}: redis down`,
+      );
+      logged.mockRestore();
+    });
 
     it.each(['google', 'apple'] as const)(
       'issues no session and makes no other write when the %s link write fails',

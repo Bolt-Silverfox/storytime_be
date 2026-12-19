@@ -515,10 +515,13 @@ describe('VoiceController', () => {
       expect(mockVoiceQuotaService.lockFreeUserVoice).toHaveBeenCalledWith(
         'user-1',
         'voice-1',
+        'session-1',
       );
-      expect(service.setPreferredVoice).toHaveBeenCalledWith('user-1', {
-        voiceId: 'voice-1',
-      });
+      expect(service.setPreferredVoice).toHaveBeenCalledWith(
+        'user-1',
+        { voiceId: 'voice-1' },
+        'session-1',
+      );
     });
   });
 });

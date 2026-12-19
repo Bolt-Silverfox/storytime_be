@@ -13,6 +13,7 @@ export class PrismaVoiceUserRepository implements IVoiceUserRepository {
   async updatePreferredVoiceWithInclude(
     userId: string,
     voiceId: string,
+    sessionId: string,
   ): Promise<UserWithPreferredVoice | null> {
     return this.prisma.$transaction(async (tx) => {
       await lockOwningUser(tx, userId);

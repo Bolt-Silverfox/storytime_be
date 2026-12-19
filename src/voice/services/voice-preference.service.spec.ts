@@ -32,14 +32,17 @@ describe('VoicePreferenceService.setPreferredVoice', () => {
       preferredVoice: voice,
     });
 
-    const result = await service.setPreferredVoice('user-1', {
-      voiceId: 'voice-1',
-    });
+    const result = await service.setPreferredVoice(
+      'user-1',
+      { voiceId: 'voice-1' },
+      'session-1',
+    );
 
     expect(result.id).toBe('voice-1');
     expect(userRepository.updatePreferredVoiceWithInclude).toHaveBeenCalledWith(
       'user-1',
       'voice-1',
+      'session-1',
     );
   });
 
@@ -51,7 +54,7 @@ describe('VoicePreferenceService.setPreferredVoice', () => {
     userRepository.updatePreferredVoiceWithInclude.mockClear();
 
     await expect(
-      service.setPreferredVoice('user-1', { voiceId: 'voice-1' }),
+      service.setPreferredVoice('user-1', { voiceId: 'voice-1' }, 'session-1'),
     ).rejects.toBeInstanceOf(NotFoundException);
     expect(
       userRepository.updatePreferredVoiceWithInclude,
@@ -66,9 +69,11 @@ describe('VoicePreferenceService.setPreferredVoice', () => {
       preferredVoice: system,
     });
 
-    const result = await service.setPreferredVoice('user-1', {
-      voiceId: 'voice-1',
-    });
+    const result = await service.setPreferredVoice(
+      'user-1',
+      { voiceId: 'voice-1' },
+      'session-1',
+    );
 
     expect(result.id).toBe('voice-1');
   });
@@ -77,7 +82,7 @@ describe('VoicePreferenceService.setPreferredVoice', () => {
     userRepository.updatePreferredVoiceWithInclude.mockResolvedValue(null);
 
     await expect(
-      service.setPreferredVoice('user-1', { voiceId: 'voice-1' }),
+      service.setPreferredVoice('user-1', { voiceId: 'voice-1' }, 'session-1'),
     ).rejects.toBeInstanceOf(NotFoundException);
   });
 });

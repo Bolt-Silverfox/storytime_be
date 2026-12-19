@@ -12,6 +12,7 @@ export interface IVoiceUserRepository {
   updatePreferredVoiceWithInclude(
     userId: string,
     voiceId: string,
+    sessionId: string,
   ): Promise<UserWithPreferredVoice | null>;
 
   // Find a user with their preferred voice relation loaded

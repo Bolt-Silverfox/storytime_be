@@ -24,6 +24,7 @@ describeDb('voice references racing a voice delete (real Postgres)', () => {
   let userId: string;
   let kidId: string;
   let voiceId: string;
+  let sessionId: string;
 
   const newVoice = async () =>
     (
@@ -44,6 +45,15 @@ describeDb('voice references racing a voice delete (real Postgres)', () => {
     kidId = (await raw.kid.create({ data: { parentId: userId, name: 'Kid' } }))
       .id;
     voiceId = await newVoice();
+    sessionId = (
+      await raw.session.create({
+        data: {
+          userId,
+          token: `${tag}_${counter}_token`,
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      })
+    ).id;
     await raw.userUsage.create({ data: { userId, currentMonth: '2026-11' } });
   });
 
@@ -173,7 +183,7 @@ describeDb('voice references racing a voice delete (real Postgres)', () => {
   describe('a voice write racing a reclaim that retires the voice', () => {
     it("does not point the user's preference at the retired voice", async () => {
       const user = await contendWithAReclaimRetiringTheVoice(() =>
-        users.updatePreferredVoiceWithInclude(userId, voiceId),
+        users.updatePreferredVoiceWithInclude(userId, voiceId, sessionId),
       );
 
       expect(user).toBeNull();
@@ -220,7 +230,11 @@ describeDb('voice references racing a voice delete (real Postgres)', () => {
   });
 
   it("sets a live voice as the user's preferred voice", async () => {
-    const user = await users.updatePreferredVoiceWithInclude(userId, voiceId);
+    const user = await users.updatePreferredVoiceWithInclude(
+      userId,
+      voiceId,
+      sessionId,
+    );
 
     expect(user?.preferredVoice?.id).toBe(voiceId);
     expect(await userPreference()).toBe(voiceId);
@@ -230,7 +244,7 @@ describeDb('voice references racing a voice delete (real Postgres)', () => {
     await softDelete(voiceId);
 
     expect(
-      await users.updatePreferredVoiceWithInclude(userId, voiceId),
+      await users.updatePreferredVoiceWithInclude(userId, voiceId, sessionId),
     ).toBeNull();
     expect(await userPreference()).toBeNull();
   });
@@ -304,7 +318,7 @@ describeDb('voice references racing a voice delete (real Postgres)', () => {
 
   it("does not point a user's preference at a voice whose delete commits while the write waits", async () => {
     const user = await referenceWhileADeleteIsInFlight(() =>
-      users.updatePreferredVoiceWithInclude(userId, voiceId),
+      users.updatePreferredVoiceWithInclude(userId, voiceId, sessionId),
     );
 
     expect(user).toBeNull();
@@ -322,7 +336,7 @@ describeDb('voice references racing a voice delete (real Postgres)', () => {
       await Promise.all([
         softDelete(id),
         usages.lockSecondVoiceIfNull(userId, id),
-        users.updatePreferredVoiceWithInclude(userId, id),
+        users.updatePreferredVoiceWithInclude(userId, id, sessionId),
         kids.update(kidId, { preferredVoiceId: id }).catch((error: unknown) => {
           if (!(error instanceof NotFoundException)) throw error;
         }),

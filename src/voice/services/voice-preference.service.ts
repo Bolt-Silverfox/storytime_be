@@ -47,6 +47,7 @@ export class VoicePreferenceService {
   async setPreferredVoice(
     userId: string,
     dto: SetPreferredVoiceDto,
+    sessionId: string,
   ): Promise<VoiceResponseDto> {
     const voice = await this.findSelectableVoice(userId, dto.voiceId);
     const result =
@@ -54,6 +55,7 @@ export class VoicePreferenceService {
       (await this.userRepository.updatePreferredVoiceWithInclude(
         userId,
         voice.id,
+        sessionId,
       ));
 
     if (!result) {

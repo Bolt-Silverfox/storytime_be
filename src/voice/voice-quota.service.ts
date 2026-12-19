@@ -315,7 +315,11 @@ export class VoiceQuotaService {
   // (not deferred to TTS generation).
   // Uses compare-and-set: only locks when selectedSecondVoiceId is null.
   // Returns true if locked successfully, false if CAS failed or voice not found.
-  async lockFreeUserVoice(userId: string, voiceId: string): Promise<boolean> {
+  async lockFreeUserVoice(
+    userId: string,
+    voiceId: string,
+    sessionId: string,
+  ): Promise<boolean> {
     const canonicalId = await this.resolver.resolveCanonicalVoiceId(voiceId);
     const voiceUuid = await this.resolver.resolveVoiceUuid(canonicalId);
     if (!voiceUuid) {
@@ -334,6 +338,7 @@ export class VoiceQuotaService {
     const { count } = await this.userUsageRepository.lockSecondVoiceIfNull(
       userId,
       voiceUuid,
+      sessionId,
     );
 
     if (count > 0) {

@@ -236,6 +236,7 @@ export class VoiceController {
     @Body() body: SetPreferredVoiceDto,
   ): Promise<VoiceResponseDto> {
     const userId = req.authUserData.userId;
+    const sessionId = requireSessionId(req.authUserData);
     const access = await this.voiceQuotaService.getVoiceAccess(userId);
 
     if (!access.isPremium && access.lockedVoiceId) {
@@ -262,6 +263,7 @@ export class VoiceController {
       const locked = await this.voiceQuotaService.lockFreeUserVoice(
         userId,
         body.voiceId,
+        sessionId,
       );
       if (!locked) {
         throw new ForbiddenException(
@@ -270,7 +272,7 @@ export class VoiceController {
       }
     }
 
-    return this.voiceService.setPreferredVoice(userId, body);
+    return this.voiceService.setPreferredVoice(userId, body, sessionId);
   }
 
   // --- Get preferred voice ---

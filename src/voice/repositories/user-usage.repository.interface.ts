@@ -29,6 +29,7 @@ export interface IUserUsageRepository {
   lockSecondVoiceIfNull(
     userId: string,
     voiceUuid: string,
+    sessionId?: string,
   ): Promise<{ count: number }>;
 
   // Compare-and-set lock of elevenLabsTrialStoryId when currently null.

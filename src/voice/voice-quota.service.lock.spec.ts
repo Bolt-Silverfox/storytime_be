@@ -56,10 +56,13 @@ describe('VoiceQuotaService when the voice is deleted before the free-tier lock 
   });
 
   it('reports the voice as not locked when a preferred voice is being set', async () => {
-    expect(await service.lockFreeUserVoice(USER_ID, VOICE_UUID)).toBe(false);
+    expect(
+      await service.lockFreeUserVoice(USER_ID, VOICE_UUID, 'session-1'),
+    ).toBe(false);
     expect(usageRepository.lockSecondVoiceIfNull).toHaveBeenCalledWith(
       USER_ID,
       VOICE_UUID,
+      'session-1',
     );
   });
 });

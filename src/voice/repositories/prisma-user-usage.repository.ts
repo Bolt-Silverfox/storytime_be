@@ -60,6 +60,7 @@ export class PrismaUserUsageRepository implements IUserUsageRepository {
   async lockSecondVoiceIfNull(
     userId: string,
     voiceUuid: string,
+    sessionId?: string,
   ): Promise<{ count: number }> {
     return this.prisma.$transaction(async (tx) => {
       await lockOwningUser(tx, userId);
