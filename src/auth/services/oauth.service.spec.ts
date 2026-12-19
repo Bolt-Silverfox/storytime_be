@@ -464,7 +464,7 @@ describe('OAuthService', () => {
 
       expect(tokenService.createTokenPair).toHaveBeenCalled();
       expect(renderLogCalls(logged.mock.calls)).toContain(
-        `Could not drop the cached kid list of reclaimed account ${unlinkedUser.id}: redis down`,
+        `Could not drop the cached kid list of reclaimed account ${unlinkedUser.id}: Error`,
       );
       logged.mockRestore();
     });

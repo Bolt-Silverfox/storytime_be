@@ -4,7 +4,8 @@ import type {
   IUserUsageRepository,
   UsageCounterField,
 } from './user-usage.repository.interface';
-import type { UserUsage } from '@prisma/client';
+import { Prisma, type UserUsage } from '@prisma/client';
+import { lockUserForLiveSession } from '@/prisma/live-session';
 import { lockLiveVoiceForReference, lockOwningUser } from './voice-row-lock';
 
 @Injectable()
@@ -62,16 +63,23 @@ export class PrismaUserUsageRepository implements IUserUsageRepository {
     voiceUuid: string,
     sessionId?: string,
   ): Promise<{ count: number }> {
-    return this.prisma.$transaction(async (tx) => {
-      await lockOwningUser(tx, userId);
-      if (!(await lockLiveVoiceForReference(tx, voiceUuid))) {
-        return { count: 0 };
-      }
-      return tx.userUsage.updateMany({
-        where: { userId, selectedSecondVoiceId: null },
-        data: { selectedSecondVoiceId: voiceUuid },
-      });
-    });
+    return this.prisma.$transaction(
+      async (tx) => {
+        if (sessionId) {
+          await lockUserForLiveSession(tx, userId, sessionId);
+        } else {
+          await lockOwningUser(tx, userId);
+        }
+        if (!(await lockLiveVoiceForReference(tx, voiceUuid))) {
+          return { count: 0 };
+        }
+        return tx.userUsage.updateMany({
+          where: { userId, selectedSecondVoiceId: null },
+          data: { selectedSecondVoiceId: voiceUuid },
+        });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 
   async lockTrialStoryIfNull(

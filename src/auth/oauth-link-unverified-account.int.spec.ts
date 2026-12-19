@@ -7,6 +7,7 @@ import {
   ValidationPipe,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
@@ -112,6 +113,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
   };
   const elevenLabs = { addVoice: jest.fn(), deleteVoice: jest.fn() };
   const isPremiumUser = jest.fn();
+  const cache = { del: jest.fn().mockResolvedValue(true) };
   let voiceLibrary: VoiceLibraryService;
 
   const http = () => request(app.getHttpServer() as Server);
@@ -275,6 +277,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
           ),
         },
         { provide: EventEmitter2, useValue: new EventEmitter2() },
+        { provide: CACHE_MANAGER, useValue: cache },
         {
           provide: ConfigService,
           useValue: { get: (k: string) => config[k] },
@@ -881,6 +884,7 @@ d('OAuth sign-in to an account someone else registered (scratch DB)', () => {
     expect(
       await prisma.userUsage.findUniqueOrThrow({ where: { userId: id } }),
     ).toMatchObject({ selectedSecondVoiceId: null });
+    expect(cache.del).toHaveBeenCalledWith(`user:${id}:kids`);
   });
 
   it('keeps the voices and voice choices of an already verified account', async () => {

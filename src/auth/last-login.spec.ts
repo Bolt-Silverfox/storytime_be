@@ -14,6 +14,7 @@ import { OnboardingService } from './services/onboarding.service';
 import { PasswordService } from './services/password.service';
 import { EmailVerificationService } from './services/email-verification.service';
 import { makeSession, makeUser } from '@/shared/testing/prisma-fixtures';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
 
 jest.mock('bcryptjs');
 jest.mock('google-auth-library', () => ({
@@ -88,6 +89,7 @@ describe('lastLoginAt recording across login paths', () => {
           useValue: { sign: jest.fn().mockReturnValue('jwt') },
         },
         { provide: EventEmitter2, useValue: { emit: jest.fn() } },
+        { provide: CACHE_MANAGER, useValue: { del: jest.fn() } },
         {
           provide: ConfigService,
           useValue: {

@@ -1,10 +1,12 @@
 import { Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
+import { lockUserForLiveSession } from '@/prisma/live-session';
 import type {
   IVoiceUserRepository,
   UserWithPreferredVoice,
 } from './user.repository.interface';
-import { lockLiveVoiceForReference, lockOwningUser } from './voice-row-lock';
+import { lockLiveVoiceForReference } from './voice-row-lock';
 
 @Injectable()
 export class PrismaVoiceUserRepository implements IVoiceUserRepository {
@@ -15,17 +17,20 @@ export class PrismaVoiceUserRepository implements IVoiceUserRepository {
     voiceId: string,
     sessionId: string,
   ): Promise<UserWithPreferredVoice | null> {
-    return this.prisma.$transaction(async (tx) => {
-      await lockOwningUser(tx, userId);
-      if (!(await lockLiveVoiceForReference(tx, voiceId))) {
-        return null;
-      }
-      return tx.user.update({
-        where: { id: userId },
-        data: { preferredVoiceId: voiceId },
-        include: { preferredVoice: true },
-      });
-    });
+    return this.prisma.$transaction(
+      async (tx) => {
+        await lockUserForLiveSession(tx, userId, sessionId);
+        if (!(await lockLiveVoiceForReference(tx, voiceId))) {
+          return null;
+        }
+        return tx.user.update({
+          where: { id: userId },
+          data: { preferredVoiceId: voiceId },
+          include: { preferredVoice: true },
+        });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 
   async findByIdWithPreferredVoice(

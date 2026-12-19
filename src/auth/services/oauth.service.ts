@@ -14,6 +14,9 @@ import { UserDto } from '../dto/auth.dto';
 import appleSigninAuth from 'apple-signin-auth';
 import * as crypto from 'crypto';
 import { ConfigService } from '@nestjs/config';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
+import { CACHE_KEYS } from '@/shared/constants/cache-keys.constants';
 import { Prisma, Role, User } from '@prisma/client';
 import {
   AUTH_REPOSITORY,
@@ -48,6 +51,7 @@ export class OAuthService {
     private readonly tokenService: TokenService,
     private readonly passwordService: PasswordService,
     private readonly configService: ConfigService,
+    @Inject(CACHE_MANAGER) private readonly cacheManager: Cache,
   ) {
     const clientId = this.configService.get<string>('GOOGLE_CLIENT_ID');
     if (clientId) {
@@ -203,9 +207,22 @@ export class OAuthService {
               ),
             )
           : false;
+    if (linked && !existing.isEmailVerified) {
+      await this.dropCachedKids(existing.id);
+    }
     if (linked) return this.authRepository.findUserByIdWithProfile(existing.id);
     const holder = await this.findUserByProviderSubject(googleId, appleId);
     return holder?.id === existing.id ? holder : null;
+  }
+
+  private async dropCachedKids(userId: string): Promise<void> {
+    try {
+      await this.cacheManager.del(CACHE_KEYS.USER_KIDS(userId));
+    } catch (error) {
+      this.logger.error(
+        `Could not drop the cached kid list of reclaimed account ${userId}: ${errorKind(error)}`,
+      );
+    }
   }
 
   private unguessablePasswordHash(): Promise<string> {
