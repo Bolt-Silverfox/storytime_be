@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Prisma, SourceCache } from '@prisma/client';
@@ -47,10 +48,20 @@ export class FsPayloadStore implements PayloadStore {
       await this.insideRoot(path.dirname(p)),
       path.basename(p),
     );
-    const tmp = `${target}.${process.pid}.tmp`;
-    await fs.promises.writeFile(tmp, text, { encoding: 'utf8', mode: 0o600 });
-    await fs.promises.chmod(tmp, 0o600);
-    await fs.promises.rename(tmp, target);
+    const tmp = `${target}.${randomUUID()}.tmp`;
+    const handle = await fs.promises.open(tmp, 'wx', 0o600);
+    try {
+      try {
+        await handle.chmod(0o600);
+        await handle.writeFile(text, 'utf8');
+      } finally {
+        await handle.close();
+      }
+      await fs.promises.rename(tmp, target);
+    } catch (err) {
+      await fs.promises.rm(tmp, { force: true });
+      throw err;
+    }
   }
   async read(key: string): Promise<string> {
     const p = this.resolve(key);

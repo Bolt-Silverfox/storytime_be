@@ -75,7 +75,38 @@ describe('FsPayloadStore', () => {
     it('is not written through', async () => {
       await store.write('gutenberg/1-abc.txt', 'raw');
       expect(fs.readFileSync(secret, 'utf8')).toBe('outside');
+      expect(await store.read('gutenberg/1-abc.txt')).toBe('raw');
     });
+  });
+
+  it('does not write through a symlink planted at the temporary path', async () => {
+    const secret = path.join(dir, 'secret.txt');
+    fs.writeFileSync(secret, 'outside');
+    const gdir = path.join(dir, 'cache', 'gutenberg');
+    fs.mkdirSync(gdir, { recursive: true });
+    fs.symlinkSync(secret, path.join(gdir, `1-abc.txt.${process.pid}.tmp`));
+    const store = new FsPayloadStore(path.join(dir, 'cache'));
+    await store.write('gutenberg/1-abc.txt', 'raw');
+    expect(fs.readFileSync(secret, 'utf8')).toBe('outside');
+    expect(await store.read('gutenberg/1-abc.txt')).toBe('raw');
+  });
+
+  it('two writes of the same key in one process both succeed', async () => {
+    const store = new FsPayloadStore(path.join(dir, 'cache'));
+    await Promise.all([
+      store.write('gutenberg/1-abc.txt', 'raw'),
+      store.write('gutenberg/1-abc.txt', 'raw'),
+    ]);
+    expect(await store.read('gutenberg/1-abc.txt')).toBe('raw');
+  });
+
+  it('leaves no temporary file behind when the final rename fails', async () => {
+    const gdir = path.join(dir, 'cache', 'gutenberg');
+    fs.mkdirSync(path.join(gdir, '1-abc.txt'), { recursive: true });
+    fs.writeFileSync(path.join(gdir, '1-abc.txt', 'keep'), 'x');
+    const store = new FsPayloadStore(path.join(dir, 'cache'));
+    await expect(store.write('gutenberg/1-abc.txt', 'raw')).rejects.toThrow();
+    expect(fs.readdirSync(gdir)).toEqual(['1-abc.txt']);
   });
 
   it('rejects unsafe keys', async () => {

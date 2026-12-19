@@ -247,7 +247,6 @@ export class GutenbergImporter {
         reason: 'same content hash as an earlier work in this run',
       };
     }
-    planned.add(hash);
 
     const tax = await this.deps.store.resolveTaxonomy(
       entry.categories,
@@ -258,6 +257,7 @@ export class GutenbergImporter {
       themes: tax.unmappedThemes,
     };
     if (mode === 'dry-run') {
+      planned.add(hash);
       return { ...withNotes, outcome: 'create', unmapped };
     }
 
@@ -293,6 +293,7 @@ export class GutenbergImporter {
     };
     try {
       const { id } = await this.deps.store.create(data);
+      planned.add(hash);
       return {
         ...withNotes,
         outcome: 'create',
@@ -304,11 +305,6 @@ export class GutenbergImporter {
       if (err instanceof DuplicateStoryError) {
         const winner = await this.knownStory(entry.ebookId, hash, withNotes);
         if (winner) return winner;
-        return {
-          ...withNotes,
-          outcome: 'skip-exists',
-          reason: 'created concurrently',
-        };
       }
       throw err;
     }

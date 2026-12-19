@@ -407,19 +407,53 @@ describe('GutenbergImporter', () => {
     );
   });
 
-  it('a create that collides on the source pair is skip-exists and stores one row', async () => {
+  it('a create that collides with equal content is skip-exists and stores one row', async () => {
+    const { importer, store } = setup();
+    await importer.run({ mode: 'commit', only: '90001' });
+    const realBySource = store.findBySource.bind(store);
+    let hidden = true;
+    store.findBySource = (id: string) => {
+      if (hidden) {
+        hidden = false;
+        return Promise.resolve(null);
+      }
+      return realBySource(id);
+    };
+    store.findByHash = () => Promise.resolve(null);
+    const r = await importer.run({ mode: 'commit', only: '90001' });
+    expect(r.items[0]).toEqual(
+      expect.objectContaining({ outcome: 'skip-exists', storyId: 's1' }),
+    );
+    expect(store.rows).toHaveLength(1);
+  });
+
+  it('a create conflict with no visible winner is an error, not skip-exists', async () => {
     const { importer, store } = setup();
     await importer.run({ mode: 'commit', only: '90001' });
     store.findBySource = () => Promise.resolve(null);
     store.findByHash = () => Promise.resolve(null);
     const r = await importer.run({ mode: 'commit', only: '90001' });
-    expect(r.items[0]).toEqual(
-      expect.objectContaining({
-        outcome: 'skip-exists',
-        reason: 'created concurrently',
-      }),
-    );
-    expect(store.rows).toHaveLength(1);
+    expect(r.items[0]).toEqual(expect.objectContaining({ outcome: 'error' }));
+  });
+
+  it('a work that fails before it is planned does not make a later twin a duplicate', async () => {
+    const texts = TEXTS();
+    const store = new MemoryStore();
+    let calls = 0;
+    const realTaxonomy = store.resolveTaxonomy.bind(store);
+    store.resolveTaxonomy = (c: string[], t: string[]) =>
+      calls++ === 0
+        ? Promise.reject(new Error('taxonomy down'))
+        : realTaxonomy(c, t);
+    const imp = new GutenbergImporter({
+      source: new FakeGutenbergSource({ ...texts, '90002': texts['90001'] }),
+      cache: new FakeCache(),
+      store,
+      payloads: new MemoryPayloads(),
+      allowList: [LIST[0], { ...LIST[0], ebookId: '90002' }],
+    });
+    const r = await imp.run({ mode: 'dry-run' });
+    expect(outcomes(r)).toEqual({ '90001': 'error', '90002': 'create' });
   });
 
   it('a create that loses the race to different content reports changed', async () => {

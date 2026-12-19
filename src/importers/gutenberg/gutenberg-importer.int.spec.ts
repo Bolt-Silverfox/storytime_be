@@ -141,10 +141,13 @@ describeDb('GutenbergImporter (real Postgres)', () => {
     fs.rmSync(cacheDir, { recursive: true, force: true });
   });
   afterAll(async () => {
-    await clean();
-    await prisma.category.deleteMany({ where: { name: `${tag}-cat` } });
-    await prisma.theme.deleteMany({ where: { name: `${tag}-theme` } });
-    await prisma.$disconnect();
+    try {
+      await clean();
+      await prisma.category.deleteMany({ where: { name: `${tag}-cat` } });
+      await prisma.theme.deleteMany({ where: { name: `${tag}-theme` } });
+    } finally {
+      await prisma.$disconnect();
+    }
   });
 
   const stories = () =>
