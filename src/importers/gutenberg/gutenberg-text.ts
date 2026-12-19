@@ -21,7 +21,8 @@ export type ProcessFailure =
   | 'heading-ambiguous'
   | 'title-page-ambiguous'
   | 'illustration-unclosed'
-  | 'oversized';
+  | 'oversized'
+  | 'marker-ambiguous';
 
 export type ProcessResult =
   | { ok: true; content: string; wordCount: number; notes: string[] }
@@ -113,7 +114,7 @@ function probe(s: string): string {
 
 const MICHAEL_HART = /michael\s+(?:s\.?\s+)?hart/i;
 const PGDP = /\bpgdp\b/i;
-const EBOOK_NUMBER_TEST = /e-?(?:book|text)\s*(?:(?:no\.?|number|#)\s*)?\d+/i;
+const EBOOK_NUMBER_TEST = /\be-?(?:book|text)\s*(?:(?:no\.?|number|#)\s*)?\d+/i;
 
 export function hasSourceReference(s: string): boolean {
   const m = matchForm(s);
@@ -144,7 +145,7 @@ const lineValues = (lines: string[], field: string): string[] => {
   const label = `${field.toLowerCase()}:`;
   const values: string[] = [];
   for (const l of lines) {
-    const t = l.trimStart();
+    const t = l.normalize('NFKC').trimStart();
     if (t.slice(0, label.length).toLowerCase() !== label) continue;
     const v = t.slice(label.length).trim();
     if (v) values.push(v);
@@ -162,7 +163,7 @@ const NOT_COPYRIGHTED = /^(?:not\s+copyrighted|public\s+domain)\b/i;
 const TRANSLATION_CREDIT =
   /\b(?:translated|translation|revised|english\s+version)\b[\s\S]{0,100}?\bby\b/gi;
 const CREDIT_END = /^[ \t]*[.)\]]*[ \t]*(?:\n|$)/;
-const CREDIT_CONTINUED = /^[ \t]*[.)\]]*[ \t]*\n[ \t]*(?:and|&)(?:\s|$)/;
+const CREDIT_CONTINUED = /^[ \t]*[.)\]]*[ \t]*\n[ \t]*(?:and|&|with)(?:\s|$)/;
 
 function hasCopyrightSignal(head: string[], entry: AllowListEntry): boolean {
   const translator = entry.translator
@@ -332,6 +333,15 @@ function isTitlePageResidue(lines: string[]): boolean {
   return lines.some((l) => BYLINE_SHAPE.test(l));
 }
 
+const MARKER_DELIMITERS = new Set([']', ':', '.', '-', '\u2013', '\u2014']);
+
+function isIllustrationMarker(p: string, j: number): boolean {
+  if (p.slice(j, j + 12).toLowerCase() !== 'illustration') return false;
+  let k = j + 12;
+  while (k < p.length && (p[k] === ' ' || p[k] === '\n')) k++;
+  return MARKER_DELIMITERS.has(p.charAt(k));
+}
+
 function stripIllustrations(p: string): {
   text: string;
   changed: boolean;
@@ -348,10 +358,7 @@ function stripIllustrations(p: string): {
     }
     let j = b + 1;
     while (j < p.length && p[j] === ' ') j++;
-    if (
-      p.slice(j, j + 12).toLowerCase() === 'illustration' &&
-      !/\p{L}/u.test(p.charAt(j + 12))
-    ) {
+    if (isIllustrationMarker(p, j)) {
       out += p.slice(i, b);
       changed = true;
       let depth = 1;
@@ -447,6 +454,12 @@ export function processGutenbergText(
   if (startIdx < 0) return { ok: false, reason: 'no-start-marker' };
   const endRel = all.slice(startIdx + 1).findIndex((l) => END.test(l));
   if (endRel < 0) return { ok: false, reason: 'no-end-marker' };
+  if (
+    all.filter((l) => START.test(l)).length > 1 ||
+    all.slice(startIdx + 1).filter((l) => END.test(l)).length > 1
+  ) {
+    return { ok: false, reason: 'marker-ambiguous' };
+  }
   const head = all.slice(0, startIdx);
   const bodyLines = all.slice(startIdx + 1, startIdx + 1 + endRel);
 
@@ -473,16 +486,20 @@ export function processGutenbergText(
     return { ok: false, reason: 'unlisted-translator' };
   }
   if (hTranslator && entry.translator) {
-    const allowed = new Set([
-      ...nameTokens(entry.translator.name),
-      ...nameTokens(entry.expect.translator ?? ''),
-    ]);
+    const listedNames = [
+      nameTokens(entry.translator.name),
+      nameTokens(entry.expect.translator ?? ''),
+    ].filter((n) => n.length > 0);
+    const allowed = new Set(listedNames.flat());
     const named = nameTokens(
       hTranslator.replace(/\(([^)]*)\)/g, (_m, inner: string) =>
         /\p{L}/u.test(inner) ? ` ${inner} ` : ' ',
       ),
     );
-    if (!named.every((t) => allowed.has(t))) {
+    const namesAListedName = listedNames.some((n) =>
+      n.every((t) => named.includes(t)),
+    );
+    if (!namesAListedName || !named.every((t) => allowed.has(t))) {
       return { ok: false, reason: 'unlisted-translator' };
     }
   }

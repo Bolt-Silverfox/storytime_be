@@ -265,13 +265,22 @@ describe('processGutenbergText hardening', () => {
     [
       'a multi-line caption',
       `${STORY}\n[Illustration: a fox\nin a hollow tree]`,
+      STORY,
     ],
-    ['an inline caption', `${STORY} [Illustration: a fox] Then it ran.`],
-    ['a bare marker', `${STORY} [Illustration] Then it ran.`],
-  ])('removes %s without failing', (_n, body) => {
-    const r = processGutenbergText(wrap(body), plain());
-    expect(r).toMatchObject({ ok: true });
-    if (r.ok) expect(r.content).not.toMatch(/illustration|hollow tree/i);
+    [
+      'an inline caption',
+      `${STORY} [Illustration: a fox] Then it ran.`,
+      `${STORY} Then it ran.`,
+    ],
+    [
+      'a bare marker',
+      `${STORY} [Illustration] Then it ran.`,
+      `${STORY} Then it ran.`,
+    ],
+  ])('removes %s and keeps the prose around it', (_n, body, expected) => {
+    expect(processGutenbergText(wrap(body), plain())).toEqual(
+      expect.objectContaining({ ok: true, content: expected }),
+    );
   });
 
   it('unbracketed multi-paragraph transcriber note fails closed', () => {
@@ -1567,4 +1576,68 @@ describe('processGutenbergText header and marker strictness', () => {
     };
     expect(Math.min(run(), run(), run())).toBeLessThan(200);
   }, 60_000);
+});
+
+describe('processGutenbergText review round 2', () => {
+  const listed = (extraHead: string) =>
+    processGutenbergText(
+      wrap(STORY, `Title: Lantern Fox\nAuthor: Ada Example\n${extraHead}`),
+      plain({ translator: { name: 'Bram Sample', deathYear: 1900 } }),
+    );
+
+  it('routes a partial translator name to review', () => {
+    expect(listed('Translator: Bram')).toEqual({
+      ok: false,
+      reason: 'unlisted-translator',
+    });
+  });
+
+  it('routes a Translator field holding only life dates to review', () => {
+    expect(listed('Translator: (1820-1900)')).toEqual({
+      ok: false,
+      reason: 'unlisted-translator',
+    });
+  });
+
+  it('reads a full-width Translator label', () => {
+    expect(
+      processGutenbergText(
+        wrap(
+          STORY,
+          'Title: Lantern Fox\nAuthor: Ada Example\n\uff34\uff52\uff41\uff4e\uff53\uff4c\uff41\uff54\uff4f\uff52: John Modern',
+        ),
+        plain(),
+      ),
+    ).toEqual({ ok: false, reason: 'unlisted-translator' });
+  });
+
+  it('routes a translation credit continued with "with" to review', () => {
+    expect(listed('Translated by Bram Sample\nwith John Modern')).toEqual({
+      ok: false,
+      reason: 'copyright-signal',
+    });
+  });
+
+  it('routes a second END marker for another book to review instead of cutting the story', () => {
+    const body = `${STORY}\n\n*** END OF THE PROJECT GUTENBERG EBOOK OTHER ***\n\nThe fox slept.`;
+    expect(processGutenbergText(wrap(body), plain())).toEqual({
+      ok: false,
+      reason: 'marker-ambiguous',
+    });
+  });
+
+  it('keeps a word that only ends in "book" before a number', () => {
+    const line = 'She opened casebook 12 and read the first page.';
+    expect(processGutenbergText(wrap(`${STORY}\n\n${line}`), plain())).toEqual(
+      expect.objectContaining({ ok: true, content: `${STORY}\n\n${line}` }),
+    );
+  });
+
+  it('keeps bracketed prose that starts with the word Illustration and a space', () => {
+    const line =
+      'The fox wrote [Illustration is the title of my book] in her journal.';
+    expect(processGutenbergText(wrap(`${STORY}\n\n${line}`), plain())).toEqual(
+      expect.objectContaining({ ok: true, content: `${STORY}\n\n${line}` }),
+    );
+  });
 });
