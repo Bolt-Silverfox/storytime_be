@@ -288,6 +288,28 @@ describe('VoiceLibraryService', () => {
       expect(mockElevenLabsProvider.addVoice).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ['session revoked', false, SessionRevokedError],
+      ['conflict', true, ConflictException],
+    ] as const)(
+      'answers %s and releases the clone, the file and the row when the reservation was retired before the voice was stored',
+      async (_label, sessionLive, expected) => {
+        mockVoiceRepository.completeReservedVoice.mockResolvedValue(null);
+        mockVoiceRepository.isSessionLive.mockResolvedValue(sessionLive);
+
+        await expect(
+          service.uploadVoiceFile(owner, file, dto),
+        ).rejects.toBeInstanceOf(expected);
+
+        expect(mockElevenLabsProvider.deleteVoice).toHaveBeenCalledWith('el-1');
+        expect(mockUploadService.deleteImage).toHaveBeenCalledWith(
+          'storytime/x',
+          'video',
+        );
+        expect(mockVoiceRepository.hardDeleteVoice).toHaveBeenCalledWith('v1');
+      },
+    );
+
     it('deletes the Cloudinary file and the reserved row when the clone fails', async () => {
       mockElevenLabsProvider.addVoice.mockRejectedValue(new Error('boom'));
 
