@@ -64,6 +64,7 @@ describe('TokenService', () => {
     const mockAuthRepository: Partial<jest.Mocked<IAuthRepository>> = {
       createSession: jest.fn(),
       createSessionIfPasswordUnchanged: jest.fn(),
+      createSessionForVerifiedEmail: jest.fn(),
       recordLastLogin: jest.fn().mockResolvedValue(undefined),
       findSessionByToken: jest.fn(),
       findSessionById: jest.fn(),
@@ -155,6 +156,41 @@ describe('TokenService', () => {
 
       await expect(
         service.createTokenPair(mockUser, 'hash-at-signup'),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+
+      expect(authRepository.recordLastLogin).not.toHaveBeenCalled();
+      expect(jwtService.sign).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('createTokenPairForVerifiedEmail', () => {
+    it('issues the session only while the account still holds the verified email', async () => {
+      authRepository.createSessionForVerifiedEmail.mockResolvedValue(
+        mockSession,
+      );
+
+      const result = await service.createTokenPairForVerifiedEmail(
+        mockUser,
+        'owner@example.com',
+      );
+
+      expect(result.jwt).toBe('signed-jwt-token');
+      expect(authRepository.createSessionForVerifiedEmail).toHaveBeenCalledWith(
+        {
+          userId: 'user-1',
+          token: expect.any(String),
+          expiresAt: expect.any(Date),
+        },
+        'owner@example.com',
+      );
+      expect(authRepository.createSession).not.toHaveBeenCalled();
+    });
+
+    it('refuses with 401 and records no login when the account no longer qualifies', async () => {
+      authRepository.createSessionForVerifiedEmail.mockResolvedValue(null);
+
+      await expect(
+        service.createTokenPairForVerifiedEmail(mockUser, 'owner@example.com'),
       ).rejects.toBeInstanceOf(UnauthorizedException);
 
       expect(authRepository.recordLastLogin).not.toHaveBeenCalled();
