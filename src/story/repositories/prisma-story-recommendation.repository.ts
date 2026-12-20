@@ -114,6 +114,7 @@ export class PrismaStoryRecommendationRepository implements IStoryRecommendation
       where: {
         kidId,
         isDeleted: false,
+        story: { isDeleted: false, isPublished: true },
       },
       include: {
         story: true,
@@ -129,6 +130,7 @@ export class PrismaStoryRecommendationRepository implements IStoryRecommendation
       where: {
         kidId,
         isDeleted: false,
+        story: { isDeleted: false, isPublished: true },
       },
     });
   }

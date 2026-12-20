@@ -257,7 +257,10 @@ export interface IStoryRepository {
     data: Prisma.DailyChallengeCreateManyInput[],
   ): Promise<{ count: number }>;
 
-  findDailyChallengesByDate(date: Date): Promise<DailyChallengeWithStory[]>;
+  findDailyChallengesByDate(
+    date: Date,
+    parentId: string,
+  ): Promise<DailyChallengeWithStory[]>;
 
   findDailyChallengeByStoryAndDate(
     storyId: string,

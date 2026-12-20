@@ -45,7 +45,9 @@ export class StoryRecommendationService {
     }
 
     const story = await this.storyCoreRepository.findStoryById(dto.storyId);
-    if (!story) throw new NotFoundException('Story not found');
+    if (!story || !story.isPublished) {
+      throw new NotFoundException('Story not found');
+    }
 
     return await this.storyCoreRepository.restrictStory(
       dto.kidId,

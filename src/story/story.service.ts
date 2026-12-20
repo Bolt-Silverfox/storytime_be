@@ -400,8 +400,8 @@ export class StoryService {
     return this.dailyChallengeService.setDailyChallenge(dto);
   }
 
-  async getDailyChallenge(date: string) {
-    return this.dailyChallengeService.getDailyChallenge(date);
+  async getDailyChallenge(date: string, parentId: string) {
+    return this.dailyChallengeService.getDailyChallenge(date, parentId);
   }
 
   async assignDailyChallenge(

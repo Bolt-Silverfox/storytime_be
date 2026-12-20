@@ -57,8 +57,11 @@ export class StoryDailyChallengeController {
   @Get('daily-challenge')
   @ApiOperation({ summary: 'Get daily challenge for a date' })
   @ApiQuery({ name: 'date', required: true, type: String })
-  async getDailyChallenge(@Query('date') date: string) {
-    return this.storyService.getDailyChallenge(date);
+  async getDailyChallenge(
+    @Req() req: AuthenticatedRequest,
+    @Query('date') date: string,
+  ) {
+    return this.storyService.getDailyChallenge(date, req.authUserData.userId);
   }
 
   // --- Daily Challenge Assignment ---
