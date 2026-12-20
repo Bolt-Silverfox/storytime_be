@@ -66,15 +66,24 @@ type Seen = {
   active: Set<object>;
   done: Map<string, Map<object, unknown>>;
   cut: boolean;
+  hooked: boolean;
 };
 
+export const MAX_MASK_PASSES = 8;
+
 export function maskSourceFieldsForPublic<T>(value: T): T {
-  const seen: Seen = {
-    active: new Set(),
-    done: new Map(),
-    cut: false,
-  };
-  return walk(value, seen, 0, '', false, false) as T;
+  let out: unknown = value;
+  for (let pass = 0; pass < MAX_MASK_PASSES; pass++) {
+    const seen: Seen = {
+      active: new Set(),
+      done: new Map(),
+      cut: false,
+      hooked: false,
+    };
+    out = walk(out, seen, 0, '', false, false);
+    if (!seen.hooked) return out as T;
+  }
+  throw new Error('toJSON hooks kept changing the response while masking it');
 }
 
 const setOwn = (target: object, k: string, v: unknown) =>
@@ -111,6 +120,7 @@ function walk(
   let result: unknown;
   if (typeof toJSON === 'function') {
     result = walkProjection(value, toJSON, seen, depth, key);
+    seen.cut = seen.hooked = true;
   } else {
     result = walkOwn(value, seen, depth, forceMask, projected);
     if (!seen.cut) done.set(value, result);

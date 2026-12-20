@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import {
   MAX_MASK_DEPTH,
+  MAX_MASK_PASSES,
   maskSourceFieldsForPublic,
 } from './public-credit.util';
 
@@ -729,6 +730,102 @@ describe('maskSourceFieldsForPublic', () => {
     });
   });
 
+  describe('a container whose subtree called a hook is not reused', () => {
+    const counter = () => {
+      let calls = 0;
+      return { child: { toJSON: () => ({ n: ++calls }) } };
+    };
+
+    it.each([
+      ['a', 'b'],
+      ['b', 'a'],
+    ])(
+      'calls the hook at each position, visiting %s first',
+      (first, second) => {
+        const shared = counter();
+        const out = maskSourceFieldsForPublic({
+          [first]: shared,
+          [second]: shared,
+        });
+        const fresh = counter();
+        expect(JSON.stringify(out)).toBe(
+          JSON.stringify({ [first]: fresh, [second]: fresh }),
+        );
+        expect(JSON.stringify(out)).toBe(
+          `{"${first}":{"child":{"n":1}},"${second}":{"child":{"n":2}}}`,
+        );
+      },
+    );
+
+    it('masks an object a hook changes after the walker has passed it', () => {
+      const earlier: Record<string, unknown> = { id: 1 };
+      const root = {
+        earlier,
+        later: {
+          toJSON: () => {
+            Object.assign(earlier, {
+              licenseCode: 'PD-US',
+              sourceUrl: 'https://www.gutenberg.org/1',
+            });
+            return 'done';
+          },
+        },
+        again: earlier,
+      };
+      const text = JSON.stringify(maskSourceFieldsForPublic(root));
+      expect(text).not.toMatch(/gutenberg/i);
+    });
+
+    const chain = (length: number) => {
+      const items: Record<string, unknown>[] = Array.from(
+        { length },
+        () => ({}),
+      );
+      const arm = (i: number): unknown => ({
+        toJSON: () => {
+          if (i > 0) {
+            items[i - 1].h = arm(i - 1);
+          } else {
+            Object.assign(items[0], {
+              licenseCode: 'PD-US',
+              sourceUrl: 'https://www.gutenberg.org/1',
+            });
+          }
+          return 'v';
+        },
+      });
+      return [...items, arm(length)];
+    };
+
+    it('re-masks until a pass calls no hook', () => {
+      const text = JSON.stringify(
+        maskSourceFieldsForPublic(chain(MAX_MASK_PASSES - 2)),
+      );
+      expect(text).not.toMatch(/gutenberg/i);
+    });
+
+    it('fails rather than return a result a later hook could change', () => {
+      expect(() =>
+        maskSourceFieldsForPublic(chain(MAX_MASK_PASSES - 1)),
+      ).toThrow(/toJSON hooks/);
+    });
+
+    it('masks a sibling a hook replaces after the walker has read it', () => {
+      const row: Record<string, unknown> = { a: { ok: 1 } };
+      row.b = {
+        toJSON: () => {
+          row.a = {
+            licenseCode: 'PD-US',
+            sourceUrl: 'https://www.gutenberg.org/1',
+          };
+          return { changed: true };
+        },
+      };
+      const text = JSON.stringify(maskSourceFieldsForPublic({ row }));
+      expect(text).not.toMatch(/gutenberg/i);
+    });
+  });
+
   describe('a result that depends on the active path is not reused', () => {
     const build = () => {
       const X: Record<string, unknown> = {};
@@ -890,9 +987,12 @@ describe('maskSourceFieldsForPublic', () => {
           const clean = { t: 'clean' };
           const dirty = credit({ licenseCode: 'PD-US', t: 'dirty' });
           let calls = 0;
-          o.toJSON = function (this: unknown) {
-            return [clean, this, dirty][calls++ % 3];
-          };
+          o.toJSON =
+            rand() < 0.5
+              ? function (this: unknown) {
+                  return [clean, this, dirty][calls++ % 3];
+                }
+              : () => ({ n: ++calls });
         }
         const extra = rand();
         if (extra < 0.1) {
@@ -982,6 +1082,27 @@ describe('maskSourceFieldsForPublic', () => {
           }
         }
       }
+    });
+
+    it('matches an unmemoised reference with hooks that change between calls at shared positions', () => {
+      const mismatches: string[] = [];
+      for (let seed = 1; seed <= 300; seed++) {
+        for (const cycles of [false, true]) {
+          for (const swap of [false, true]) {
+            const run = () => {
+              const [x, y] = build(mulberry32(seed), cycles, true);
+              return swap ? { second: y, first: x } : { first: x, second: y };
+            };
+            const actual: unknown = JSON.parse(
+              JSON.stringify(maskSourceFieldsForPublic(run())),
+            );
+            if (!isDeepStrictEqualJson(actual, reference(run()))) {
+              mismatches.push(`${seed}:${cycles}:${swap}`);
+            }
+          }
+        }
+      }
+      expect(mismatches).toEqual([]);
     });
 
     const isDeepStrictEqualJson = (a: unknown, b: unknown) =>
