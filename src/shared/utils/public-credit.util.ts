@@ -19,19 +19,23 @@ const GUTENBERG_MIRROR_PATHS = new Map([
 const isGutenbergHost = (host: string): boolean =>
   GUTENBERG_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`));
 
-function isGutenbergUrl(url: string): boolean {
-  try {
-    const u = new URL(url.trim());
-    const host = u.hostname.toLowerCase().replace(/\.$/, '');
-    const mirrorPath = GUTENBERG_MIRROR_PATHS.get(host);
-    return (
-      isGutenbergHost(host) ||
-      (mirrorPath !== undefined &&
-        u.pathname.toLowerCase().startsWith(mirrorPath))
-    );
-  } catch {
-    return /gutenberg/i.test(url);
-  }
+function parseSourceUrl(raw: string): URL | null {
+  const url = raw.trim();
+  if (/^\/(?!\/)/.test(url)) return null;
+  return URL.parse(url) ?? URL.parse(`https://${url}`);
+}
+
+function isGutenbergUrl(raw: string): boolean {
+  // Fails open: a value that does not parse to a host cannot be shown to be Gutenberg.
+  const u = parseSourceUrl(raw);
+  if (!u) return false;
+  const host = u.hostname.toLowerCase().replace(/\.$/, '');
+  const mirrorPath = GUTENBERG_MIRROR_PATHS.get(host);
+  return (
+    isGutenbergHost(host) ||
+    (mirrorPath !== undefined &&
+      u.pathname.toLowerCase().startsWith(mirrorPath))
+  );
 }
 
 const isMaskable = (o: Record<string, unknown>): boolean => {

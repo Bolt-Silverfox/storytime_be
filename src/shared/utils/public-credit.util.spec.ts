@@ -159,6 +159,41 @@ describe('maskSourceFieldsForPublic', () => {
       expect(out.sourceName).toBeNull();
     });
 
+    it.each([
+      'example.org/gutenberg/x',
+      '/gutenberg/x',
+      '/gutenberg.org/ebooks/1',
+      'not a url gutenberg %%',
+      'http://[gutenberg',
+    ])(
+      'keeps a scheme-less, relative or unparseable CC BY link that is not on a Gutenberg host: %s',
+      (url) => {
+        const row = {
+          licenseCode: 'CC-BY-4.0',
+          sourceName: 'storyweaver',
+          sourceUrl: url,
+        };
+        const out = maskSourceFieldsForPublic(row);
+        expect(out.sourceUrl).toBe(url);
+        expect(out.sourceName).toBe('storyweaver');
+      },
+    );
+
+    it.each([
+      'gutenberg.org/ebooks/1',
+      ' www.gutenberg.org/ebooks/1',
+      '//www.gutenberg.org/x',
+      'mirrors.xmission.com/gutenberg/1/2/3',
+    ])('masks a scheme-less Gutenberg link: %s', (url) => {
+      const out = maskSourceFieldsForPublic({
+        licenseCode: 'CC-BY-4.0',
+        sourceName: 'storyweaver',
+        sourceUrl: url,
+      });
+      expect(out.sourceUrl).toBeNull();
+      expect(out.sourceName).toBeNull();
+    });
+
     it('never returns an unmasked row through a cyclic back-reference', () => {
       const cyc: any = { story: pd() };
       cyc.self = cyc;
