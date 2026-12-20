@@ -215,10 +215,12 @@ and redeploy at a quieter time.
 
 ## Rollout order
 
-The mask runs inside each API process, so an instance on an older build returns
-`sourceName` and `sourceUrl` unmasked. Deploy this build to every instance that
-serves public traffic and verify the mask on each (a public response for a
-`PD-US` story returns both fields as `null`; the same story under `/admin/...`
-still shows them) before any story with a populated `sourceName` or `sourceUrl`
-is published. Imported stories stay unpublished until then. The full rollout and
-rollback procedure lives with the importer in `docs/gutenberg-import-rollout.md`.
+Deploy this build to every instance that serves public traffic and verify the
+mask on each (a public response for a `PD-US` story returns `sourceName` and
+`sourceUrl` as `null`) before any story with either field populated is
+published. Imported stories stay unpublished until then. An instance on a build
+without the mask returns both fields on every route that returns full story
+rows, including cached top-picks and recommendation reads, and some of those
+routes ignore `isPublished`. So keep the mask on every public path, or do not
+publish such stories. The full rollout and rollback procedure, with the
+per-route table, ships with the importer PR (#772).
