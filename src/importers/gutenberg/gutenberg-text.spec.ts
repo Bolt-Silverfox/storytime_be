@@ -1459,9 +1459,12 @@ describe('processGutenbergText title page round 3', () => {
   });
 
   it('does not review prose that follows a chapter heading after story text', () => {
-    expect(
-      run(`${STORY}\n\nCHAPTER II\nBy Dot Drawn\n\n${STORY}`),
-    ).toMatchObject({ ok: true });
+    expect(run(`${STORY}\n\nCHAPTER II\nBy Dot Drawn\n\n${STORY}`)).toEqual(
+      expect.objectContaining({
+        ok: true,
+        content: `${STORY}\n\nChapter II.\n\nBy Dot Drawn\n\n${STORY}`,
+      }),
+    );
   });
 
   it('drops "By Charles de Coster" for that header author', () => {
@@ -1640,4 +1643,67 @@ describe('processGutenbergText review round 2', () => {
       expect.objectContaining({ ok: true, content: `${STORY}\n\n${line}` }),
     );
   });
+});
+
+describe('processGutenbergText review round 3', () => {
+  const head = (extra: string) =>
+    `Title: Lantern Fox\nAuthor: Ada Example\n${extra}`;
+  const withListed = (
+    extraHead: string,
+    translator = { name: 'Bram Sample', deathYear: 1900 },
+  ) =>
+    processGutenbergText(wrap(STORY, head(extraHead)), plain({ translator }));
+
+  it('routes a second, different Author field to review', () => {
+    expect(
+      processGutenbergText(wrap(STORY, head('Author: John Modern')), plain()),
+    ).toEqual({ ok: false, reason: 'header-mismatch' });
+  });
+
+  it('routes a second, different Title field to review', () => {
+    expect(
+      processGutenbergText(wrap(STORY, head('Title: Other Book')), plain()),
+    ).toEqual({ ok: false, reason: 'header-mismatch' });
+  });
+
+  it('routes a Translator field continued on an indented line to review', () => {
+    expect(withListed('Translator: Bram Sample,\n    John Modern')).toEqual({
+      ok: false,
+      reason: 'unlisted-translator',
+    });
+  });
+
+  it('routes the listed translator names in another order to review', () => {
+    expect(
+      withListed('Translator: Paul Jean', {
+        name: 'Jean Paul',
+        deathYear: 1900,
+      }),
+    ).toEqual({ ok: false, reason: 'unlisted-translator' });
+  });
+
+  it('routes START and END markers naming different works to review', () => {
+    const text = `${head('')}\n*** START OF THE PROJECT GUTENBERG EBOOK X ***\n\n${STORY}\n\n*** END OF THE PROJECT GUTENBERG EBOOK OTHER ***\n`;
+    expect(processGutenbergText(text, plain())).toEqual({
+      ok: false,
+      reason: 'marker-ambiguous',
+    });
+  });
+
+  it('treats an illustration keyword at the end of a paragraph as unclosed', () => {
+    expect(
+      processGutenbergText(wrap(`${STORY} [Illustration`), plain()),
+    ).toEqual({ ok: false, reason: 'illustration-unclosed' });
+  });
+
+  it('checks a leading byline in linear time', () => {
+    const text = wrap(`By a${'.'.repeat(40_000)}x\n\n${STORY}`);
+    const run = () => {
+      const before = process.cpuUsage();
+      processGutenbergText(text, plain());
+      const used = process.cpuUsage(before);
+      return (used.user + used.system) / 1000;
+    };
+    expect(Math.min(run(), run(), run())).toBeLessThan(200);
+  }, 60_000);
 });

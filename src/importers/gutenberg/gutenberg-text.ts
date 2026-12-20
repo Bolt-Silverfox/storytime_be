@@ -33,9 +33,14 @@ export interface ProcessOptions {
 }
 
 const START =
-  /^[ \t]*\*{3}[ \t]*START OF (?:THE|THIS) PROJECT GUTENBERG EBOOK\b.*\*{3}[ \t]*$/i;
+  /^[ \t]*\*{3}[ \t]*START OF (?:THE|THIS) PROJECT GUTENBERG EBOOK\b(.*)\*{3}[ \t]*$/i;
 const END =
-  /^[ \t]*\*{3}[ \t]*END OF (?:THE|THIS) PROJECT GUTENBERG EBOOK\b.*\*{3}[ \t]*$/i;
+  /^[ \t]*\*{3}[ \t]*END OF (?:THE|THIS) PROJECT GUTENBERG EBOOK\b(.*)\*{3}[ \t]*$/i;
+
+const markerLabel = (line: string, marker: RegExp): string =>
+  matchForm((marker.exec(line)?.[1] ?? '').replace(/\*+$/, ''))
+    .trim()
+    .toLowerCase();
 
 const BOM = new RegExp('^\\ufeff');
 const INVISIBLE = new RegExp('[\\u00ad\\u200b-\\u200d\\u2060\\ufeff]', 'g');
@@ -281,7 +286,7 @@ const TITLE_PAGE_AMBIGUOUS = {
   reason: 'title-page-ambiguous',
 } as const;
 
-const BYLINE = /^[Bb][Yy]\s+(.+?)[\s.]*$/;
+const BYLINE = /^[Bb][Yy]\s+(.+)$/;
 const BYLINE_SHAPE =
   /^[Bb][Yy]\s+\p{Lu}\S*(?:\s+(?:\p{Lu}\S*|and|&|with|(?:de|la|van|von|der|du|le|di|da)\s+\p{Lu}\S*|d['’]\p{Lu}\S*)){0,7}[\s.]*$/u;
 const CREDIT_START =
@@ -308,6 +313,26 @@ const nameTokens = (s: string): string[] =>
     .toLowerCase()
     .split(/[^\p{L}\p{N}]+/u)
     .filter(Boolean);
+
+const containsRun = (words: string[], run: string[]): boolean =>
+  words.some((_w, i) => run.every((t, j) => words[i + j] === t));
+
+const TRANSLATOR_LABEL = /^\s*translator\s*:/i;
+
+function translatorContinues(head: string[]): boolean {
+  return head.some((raw, i) => {
+    const l = raw.normalize('NFKC');
+    if (!TRANSLATOR_LABEL.test(l)) return false;
+    const next = head[i + 1] ?? '';
+    const end = l.trimEnd().toLowerCase();
+    return (
+      end.endsWith(',') ||
+      end.endsWith('&') ||
+      / and$/.test(end.slice(-4)) ||
+      /^\s+\S/.test(next)
+    );
+  });
+}
 
 function isBylineFor(text: string, author: string | null): boolean {
   const m = BYLINE.exec(text);
@@ -339,7 +364,7 @@ function isIllustrationMarker(p: string, j: number): boolean {
   if (p.slice(j, j + 12).toLowerCase() !== 'illustration') return false;
   let k = j + 12;
   while (k < p.length && (p[k] === ' ' || p[k] === '\n')) k++;
-  return MARKER_DELIMITERS.has(p.charAt(k));
+  return k === p.length || MARKER_DELIMITERS.has(p.charAt(k));
 }
 
 function stripIllustrations(p: string): {
@@ -460,6 +485,11 @@ export function processGutenbergText(
   ) {
     return { ok: false, reason: 'marker-ambiguous' };
   }
+  const startLabel = markerLabel(all[startIdx], START);
+  const endLabel = markerLabel(all[startIdx + 1 + endRel], END);
+  if (startLabel && endLabel && startLabel !== endLabel) {
+    return { ok: false, reason: 'marker-ambiguous' };
+  }
   const head = all.slice(0, startIdx);
   const bodyLines = all.slice(startIdx + 1, startIdx + 1 + endRel);
 
@@ -469,7 +499,12 @@ export function processGutenbergText(
   const hTranslator = mf(lineValue(head, 'Translator'));
   const has = (hay: string | null, needle: string) =>
     !!hay && hay.toLowerCase().includes(matchForm(needle).toLowerCase());
+  const conflicting = (field: string) =>
+    new Set(lineValues(head, field).map((v) => matchForm(v).toLowerCase()))
+      .size > 1;
   if (
+    conflicting('Title') ||
+    conflicting('Author') ||
     !has(hTitle, entry.expect.title) ||
     !has(hAuthor, entry.expect.author) ||
     (entry.expect.translator && !has(hTranslator, entry.expect.translator))
@@ -482,7 +517,7 @@ export function processGutenbergText(
   const translators = new Set(
     lineValues(head, 'Translator').map((t) => matchForm(t).toLowerCase()),
   );
-  if (translators.size > 1) {
+  if (translators.size > 1 || translatorContinues(head)) {
     return { ok: false, reason: 'unlisted-translator' };
   }
   if (hTranslator && entry.translator) {
@@ -496,9 +531,7 @@ export function processGutenbergText(
         /\p{L}/u.test(inner) ? ` ${inner} ` : ' ',
       ),
     );
-    const namesAListedName = listedNames.some((n) =>
-      n.every((t) => named.includes(t)),
-    );
+    const namesAListedName = listedNames.some((n) => containsRun(named, n));
     if (!namesAListedName || !named.every((t) => allowed.has(t))) {
       return { ok: false, reason: 'unlisted-translator' };
     }
