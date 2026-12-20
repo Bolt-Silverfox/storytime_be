@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import {
   MAX_MASK_DEPTH,
   maskSourceFieldsForPublic,
@@ -351,10 +352,93 @@ describe('maskSourceFieldsForPublic', () => {
       expect(() => maskSourceFieldsForPublic({ bad })).toThrow('boom');
     });
 
-    it('keeps the same reference for a toJSON value with nothing to mask', () => {
-      const dec = { toJSON: () => '1.50' };
-      const wrapper = { price: dec };
-      expect(maskSourceFieldsForPublic(wrapper)).toBe(wrapper);
+    it('replaces a toJSON value with its single evaluation', () => {
+      const toJSON = jest.fn(() => '1.50');
+      const out = maskSourceFieldsForPublic({ price: { toJSON } });
+      expect(out.price).toBe('1.50');
+      expect(JSON.stringify(out)).toBe('{"price":"1.50"}');
+      expect(toJSON).toHaveBeenCalledTimes(1);
+    });
+
+    it('serialises a Prisma Decimal exactly as before', () => {
+      const row = { rateToUsd: new Prisma.Decimal('1.50000000') };
+      expect(JSON.stringify(maskSourceFieldsForPublic(row))).toBe(
+        JSON.stringify(row),
+      );
+    });
+
+    it('keeps Buffers and native Dates as they are', () => {
+      const when = new Date(0);
+      const buf = Buffer.from('ab');
+      const row = { when, buf };
+      const out = maskSourceFieldsForPublic(row);
+      expect(out).toBe(row);
+      expect(JSON.stringify(out)).toBe(JSON.stringify(row));
+    });
+
+    it('masks what a Date with an overridden toJSON returns, calling it once', () => {
+      const when = new Date(0);
+      const toJSON = jest.fn(() => ({
+        sourceName: 'x',
+        sourceUrl: 'https://www.gutenberg.org/1',
+      }));
+      Object.defineProperty(when, 'toJSON', { value: toJSON });
+      const text = JSON.stringify(maskSourceFieldsForPublic({ when }));
+      expect(text).toBe('{"when":{"sourceName":null,"sourceUrl":null}}');
+      expect(toJSON).toHaveBeenCalledTimes(1);
+    });
+
+    describe('a hook that changes between calls is called once', () => {
+      const unmasked = () => ({
+        licenseCode: 'PD-US',
+        sourceName: 'Project Gutenberg',
+        sourceUrl: 'https://www.gutenberg.org/1',
+      });
+      const hook = (first: () => unknown, second: () => unknown) => {
+        let calls = 0;
+        const fn = jest.fn(() => (calls++ === 0 ? first() : second()));
+        return fn;
+      };
+
+      it.each([
+        ['clean first, unmasked second', () => ({ ok: 1 }), unmasked],
+        ['unmasked first, clean second', unmasked, () => ({ ok: 1 })],
+        ['itself first, unmasked second', null, unmasked],
+      ])('%s', (_label, first, second) => {
+        const row: Record<string, unknown> = { id: 1 };
+        const toJSON = hook(
+          first ??
+            function (this: unknown) {
+              return row;
+            },
+          second,
+        );
+        row.toJSON = function (this: unknown) {
+          return toJSON.call(this) as unknown;
+        };
+        const text = JSON.stringify(maskSourceFieldsForPublic({ row }));
+        expect(text).not.toMatch(/gutenberg/i);
+        expect(toJSON).toHaveBeenCalledTimes(1);
+      });
+
+      it('is called once on an array that returns itself first', () => {
+        const list: unknown[] & { toJSON?: unknown } = [1];
+        const toJSON = hook(() => list, unmasked);
+        list.toJSON = toJSON;
+        const text = JSON.stringify(maskSourceFieldsForPublic({ list }));
+        expect(text).toBe('{"list":[1]}');
+        expect(toJSON).toHaveBeenCalledTimes(1);
+      });
+
+      it('is called once inside an array and inside a projection', () => {
+        const inner = hook(() => ({ ok: 1 }), unmasked);
+        const row = { toJSON: () => ({ nested: { toJSON: inner } }) };
+        const text = JSON.stringify(
+          maskSourceFieldsForPublic([row, { toJSON: inner }]),
+        );
+        expect(text).not.toMatch(/gutenberg/i);
+        expect(inner).toHaveBeenCalledTimes(2);
+      });
     });
 
     it.each([
@@ -748,7 +832,7 @@ describe('maskSourceFieldsForPublic', () => {
       return (JSON.parse(text) as { root: unknown }).root;
     };
 
-    const build = (rand: () => number, cycles: boolean) => {
+    const build = (rand: () => number, cycles: boolean, stateful = false) => {
       const pick = <T>(xs: readonly T[]): T =>
         xs[Math.floor(rand() * xs.length)];
       const shared: object[] = [];
@@ -801,6 +885,14 @@ describe('maskSourceFieldsForPublic', () => {
         credit(o);
         for (let i = 0; i < Math.floor(rand() * 3); i++) {
           o[`k${i}`] = node(depth + 1);
+        }
+        if (stateful && rand() < 0.2) {
+          const clean = { t: 'clean' };
+          const dirty = credit({ licenseCode: 'PD-US', t: 'dirty' });
+          let calls = 0;
+          o.toJSON = function (this: unknown) {
+            return [clean, this, dirty][calls++ % 3];
+          };
         }
         const extra = rand();
         if (extra < 0.1) {
@@ -875,6 +967,21 @@ describe('maskSourceFieldsForPublic', () => {
         }
       }
       expect(mismatches).toEqual([]);
+    });
+
+    it('never leaks on 300 graphs with hooks that change between calls', () => {
+      for (let seed = 1; seed <= 300; seed++) {
+        for (const cycles of [false, true]) {
+          const [x, y] = build(mulberry32(seed), cycles, true);
+          for (const root of [
+            { first: x, second: y },
+            { second: y, first: x },
+          ]) {
+            const text = JSON.stringify(maskSourceFieldsForPublic(root));
+            expect(leaks(JSON.parse(text))).toBe(false);
+          }
+        }
+      }
     });
 
     const isDeepStrictEqualJson = (a: unknown, b: unknown) =>

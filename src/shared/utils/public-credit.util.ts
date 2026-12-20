@@ -52,12 +52,15 @@ const isMaskable = (o: Record<string, unknown>): boolean => {
 
 export const MAX_MASK_DEPTH = 64;
 
-const isWalkable = (v: unknown): v is object =>
-  typeof v === 'object' &&
-  v !== null &&
-  !(v instanceof Date) &&
-  !ArrayBuffer.isView(v) &&
-  !(v instanceof ArrayBuffer);
+const NATIVE_TO_JSON = new Set<unknown>([
+  undefined,
+  Date.prototype.toJSON,
+  Buffer.prototype.toJSON,
+]);
+
+const isNativeLeaf = (v: object): boolean =>
+  (v instanceof Date || ArrayBuffer.isView(v) || v instanceof ArrayBuffer) &&
+  NATIVE_TO_JSON.has((v as { toJSON?: unknown }).toJSON);
 
 type Seen = {
   active: Set<object>;
@@ -90,7 +93,8 @@ function walk(
   forceMask: boolean,
   projected: boolean,
 ): unknown {
-  if (!isWalkable(value)) return value;
+  if (typeof value !== 'object' || value === null) return value;
+  if (!projected && isNativeLeaf(value)) return value;
   if (depth > MAX_MASK_DEPTH || seen.active.has(value)) {
     seen.cut = true;
     return null;
@@ -126,8 +130,7 @@ function walkProjection(
   const json: unknown = toJSON.call(value, key);
   const force = isMaskable(value as Record<string, unknown>);
   if (json === value) return walkOwn(value, seen, depth, force, true);
-  const masked = walk(json, seen, depth + 1, key, force, true);
-  return masked === json ? value : masked;
+  return walk(json, seen, depth + 1, key, force, true);
 }
 
 function walkOwn(
@@ -138,7 +141,7 @@ function walkOwn(
   projected: boolean,
 ): unknown {
   if (Array.isArray(value)) {
-    let copy: unknown[] | null = null;
+    let copy: unknown[] | null = projected ? value.slice() : null;
     for (let i = 0; i < value.length; i++) {
       const next = walk(value[i], seen, depth + 1, String(i), false, false);
       if (next !== value[i]) {
@@ -163,6 +166,7 @@ function walkOwn(
     }
     return copy;
   };
+  if (projected) ensure();
   for (const k of Object.keys(rec)) {
     const next = walk(rec[k], seen, depth + 1, k, false, false);
     if (next !== rec[k]) setOwn(ensure(), k, next);
