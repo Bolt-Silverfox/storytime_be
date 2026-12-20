@@ -48,9 +48,12 @@ needs the link back.
 `PublicCreditInterceptor` (`src/shared/interceptors/public-credit.interceptor.ts`,
 a global `APP_INTERCEPTOR`) applies `maskSourceFieldsForPublic` to every HTTP
 response except `/admin/...` routes, so reviewers still see the source. The
-guest story mapping applies the same helper. The helper copies on write (cached
-objects are never mutated), stops at depth 64 and returns `null` for a cyclic
-back-reference. Not covered: handlers that write the response with `@Res()`,
+guest story mapping applies the same helper. The helper serialises the response
+once with `JSON.stringify`, as the client would receive it, masks the plain JSON
+and returns that plain tree; the input is never mutated. A cycle or a throwing
+`toJSON` fails exactly as it would in an unmasked response. The interceptor
+passes `StreamableFile`, `Buffer` and stream bodies through untouched. Not
+covered: handlers that write the response with `@Res()`,
 websockets, queue payloads and logs. Do not put raw story rows there. The user
 data export uses `@Res()`, but it lists download and favourite link rows and the
 kid's own created stories, none of which carry `sourceName` or `sourceUrl`.
