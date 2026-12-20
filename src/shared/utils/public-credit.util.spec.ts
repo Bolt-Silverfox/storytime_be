@@ -53,6 +53,59 @@ describe('maskSourceFieldsForPublic', () => {
     expect(input).toEqual(copy);
   });
 
+  describe('the forced projection mask', () => {
+    const bookDash = {
+      licenseCode: 'CC-BY-4.0',
+      sourceName: 'bookdash',
+      sourceUrl: 'https://bookdash.org/books/1',
+    };
+
+    it('reads a getter once and keeps the first value’s classification', () => {
+      let reads = 0;
+      const holder = {};
+      Object.defineProperty(holder, 'story', {
+        enumerable: true,
+        get: () => (reads++ === 0 ? bookDash : { licenseCode: 'PD-US' }),
+      });
+      const text = JSON.stringify(maskSourceFieldsForPublic({ holder }));
+      expect(reads).toBe(1);
+      expect(text).toBe(JSON.stringify({ holder: { story: bookDash } }));
+    });
+
+    it('does not fail when a second getter read would throw', () => {
+      let reads = 0;
+      const holder = {};
+      Object.defineProperty(holder, 'story', {
+        enumerable: true,
+        get: () => {
+          if (reads++ > 0) throw new Error('second read');
+          return bookDash;
+        },
+      });
+      expect(() => maskSourceFieldsForPublic({ holder })).not.toThrow();
+    });
+
+    it.each([
+      ['a Number', () => new Number(7)],
+      ['a String', () => new String('s')],
+      ['a Boolean', () => new Boolean(false)],
+    ])(
+      'unboxes %s returned by a PD-US row’s toJSON, as JSON.stringify does',
+      (_label, box) => {
+        const row = { licenseCode: 'PD-US', toJSON: box };
+        expect(JSON.stringify(maskSourceFieldsForPublic({ row }))).toBe(
+          JSON.stringify({ row }),
+        );
+      },
+    );
+
+    it('throws on a BigInt box returned by a PD-US row’s toJSON, as JSON.stringify does', () => {
+      const row = { licenseCode: 'PD-US', toJSON: () => Object(BigInt(1)) };
+      expect(() => JSON.stringify({ row })).toThrow(TypeError);
+      expect(() => maskSourceFieldsForPublic({ row })).toThrow(TypeError);
+    });
+  });
+
   describe('returns what the client would receive, masked', () => {
     const asClient = (v: unknown): unknown => JSON.parse(JSON.stringify(v));
 
@@ -808,7 +861,12 @@ describe('maskSourceFieldsForPublic', () => {
         function (this: unknown, key: string, value: unknown) {
           if (value === null || typeof value !== 'object') return value;
           if (Array.isArray(value)) return value;
-          const orig = (this as Rec)[key];
+          if ([Number, String, Boolean].some((c) => value instanceof c)) {
+            return value;
+          }
+          const slot = Object.getOwnPropertyDescriptor(this, key);
+          if (!slot || !('value' in slot)) return value;
+          const orig: unknown = slot.value;
           if (orig === value || orig === null || typeof orig !== 'object') {
             return value;
           }
@@ -924,11 +982,22 @@ describe('maskSourceFieldsForPublic', () => {
           const b = credit({ t: 'b' });
           o.toJSON = (k: string) => (k.length % 2 ? a : b);
         } else if (extra < 0.45) {
-          const captured = node(depth + 1);
+          const viaGetter = credit({ via: 'getter' });
+          const captured =
+            rand() < 0.5
+              ? node(depth + 1)
+              : credit({ licenseCode: 'PD-US', toJSON: () => viaGetter });
           Object.defineProperty(o, 'g', {
             get: () => captured,
             enumerable: true,
           });
+        } else if (extra < 0.5) {
+          const box = pick<() => unknown>([
+            () => new Number(7),
+            () => new String('s'),
+            () => new Boolean(false),
+          ]);
+          o.toJSON = box;
         }
         stack.pop();
         if (rand() < 0.3) shared.push(o);

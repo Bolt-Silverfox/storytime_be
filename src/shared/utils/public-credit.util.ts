@@ -59,9 +59,17 @@ function nullSourceKeys(target: Row): void {
   for (const k of MASKED_KEYS) if (k in target) target[k] = null;
 }
 
+const isBoxed = (v: object): boolean =>
+  v instanceof Number ||
+  v instanceof String ||
+  v instanceof Boolean ||
+  v instanceof BigInt;
+
 function maskProjection(this: unknown, key: string, value: unknown): unknown {
-  if (!isObject(value) || Array.isArray(value)) return value;
-  const original = (this as Row)[key];
+  if (!isObject(value) || Array.isArray(value) || isBoxed(value)) return value;
+  const slot = Object.getOwnPropertyDescriptor(this, key);
+  if (!slot || !('value' in slot)) return value;
+  const original: unknown = slot.value;
   if (
     original === value ||
     !isObject(original) ||
