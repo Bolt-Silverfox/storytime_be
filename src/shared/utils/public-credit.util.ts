@@ -21,8 +21,9 @@ const isGutenbergHost = (host: string): boolean =>
 
 function parseSourceUrl(raw: string): URL | null {
   const url = raw.trim();
-  if (/^\/(?!\/)/.test(url)) return null;
-  return URL.parse(url) ?? URL.parse(`https://${url}`);
+  if (/^\/(?![/\\])/.test(url)) return null;
+  const parsed = URL.parse(url);
+  return parsed?.hostname ? parsed : URL.parse(`https://${url}`);
 }
 
 function isGutenbergUrl(raw: string): boolean {

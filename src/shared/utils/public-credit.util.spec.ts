@@ -194,6 +194,68 @@ describe('maskSourceFieldsForPublic', () => {
       expect(out.sourceName).toBeNull();
     });
 
+    it.each([
+      'gutenberg.org:443/ebooks/1',
+      'mirrors.xmission.com:443/gutenberg/1/2',
+      'https://gutenberg.org:443/x',
+      'ftp://gutenberg.org/x',
+      'ftp://ftp.ibiblio.org/pub/docs/books/gutenberg/1',
+      'file://gutenberg.org/x',
+      'mailto:x@gutenberg.org',
+      'user@gutenberg.org/x',
+      'https://user:pw@gutenberg.org/x',
+      'gutenberg.org./x',
+      'HTTPS://WWW.GUTENBERG.ORG/X',
+      'https://ｇｕｔｅｎｂｅｒｇ.org/x',
+      'https:\\\\gutenberg.org\\x',
+      'https:gutenberg.org/x',
+      '\\\\gutenberg.org/x',
+      '/\\gutenberg.org/x',
+      '\tgutenberg.org/x\n',
+      'https://guten\tberg.org/x',
+    ])('masks a link whose parsed host is a Gutenberg site: %j', (url) => {
+      const out = maskSourceFieldsForPublic({
+        licenseCode: 'CC-BY-4.0',
+        sourceName: 'storyweaver',
+        sourceUrl: url,
+      });
+      expect(out.sourceUrl).toBeNull();
+      expect(out.sourceName).toBeNull();
+    });
+
+    it.each([
+      'example.org:443/gutenberg/x',
+      'localhost:3000/gutenberg',
+      'javascript:alert(1)',
+      'mailto:a@b',
+      'data:text/plain,gutenberg',
+      'http://[::1]/gutenberg',
+      '[::1]:80/gutenberg',
+      'https://[gutenberg.org]/x',
+      'https://gutenberg.org@example.org/x',
+      'https://gutenberg.org%2F@example.org/x',
+      'https://gutenbërg.org/x',
+      'https://www.gutenberg.org:abc/x',
+      'gutenberg.org:abc/x',
+      'https://gutenberg.org\u0000/x',
+      '\u0000gutenberg.org',
+      '#gutenberg',
+      '   ',
+      '',
+    ])(
+      'keeps a link whose parsed host is not a Gutenberg site, or that has no host: %j',
+      (url) => {
+        const row = {
+          licenseCode: 'CC-BY-4.0',
+          sourceName: 'storyweaver',
+          sourceUrl: url,
+        };
+        const out = maskSourceFieldsForPublic(row);
+        expect(out.sourceUrl).toBe(url);
+        expect(out.sourceName).toBe('storyweaver');
+      },
+    );
+
     it('never returns an unmasked row through a cyclic back-reference', () => {
       const cyc: any = { story: pd() };
       cyc.self = cyc;
