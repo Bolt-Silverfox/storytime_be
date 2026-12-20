@@ -234,9 +234,16 @@ Once a qualifying story exists, rolling back to a build without the mask can
 return its `sourceName` and `sourceUrl`. Unpublishing does not prevent this
 on every path:
 
-- A kid's completed history (`GET /stories/library/:kidId/completed`) filters on
-  `isDeleted` only, not `isPublished`, so it keeps returning an unpublished
-  story the kid has finished.
+- Unpublishing hides a story from a kid's continue-reading and completed lists
+  (`GET /stories/library/:kidId/continue-reading` and `.../completed`) and from
+  the parent's own continue-reading and completed lists: all four queries in
+  `PrismaStoryProgressRepository` require `story.isPublished = true`. This
+  holds only for builds that include that filter. An older build you roll back
+  to may still return them.
+- Still not filtered by `isPublished`, so the mask is the only control there:
+  - parent favourites (`GET /parent-favorites`) select by `userId` only;
+  - a kid's created list (`GET /stories/library/:kidId/created`) selects by
+    `creatorKidId` and `isDeleted`.
 - `GET /stories/recommendations/top-picks` (30 minutes) and `GET /stories/top-picks-from-us`
   (24 hours) are cached by `CacheInterceptor` before the mask runs. The cache
   holds the raw rows. Publishing or unpublishing a story only clears
@@ -254,8 +261,10 @@ rollback cannot wait, then before the older build serves traffic:
 2. Delete the `recommendations:top-picks` and `top-picks-from-us` keys from
    Redis, and restart every instance to empty its in-memory tier. Otherwise,
    wait 24 hours for both entries to expire.
-3. Keep the completed-history route out of service, or accept that it returns
-   the source fields of finished qualifying stories.
+3. Keep parent favourites out of service, or accept that they return the source
+   fields of favourited qualifying stories. Do the same for continue-reading
+   and completed lists if the build you roll back to does not filter them by
+   `isPublished`.
 
 Republish only after the mask is deployed and verified again. Nothing here
 retracts a value that was already sent.
