@@ -52,7 +52,7 @@ Routes that return a story row, so `sourceName` and `sourceUrl` can be present:
 | `GET /stories/library/:kidId/continue-reading`, `.../completed`, `GET /stories/user/library/continue-reading`, `.../completed` | yes, in builds that include the progress filter (#773); an older build may not |
 | `GET /stories/library/:kidId/downloads`, `GET /stories/favorites/:kidId` | yes |
 | `GET /stories/recommendations/top-picks`, `GET /stories/top-picks-from-us` | yes, but these are cached raw (see below) |
-| `GET /stories/recommendations/kid/:kidId` | **no** (`story: true`, no publication filter) |
+| `GET /stories/recommendations/kid/:kidId` (signed-in parent's recommendation list) | **no**: filters on `kidId` and the recommendation's own `isDeleted`, joins the current story with `story: true` and returns it whole. A recommendation created while the story was published keeps returning the full row, source fields included, after the story is unpublished or deleted |
 | `GET /stories/daily-challenge`, `.../daily-challenge/today`, `.../daily-challenge/kid/:kidId/week` | **no** (`story: true`) |
 | `GET /stories/auth/restrict/:kidId` | **no**: filters on `kidId` only and spreads the full story |
 | `POST /stories/recommend` | rejects an unpublished story; returns the recommendation with `story: true` |
