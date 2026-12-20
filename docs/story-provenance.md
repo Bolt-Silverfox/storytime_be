@@ -215,68 +215,10 @@ and redeploy at a quieter time.
 
 ## Rollout order
 
-The mask runs in this backend only. An instance running an older build returns
-`sourceName` and `sourceUrl` unmasked, and a value already sent cannot be taken
-back.
-
-1. Deploy this backend to every instance that serves public traffic.
-2. Verify the mask on each of them: a public story response for a `PD-US` row
-   returns `sourceName` and `sourceUrl` as `null`, and the same story under
-   `/admin/...` still shows them.
-3. Only then create, seed or import any story that qualifies for the mask. Keep
-   imported stories unpublished (`isPublished: false`) until step 2 is done.
-   `prisma/seeds/stories.seed.ts` does not set `isPublished`, so seeded stories
-   are published by default; do not seed qualifying stories before step 2.
-
-### Rollback
-
-The mask runs inside each API process. While any instance runs a build
-without it, that instance returns `sourceName` and `sourceUrl` unmasked on
-every path that returns full story rows. Mixed-version serving is the
-operational risk. Unpublishing reduces it only on paths that filter on
-`isPublished`.
-
-Public read paths that can carry a story (this build):
-
-| Path | Source fields in the response | Hides unpublished stories |
-| --- | --- | --- |
-| `GET /stories/:id` | yes, full row | yes (404) |
-| `GET /stories`, `GET /stories/homepage/parent` | yes, full rows | yes |
-| `GET /stories/library/:kidId/continue-reading`, `.../completed`, `GET /stories/user/library/continue-reading`, `.../completed` | yes, full rows | yes, in builds that include the progress filter; an older build may not |
-| `GET /stories/library/:kidId/downloads`, `GET /stories/favorites/:kidId` | yes, full rows | yes |
-| `GET /stories/recommendations/top-picks`, `GET /stories/top-picks-from-us` | yes, full rows, cached raw (see below) | yes, but a cached entry keeps the row until it expires |
-| `GET /stories/recommendations/kid/:kidId` | yes, full row (`story: true`) | no |
-| `GET /stories/daily-challenge`, `.../daily-challenge/today`, `.../daily-challenge/kid/:kidId/week` | yes, full row (`story: true`) | no |
-| `GET /stories/daily-challenge/kid/:kidId`, `.../daily-challenge/assignment/:id` | no, assignment fields only | n/a |
-| `GET /stories/library/:kidId/created` | yes, full rows; the kid's own generated stories; no create or generate path sets their source fields | no |
-| `GET /guest/stories/:storyId` | yes, explicit fields, masked by the same helper | yes |
-| `GET /guest/history` | no, explicit fields without source | yes |
-| `GET /parent-favorites` | no, explicit fields without source | no |
-| `GET /stories/story-path/...`, `GET /stories/progress/...`, `GET /stories/user/progress/:storyId` | no story row | n/a |
-
-`GET /stories/recommendations/top-picks` (30 minutes) and
-`GET /stories/top-picks-from-us` (24 hours) are cached by `CacheInterceptor`
-before the mask runs, so the cache holds raw rows. Publishing or unpublishing a
-story only clears `admin:story:stats`. The cache has an in-memory tier on each
-instance and a shared Redis tier.
-
-`PATCH /admin/stories/:storyId/publish` flips `isPublished`; it does not set a
-value. Read the story's current state before retrying a failed call.
-
-Rollback is safe only when every reader path above that returns source fields
-is masked. Keep the mask on every serving instance, or, if a rollback cannot
-wait, before the older build serves traffic:
-
-1. Unpublish every qualifying story and check that each is unpublished.
-2. Delete the `recommendations:top-picks` and `top-picks-from-us` keys from
-   Redis and restart every instance to empty its in-memory tier, or wait 24
-   hours for both entries to expire.
-3. Take out of service, or accept the exposure on, the paths that return full
-   rows without an `isPublished` filter: kid recommendations and the three
-   daily-challenge routes that include the story, when they reference a
-   qualifying story, plus the
-   continue-reading and completed lists if the target build lacks the progress
-   filter.
-
-Republish only after the mask is deployed and verified again. Nothing here
-retracts a value that was already sent.
+The mask runs inside each API process, so an instance on an older build returns
+`sourceName` and `sourceUrl` unmasked. Deploy this build to every instance that
+serves public traffic and verify the mask on each (a public response for a
+`PD-US` story returns both fields as `null`; the same story under `/admin/...`
+still shows them) before any story with a populated `sourceName` or `sourceUrl`
+is published. Imported stories stay unpublished until then. The full rollout and
+rollback procedure lives with the importer in `docs/gutenberg-import-rollout.md`.
