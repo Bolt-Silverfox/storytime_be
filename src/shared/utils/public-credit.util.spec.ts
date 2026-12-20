@@ -641,6 +641,7 @@ describe('maskSourceFieldsForPublic', () => {
 
   describe('seeded fuzz against a JSON.stringify replacer reference', () => {
     const KEYS = ['sourceName', 'sourceUrl'];
+    const GUTENBERG_URL = 'https://www.gutenberg.org/1';
     type Rec = Record<string, unknown>;
 
     const mulberry32 = (seed: number) => () => {
@@ -654,8 +655,7 @@ describe('maskSourceFieldsForPublic', () => {
     const refMaskable = (o: Rec): boolean =>
       o.licenseCode === 'PD-US' ||
       (typeof o.sourceName === 'string' && /gutenberg/i.test(o.sourceName)) ||
-      (typeof o.sourceUrl === 'string' &&
-        o.sourceUrl.includes('gutenberg.org'));
+      o.sourceUrl === GUTENBERG_URL;
 
     const reference = (input: unknown): unknown => {
       const depthOf = new WeakMap<object, number>();
@@ -702,7 +702,7 @@ describe('maskSourceFieldsForPublic', () => {
         const lic = pick(['PD-US', 'CC-BY-4.0', undefined]);
         const name = pick(['archive', ' Gutenberg ', undefined]);
         const url = pick([
-          'https://www.gutenberg.org/1',
+          GUTENBERG_URL,
           'https://storyweaver.org.in/x',
           undefined,
         ]);
