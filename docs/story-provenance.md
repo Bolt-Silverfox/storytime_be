@@ -230,41 +230,53 @@ back.
 
 ### Rollback
 
-Once a qualifying story exists, rolling back to a build without the mask can
-return its `sourceName` and `sourceUrl`. Unpublishing does not prevent this
-on every path:
+The mask runs inside each API process. While any instance runs a build
+without it, that instance returns `sourceName` and `sourceUrl` unmasked on
+every path that returns full story rows. Mixed-version serving is the
+operational risk. Unpublishing reduces it only on paths that filter on
+`isPublished`.
 
-- Unpublishing hides a story from a kid's continue-reading and completed lists
-  (`GET /stories/library/:kidId/continue-reading` and `.../completed`) and from
-  the parent's own continue-reading and completed lists: all four queries in
-  `PrismaStoryProgressRepository` require `story.isPublished = true`. This
-  holds only for builds that include that filter. An older build you roll back
-  to may still return them.
-- Still not filtered by `isPublished`, so the mask is the only control there:
-  - parent favourites (`GET /parent-favorites`) select by `userId` only;
-  - a kid's created list (`GET /stories/library/:kidId/created`) selects by
-    `creatorKidId` and `isDeleted`.
-- `GET /stories/recommendations/top-picks` (30 minutes) and `GET /stories/top-picks-from-us`
-  (24 hours) are cached by `CacheInterceptor` before the mask runs. The cache
-  holds the raw rows. Publishing or unpublishing a story only clears
-  `admin:story:stats`. The cache has an in-memory tier on each instance and a
-  shared Redis tier.
-- `PATCH /admin/stories/:storyId/publish` flips `isPublished`; it does not set a
-  value. Read the story's current state before retrying a failed call.
+Public read paths that can carry a story (this build):
 
-So rollback is safe only when every reader path is masked. Either keep the mask
-on every serving instance, or take the affected read paths out of service
-before an older build serves them. Unpublishing alone is not enough. If a
-rollback cannot wait, then before the older build serves traffic:
+| Path | Source fields in the response | Hides unpublished stories |
+| --- | --- | --- |
+| `GET /stories/:id` | yes, full row | yes (404) |
+| `GET /stories`, `GET /stories/homepage/parent` | yes, full rows | yes |
+| `GET /stories/library/:kidId/continue-reading`, `.../completed`, `GET /stories/user/library/continue-reading`, `.../completed` | yes, full rows | yes, in builds that include the progress filter; an older build may not |
+| `GET /stories/library/:kidId/downloads`, `GET /stories/favorites/:kidId` | yes, full rows | yes |
+| `GET /stories/recommendations/top-picks`, `GET /stories/top-picks-from-us` | yes, full rows, cached raw (see below) | yes, but a cached entry keeps the row until it expires |
+| `GET /stories/recommendations/kid/:kidId` | yes, full row (`story: true`) | no |
+| `GET /stories/daily-challenge`, `.../daily-challenge/today`, `.../daily-challenge/kid/:kidId/week` | yes, full row (`story: true`) | no |
+| `GET /stories/daily-challenge/kid/:kidId`, `.../daily-challenge/assignment/:id` | no, assignment fields only | n/a |
+| `GET /stories/library/:kidId/created` | yes, full rows; the kid's own generated stories; no create or generate path sets their source fields | no |
+| `GET /guest/stories/:storyId` | yes, explicit fields, masked by the same helper | yes |
+| `GET /guest/history` | no, explicit fields without source | yes |
+| `GET /parent-favorites` | no, explicit fields without source | no |
+| `GET /stories/story-path/...`, `GET /stories/progress/...`, `GET /stories/user/progress/:storyId` | no story row | n/a |
+
+`GET /stories/recommendations/top-picks` (30 minutes) and
+`GET /stories/top-picks-from-us` (24 hours) are cached by `CacheInterceptor`
+before the mask runs, so the cache holds raw rows. Publishing or unpublishing a
+story only clears `admin:story:stats`. The cache has an in-memory tier on each
+instance and a shared Redis tier.
+
+`PATCH /admin/stories/:storyId/publish` flips `isPublished`; it does not set a
+value. Read the story's current state before retrying a failed call.
+
+Rollback is safe only when every reader path above that returns source fields
+is masked. Keep the mask on every serving instance, or, if a rollback cannot
+wait, before the older build serves traffic:
 
 1. Unpublish every qualifying story and check that each is unpublished.
 2. Delete the `recommendations:top-picks` and `top-picks-from-us` keys from
-   Redis, and restart every instance to empty its in-memory tier. Otherwise,
-   wait 24 hours for both entries to expire.
-3. Keep parent favourites out of service, or accept that they return the source
-   fields of favourited qualifying stories. Do the same for continue-reading
-   and completed lists if the build you roll back to does not filter them by
-   `isPublished`.
+   Redis and restart every instance to empty its in-memory tier, or wait 24
+   hours for both entries to expire.
+3. Take out of service, or accept the exposure on, the paths that return full
+   rows without an `isPublished` filter: kid recommendations and the three
+   daily-challenge routes that include the story, when they reference a
+   qualifying story, plus the
+   continue-reading and completed lists if the target build lacks the progress
+   filter.
 
 Republish only after the mask is deployed and verified again. Nothing here
 retracts a value that was already sent.
