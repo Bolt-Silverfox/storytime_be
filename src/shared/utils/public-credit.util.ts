@@ -59,12 +59,12 @@ const isWalkable = (v: unknown): v is object =>
   !ArrayBuffer.isView(v) &&
   !(v instanceof ArrayBuffer);
 
-type Seen = { active: Set<object>; done: Map<object, unknown>[] };
+type Seen = { active: Set<object>; done: Map<string, Map<object, unknown>> };
 
 export function maskSourceFieldsForPublic<T>(value: T): T {
   const seen: Seen = {
     active: new Set(),
-    done: [new Map(), new Map(), new Map(), new Map()],
+    done: new Map(),
   };
   return walk(value, seen, 0, '', false, false) as T;
 }
@@ -89,7 +89,9 @@ function walk(
   if (depth > MAX_MASK_DEPTH) return null;
   const toJSON = projected ? undefined : (value as { toJSON?: unknown }).toJSON;
   if (seen.active.has(value)) return null;
-  const done = seen.done[(forceMask ? 1 : 0) + (projected ? 2 : 0)];
+  const doneKey = `${depth}:${forceMask}:${projected}`;
+  let done = seen.done.get(doneKey);
+  if (!done) seen.done.set(doneKey, (done = new Map<object, unknown>()));
   if (done.has(value)) return done.get(value);
 
   seen.active.add(value);
@@ -149,7 +151,10 @@ function walkOwn(
       ? {}
       : (Object.create(Object.getPrototypeOf(rec) as object | null) as object);
     for (const k of Object.keys(rec)) {
-      if (!(projected && k === 'toJSON')) setOwn(copy, k, rec[k]);
+      const v = rec[k];
+      if (!(projected && k === 'toJSON' && typeof v === 'function')) {
+        setOwn(copy, k, v);
+      }
     }
     return copy;
   };

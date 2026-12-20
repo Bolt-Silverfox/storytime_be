@@ -1,4 +1,7 @@
-import { maskSourceFieldsForPublic } from './public-credit.util';
+import {
+  MAX_MASK_DEPTH,
+  maskSourceFieldsForPublic,
+} from './public-credit.util';
 
 const pd = (over = {}) => ({
   id: 's1',
@@ -580,5 +583,241 @@ describe('maskSourceFieldsForPublic', () => {
       };
       expect(serialise({ row })).toEqual({ row: { ok: 1, bad: null } });
     });
+
+    it.each([
+      ['a string', 'metadata'],
+      ['an object', { a: 1 }],
+      ['null', null],
+      ['undefined', undefined],
+      ['a number', 42],
+    ])(
+      'keeps a toJSON data property that is %s on a masked projection',
+      (_label, data) => {
+        const row = {
+          toJSON: () => ({ ...pd(), toJSON: data }),
+        };
+        const plain = JSON.parse(JSON.stringify({ row })) as {
+          row: Record<string, unknown>;
+        };
+        expect(serialise({ row })).toEqual({
+          row: { ...plain.row, sourceName: null, sourceUrl: null },
+        });
+      },
+    );
+
+    it('drops a callable toJSON on a masked projection without calling it', () => {
+      const hook = jest.fn(() => ({ leaked: true }));
+      const row = { toJSON: () => ({ ...pd(), toJSON: hook }) };
+      const out = serialise({ row }) as { row: Record<string, unknown> };
+      expect(out.row.sourceName).toBeNull();
+      expect(out.row).not.toHaveProperty('leaked');
+      expect(hook).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('a value cut by the depth cap is not reused at a shallower position', () => {
+    const build = () => {
+      const shared = { child: { ok: 1 } };
+      let wrapped: unknown = shared;
+      for (let i = 0; i < 63; i++) wrapped = { child: wrapped };
+      return { shared, wrapped };
+    };
+
+    it('deep occurrence first', () => {
+      const { shared, wrapped } = build();
+      const out = maskSourceFieldsForPublic({ deep: wrapped, shallow: shared });
+      expect(out.shallow).toEqual({ child: { ok: 1 } });
+    });
+
+    it('shallow occurrence first', () => {
+      const { shared, wrapped } = build();
+      const out = maskSourceFieldsForPublic({ shallow: shared, deep: wrapped });
+      expect(out.shallow).toEqual({ child: { ok: 1 } });
+      let cur = out.deep as { child: unknown };
+      for (let i = 0; i < 63; i++) cur = cur.child as { child: unknown };
+      expect(cur).toEqual({ child: null });
+    });
+  });
+
+  describe('seeded fuzz against a JSON.stringify replacer reference', () => {
+    const KEYS = ['sourceName', 'sourceUrl'];
+    type Rec = Record<string, unknown>;
+
+    const mulberry32 = (seed: number) => () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = seed;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+
+    const refMaskable = (o: Rec): boolean =>
+      o.licenseCode === 'PD-US' ||
+      (typeof o.sourceName === 'string' && /gutenberg/i.test(o.sourceName)) ||
+      (typeof o.sourceUrl === 'string' &&
+        o.sourceUrl.includes('gutenberg.org'));
+
+    const reference = (input: unknown): unknown => {
+      const depthOf = new WeakMap<object, number>();
+      const top = { root: input };
+      depthOf.set(top, -1);
+      const text = JSON.stringify(
+        top,
+        function (this: unknown, key: string, value: unknown) {
+          if (value === top) return value;
+          const holder = this as Rec;
+          const holderDepth = depthOf.get(holder);
+          if (holderDepth === undefined) return value;
+          if (value === null || typeof value !== 'object') return value;
+          const orig = holder[key];
+          if (orig instanceof Date || ArrayBuffer.isView(orig)) return value;
+          const projected = orig !== value;
+          const depth = holderDepth + 1 + (projected ? 1 : 0);
+          if (depth > MAX_MASK_DEPTH) return null;
+          if (Array.isArray(value)) {
+            const arr = value.slice();
+            depthOf.set(arr, depth);
+            return arr;
+          }
+          const rec = value as Rec;
+          const copy: Rec = { ...rec };
+          if ((projected && refMaskable(orig as Rec)) || refMaskable(rec)) {
+            for (const k of KEYS) {
+              if (k in rec && rec[k] !== null) copy[k] = null;
+            }
+          }
+          depthOf.set(copy, depth);
+          return copy;
+        },
+      );
+      return (JSON.parse(text) as { root: unknown }).root;
+    };
+
+    const build = (rand: () => number, cycles: boolean) => {
+      const pick = <T>(xs: readonly T[]): T =>
+        xs[Math.floor(rand() * xs.length)];
+      const shared: object[] = [];
+      const stack: object[] = [];
+      const credit = (o: Rec) => {
+        const lic = pick(['PD-US', 'CC-BY-4.0', undefined]);
+        const name = pick(['archive', ' Gutenberg ', undefined]);
+        const url = pick([
+          'https://www.gutenberg.org/1',
+          'https://storyweaver.org.in/x',
+          undefined,
+        ]);
+        if (lic) o.licenseCode = lic;
+        if (name && !('sourceName' in o)) o.sourceName = name;
+        if (url) o.sourceUrl = url;
+        return o;
+      };
+      const leaf = () =>
+        pick<unknown>(['x', 1, null, true, new Date(0), Buffer.from('ab')]);
+      const node = (depth: number): unknown => {
+        const r = rand();
+        if (depth > 70 || r < 0.15) return leaf();
+        if (r < 0.25 && shared.length) return pick(shared);
+        if (cycles && r < 0.3 && stack.length) return pick(stack);
+        if (r < 0.33) {
+          let n: unknown = shared.length ? pick(shared) : credit({});
+          const len = 50 + Math.floor(rand() * 21);
+          for (let i = 0; i < len; i++) n = { child: n };
+          return n;
+        }
+        if (r < 0.45) {
+          const arr: unknown[] = [];
+          stack.push(arr);
+          for (let i = 0; i < 1 + Math.floor(rand() * 3); i++) {
+            arr.push(node(depth + 1));
+          }
+          stack.pop();
+          if (rand() < 0.3) shared.push(arr);
+          return arr;
+        }
+        const o: Rec =
+          rand() < 0.1
+            ? (Object.create({
+                get sourceName() {
+                  return 'archive';
+                },
+              }) as Rec)
+            : {};
+        stack.push(o);
+        credit(o);
+        for (let i = 0; i < Math.floor(rand() * 3); i++) {
+          o[`k${i}`] = node(depth + 1);
+        }
+        const extra = rand();
+        if (extra < 0.1) {
+          o.toJSON = pick<unknown>(['meta', 0, { a: 1 }, null]);
+        } else if (extra < 0.2) {
+          o.toJSON = function (this: unknown) {
+            return this;
+          };
+        } else if (extra < 0.32) {
+          const projection = credit({ p: node(depth + 1) });
+          if (rand() < 0.3) projection.toJSON = () => ({ hidden: 1 });
+          const fresh = rand() < 0.5;
+          o.toJSON = () => (fresh ? { ...projection } : projection);
+        } else if (extra < 0.38) {
+          const a = credit({ t: 'a' });
+          const b = credit({ t: 'b' });
+          o.toJSON = (k: string) => (k.length % 2 ? a : b);
+        } else if (extra < 0.45) {
+          const captured = node(depth + 1);
+          Object.defineProperty(o, 'g', {
+            get: () => captured,
+            enumerable: true,
+          });
+        }
+        stack.pop();
+        if (rand() < 0.3) shared.push(o);
+        return o;
+      };
+      return [node(0), node(0)];
+    };
+
+    const leaks = (v: unknown): boolean => {
+      if (v === null || typeof v !== 'object') return false;
+      if (Array.isArray(v)) return v.some(leaks);
+      const rec = v as Rec;
+      if (refMaskable(rec) && KEYS.some((k) => rec[k] != null)) return true;
+      return Object.values(rec).some(leaks);
+    };
+
+    it('matches the reference on 300 acyclic graphs in both key orders', () => {
+      const mismatches: number[] = [];
+      for (let seed = 1; seed <= 300; seed++) {
+        const [x, y] = build(mulberry32(seed), false);
+        for (const root of [
+          { first: x, second: y },
+          { second: y, first: x },
+        ]) {
+          const actual: unknown = JSON.parse(
+            JSON.stringify(maskSourceFieldsForPublic(root)),
+          );
+          if (!isDeepStrictEqualJson(actual, reference(root))) {
+            mismatches.push(seed);
+          }
+        }
+      }
+      expect(mismatches).toEqual([]);
+    });
+
+    it('never throws or leaks on 300 graphs with cycles', () => {
+      for (let seed = 1; seed <= 300; seed++) {
+        const [x, y] = build(mulberry32(seed), true);
+        for (const root of [
+          { first: x, second: y },
+          { second: y, first: x },
+        ]) {
+          const text = JSON.stringify(maskSourceFieldsForPublic(root));
+          expect(leaks(JSON.parse(text))).toBe(false);
+        }
+      }
+    });
+
+    const isDeepStrictEqualJson = (a: unknown, b: unknown) =>
+      JSON.stringify(a) === JSON.stringify(b);
   });
 });

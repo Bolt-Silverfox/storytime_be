@@ -228,5 +228,34 @@ back.
    `prisma/seeds/stories.seed.ts` does not set `isPublished`, so seeded stories
    are published by default; do not seed qualifying stories before step 2.
 
-Rollback: unpublish every story that qualifies for the mask first, then roll
-back. Republish only after the mask is deployed and verified again.
+### Rollback
+
+Once a qualifying story exists, rolling back to a build without the mask can
+return its `sourceName` and `sourceUrl`. Unpublishing does not prevent this
+on every path:
+
+- A kid's completed history (`GET /stories/library/:kidId/completed`) filters on
+  `isDeleted` only, not `isPublished`, so it keeps returning an unpublished
+  story the kid has finished.
+- `GET /stories/recommendations/top-picks` (30 minutes) and `GET /stories/top-picks-from-us`
+  (24 hours) are cached by `CacheInterceptor` before the mask runs. The cache
+  holds the raw rows. Publishing or unpublishing a story only clears
+  `admin:story:stats`. The cache has an in-memory tier on each instance and a
+  shared Redis tier.
+- `PATCH /admin/stories/:storyId/publish` flips `isPublished`; it does not set a
+  value. Read the story's current state before retrying a failed call.
+
+So rollback is safe only when every reader path is masked. Either keep the mask
+on every serving instance, or take the affected read paths out of service
+before an older build serves them. Unpublishing alone is not enough. If a
+rollback cannot wait, then before the older build serves traffic:
+
+1. Unpublish every qualifying story and check that each is unpublished.
+2. Delete the `recommendations:top-picks` and `top-picks-from-us` keys from
+   Redis, and restart every instance to empty its in-memory tier. Otherwise,
+   wait 24 hours for both entries to expire.
+3. Keep the completed-history route out of service, or accept that it returns
+   the source fields of finished qualifying stories.
+
+Republish only after the mask is deployed and verified again. Nothing here
+retracts a value that was already sent.
