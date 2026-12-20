@@ -1,9 +1,5 @@
 import { Prisma } from '@prisma/client';
-import {
-  MAX_MASK_DEPTH,
-  MAX_MASK_PASSES,
-  maskSourceFieldsForPublic,
-} from './public-credit.util';
+import { maskSourceFieldsForPublic } from './public-credit.util';
 
 const pd = (over = {}) => ({
   id: 's1',
@@ -57,31 +53,92 @@ describe('maskSourceFieldsForPublic', () => {
     expect(input).toEqual(copy);
   });
 
-  it('returns the same reference when nothing needs masking', () => {
-    const o = { a: [1, 2], b: { c: 'd' } };
-    expect(maskSourceFieldsForPublic(o)).toBe(o);
-  });
+  describe('returns what the client would receive, masked', () => {
+    const asClient = (v: unknown): unknown => JSON.parse(JSON.stringify(v));
 
-  it('keeps Dates, Buffers and nulls, and survives cycles', () => {
-    const d = new Date();
-    const cyc: any = { name: 'c', story: pd(), when: d };
-    cyc.self = cyc;
-    const out = maskSourceFieldsForPublic(cyc);
-    expect(out.when).toBe(d);
-    expect(out.story.sourceName).toBeNull();
-    expect(maskSourceFieldsForPublic(null)).toBeNull();
-    expect(maskSourceFieldsForPublic('x')).toBe('x');
-  });
+    it('returns plain JSON: Dates as strings, functions and undefined dropped', () => {
+      const when = new Date(0);
+      const input = { when, fn: () => 1, gone: undefined, n: 1, story: pd() };
+      expect(maskSourceFieldsForPublic(input)).toEqual({
+        when: when.toISOString(),
+        n: 1,
+        story: { ...pd(), sourceName: null, sourceUrl: null },
+      });
+    });
 
-  it('works on class instances without losing their prototype', () => {
-    class Dto {
-      licenseCode = 'PD-US';
-      sourceName: string | null = 'gutenberg';
-      sourceUrl: string | null = 'https://x';
-    }
-    const out = maskSourceFieldsForPublic(new Dto());
-    expect(out).toBeInstanceOf(Dto);
-    expect(out.sourceName).toBeNull();
+    it.each([
+      ['null', null],
+      ['a string', 'x'],
+      ['a number', 5],
+      ['an array', [1, 'a', null]],
+    ])('returns %s as the client would receive it', (_label, v) => {
+      expect(maskSourceFieldsForPublic(v)).toEqual(asClient(v));
+    });
+
+    it('returns undefined for a value JSON.stringify drops', () => {
+      expect(maskSourceFieldsForPublic(undefined)).toBeUndefined();
+      expect(maskSourceFieldsForPublic(() => 1)).toBeUndefined();
+    });
+
+    it('throws the TypeError JSON.stringify throws on a cycle', () => {
+      const cyc: Record<string, unknown> = { story: pd() };
+      cyc.self = cyc;
+      expect(() => JSON.stringify(cyc)).toThrow(TypeError);
+      expect(() => maskSourceFieldsForPublic(cyc)).toThrow(TypeError);
+    });
+
+    it('masks a class instance and returns its JSON fields', () => {
+      class Dto {
+        licenseCode = 'PD-US';
+        sourceName: string | null = 'gutenberg';
+        sourceUrl: string | null = 'https://x';
+      }
+      expect(maskSourceFieldsForPublic(new Dto())).toEqual({
+        licenseCode: 'PD-US',
+        sourceName: null,
+        sourceUrl: null,
+      });
+    });
+
+    it('reads a getter once, so a later read cannot change what is sent', () => {
+      let reads = 0;
+      const clean = { ok: 1 };
+      const row = {};
+      Object.defineProperty(row, 'story', {
+        enumerable: true,
+        get: () => (reads++ < 2 ? clean : pd()),
+      });
+      const text = JSON.stringify(maskSourceFieldsForPublic({ row }));
+      expect(text).toBe('{"row":{"story":{"ok":1}}}');
+    });
+
+    it('masks a row stored under an own __proto__ key', () => {
+      const input: unknown = JSON.parse(
+        `{"__proto__": ${JSON.stringify(pd())}}`,
+      );
+      const text = JSON.stringify(maskSourceFieldsForPublic(input));
+      expect(text).not.toMatch(/gutenberg|example\.org\/ebooks/);
+    });
+
+    it('masks rows deeper than the old depth cap', () => {
+      let deep: unknown = { story: pd() };
+      for (let i = 0; i < 500; i++) deep = { child: deep };
+      let cur = maskSourceFieldsForPublic(deep) as Record<string, any>;
+      for (let i = 0; i < 500; i++) cur = cur.child;
+      expect(cur.story.sourceName).toBeNull();
+      expect(cur.story.sourceUrl).toBeNull();
+    });
+
+    it('serialises prototype-less objects and sparse arrays as JSON.stringify does', () => {
+      const bare = Object.assign(Object.create(null) as object, pd());
+      // eslint-disable-next-line no-sparse-arrays
+      const sparse = [1, , 3];
+      const out = maskSourceFieldsForPublic({ bare, sparse });
+      expect(out).toEqual({
+        bare: { ...pd(), sourceName: null, sourceUrl: null },
+        sparse: [1, null, 3],
+      });
+    });
   });
 
   describe('extra masking rules', () => {
@@ -261,41 +318,6 @@ describe('maskSourceFieldsForPublic', () => {
       },
     );
 
-    it('never returns an unmasked row through a cyclic back-reference', () => {
-      const cyc: any = { story: pd() };
-      cyc.self = cyc;
-      const out = maskSourceFieldsForPublic(cyc);
-      expect(out.story.sourceName).toBeNull();
-      expect(out.story.sourceUrl).toBeNull();
-      expect(out.self).toBeNull();
-    });
-
-    it('stops at a depth cap instead of overflowing the stack', () => {
-      let deep: any = {
-        story: {
-          licenseCode: 'PD-US',
-          sourceName: 'gutenberg',
-          sourceUrl: 'https://www.gutenberg.org/1',
-        },
-      };
-      for (let i = 0; i < 20_000; i++) deep = { child: deep };
-      expect(() => maskSourceFieldsForPublic(deep)).not.toThrow();
-    });
-
-    it('drops, rather than passes through, a subtree beyond the depth cap', () => {
-      let deep: any = {
-        story: {
-          licenseCode: 'PD-US',
-          sourceName: 'gutenberg',
-          sourceUrl: 'https://www.gutenberg.org/1',
-        },
-      };
-      for (let i = 0; i < 70; i++) deep = { child: deep };
-      expect(JSON.stringify(maskSourceFieldsForPublic(deep))).not.toMatch(
-        /gutenberg/i,
-      );
-    });
-
     it('masks the output of toJSON on a row that serialises itself', () => {
       const row = { toJSON: () => pd() };
       const json = JSON.parse(JSON.stringify(maskSourceFieldsForPublic(row)));
@@ -368,13 +390,11 @@ describe('maskSourceFieldsForPublic', () => {
       );
     });
 
-    it('keeps Buffers and native Dates as they are', () => {
-      const when = new Date(0);
-      const buf = Buffer.from('ab');
-      const row = { when, buf };
-      const out = maskSourceFieldsForPublic(row);
-      expect(out).toBe(row);
-      expect(JSON.stringify(out)).toBe(JSON.stringify(row));
+    it('serialises Buffers and native Dates as JSON.stringify does', () => {
+      const row = { when: new Date(0), buf: Buffer.from('ab') };
+      expect(JSON.stringify(maskSourceFieldsForPublic(row))).toBe(
+        JSON.stringify(row),
+      );
     });
 
     it('masks what a Date with an overridden toJSON returns, calling it once', () => {
@@ -636,7 +656,7 @@ describe('maskSourceFieldsForPublic', () => {
       },
     );
 
-    it('masks a PD-US projection that is a new cyclic object', () => {
+    it('throws on a PD-US projection that is a new cyclic object, as JSON.stringify does', () => {
       const row = {
         licenseCode: 'PD-US',
         toJSON: () => {
@@ -645,12 +665,8 @@ describe('maskSourceFieldsForPublic', () => {
           return p;
         },
       };
-      const out = serialise({ row }) as { row: Record<string, unknown> };
-      expect(out.row).toEqual({
-        sourceName: null,
-        sourceUrl: null,
-        self: null,
-      });
+      expect(() => JSON.stringify({ row })).toThrow(TypeError);
+      expect(() => serialise({ row })).toThrow();
     });
 
     it('rethrows from a child of a projection whose toJSON throws', () => {
@@ -706,31 +722,7 @@ describe('maskSourceFieldsForPublic', () => {
     });
   });
 
-  describe('a value cut by the depth cap is not reused at a shallower position', () => {
-    const build = () => {
-      const shared = { child: { ok: 1 } };
-      let wrapped: unknown = shared;
-      for (let i = 0; i < 63; i++) wrapped = { child: wrapped };
-      return { shared, wrapped };
-    };
-
-    it('deep occurrence first', () => {
-      const { shared, wrapped } = build();
-      const out = maskSourceFieldsForPublic({ deep: wrapped, shallow: shared });
-      expect(out.shallow).toEqual({ child: { ok: 1 } });
-    });
-
-    it('shallow occurrence first', () => {
-      const { shared, wrapped } = build();
-      const out = maskSourceFieldsForPublic({ shallow: shared, deep: wrapped });
-      expect(out.shallow).toEqual({ child: { ok: 1 } });
-      let cur = out.deep as { child: unknown };
-      for (let i = 0; i < 63; i++) cur = cur.child as { child: unknown };
-      expect(cur).toEqual({ child: null });
-    });
-  });
-
-  describe('a container whose subtree called a hook is not reused', () => {
+  describe('a hook at a shared position runs once per position', () => {
     const counter = () => {
       let calls = 0;
       return { child: { toJSON: () => ({ n: ++calls }) } };
@@ -776,40 +768,6 @@ describe('maskSourceFieldsForPublic', () => {
       expect(text).not.toMatch(/gutenberg/i);
     });
 
-    const chain = (length: number) => {
-      const items: Record<string, unknown>[] = Array.from(
-        { length },
-        () => ({}),
-      );
-      const arm = (i: number): unknown => ({
-        toJSON: () => {
-          if (i > 0) {
-            items[i - 1].h = arm(i - 1);
-          } else {
-            Object.assign(items[0], {
-              licenseCode: 'PD-US',
-              sourceUrl: 'https://www.gutenberg.org/1',
-            });
-          }
-          return 'v';
-        },
-      });
-      return [...items, arm(length)];
-    };
-
-    it('re-masks until a pass calls no hook', () => {
-      const text = JSON.stringify(
-        maskSourceFieldsForPublic(chain(MAX_MASK_PASSES - 2)),
-      );
-      expect(text).not.toMatch(/gutenberg/i);
-    });
-
-    it('fails rather than return a result a later hook could change', () => {
-      expect(() =>
-        maskSourceFieldsForPublic(chain(MAX_MASK_PASSES - 1)),
-      ).toThrow(/toJSON hooks/);
-    });
-
     it('masks a sibling a hook replaces after the walker has read it', () => {
       const row: Record<string, unknown> = { a: { ok: 1 } };
       row.b = {
@@ -823,43 +781,6 @@ describe('maskSourceFieldsForPublic', () => {
       };
       const text = JSON.stringify(maskSourceFieldsForPublic({ row }));
       expect(text).not.toMatch(/gutenberg/i);
-    });
-  });
-
-  describe('a result that depends on the active path is not reused', () => {
-    const build = () => {
-      const X: Record<string, unknown> = {};
-      const A = { x: X };
-      X.back = A;
-      return { A, X };
-    };
-
-    it('reaches the shared object through the cycle first', () => {
-      const { A, X } = build();
-      const out = maskSourceFieldsForPublic({ a: A, b: { c: X } });
-      expect(out.a).toEqual({ x: { back: null } });
-      expect(out.b.c).toEqual({ back: { x: null } });
-    });
-
-    it('reaches the shared object directly first', () => {
-      const { A, X } = build();
-      const out = maskSourceFieldsForPublic({ b: { c: X }, a: A });
-      expect(out.b.c).toEqual({ back: { x: null } });
-      expect(out.a).toEqual({ x: { back: null } });
-    });
-
-    it('does not reuse a result whose cycle was cut by the depth cap', () => {
-      const N: Record<string, unknown> = {};
-      const chainTo = (n: number): unknown => {
-        let v: unknown = N;
-        for (let i = 0; i < n; i++) v = { c: v };
-        return v;
-      };
-      const Y = { c: chainTo(40) };
-      N.y = Y;
-      const direct = chainTo(41);
-      const alone = maskSourceFieldsForPublic({ a: Y }).a;
-      expect(maskSourceFieldsForPublic({ b: direct, a: Y }).a).toEqual(alone);
     });
   });
 
@@ -881,52 +802,44 @@ describe('maskSourceFieldsForPublic', () => {
       (typeof o.sourceName === 'string' && /gutenberg/i.test(o.sourceName)) ||
       o.sourceUrl === GUTENBERG_URL;
 
-    type Frame = { depth: number; parent: Frame | null; path: unknown[] };
-
     const reference = (input: unknown): unknown => {
-      const frames = new WeakMap<object, Frame>();
-      const top = { root: input };
-      frames.set(top, { depth: -1, parent: null, path: [] });
-      const onPath = (f: Frame | null, v: unknown): boolean =>
-        f !== null && (f.path.includes(v) || onPath(f.parent, v));
       const text = JSON.stringify(
-        top,
+        input,
         function (this: unknown, key: string, value: unknown) {
-          if (value === top) return value;
-          const holder = this as Rec;
-          const frame = frames.get(holder);
-          if (frame === undefined) return value;
           if (value === null || typeof value !== 'object') return value;
-          const orig = holder[key];
-          if (orig instanceof Date || ArrayBuffer.isView(orig)) return value;
-          const projected = orig !== value;
-          if (frame.depth + 1 > MAX_MASK_DEPTH) return null;
-          if (onPath(frame, orig)) return null;
-          const depth = frame.depth + 1 + (projected ? 1 : 0);
-          if (depth > MAX_MASK_DEPTH) return null;
-          if (projected && onPath(frame, value)) return null;
-          const next: Frame = {
-            depth,
-            parent: frame,
-            path: projected ? [orig, value] : [value],
-          };
-          if (Array.isArray(value)) {
-            const arr = value.slice();
-            frames.set(arr, next);
-            return arr;
+          if (Array.isArray(value)) return value;
+          const orig = (this as Rec)[key];
+          if (orig === value || orig === null || typeof orig !== 'object') {
+            return value;
           }
-          const rec = value as Rec;
-          const copy: Rec = { ...rec };
-          if ((projected && refMaskable(orig as Rec)) || refMaskable(rec)) {
-            for (const k of KEYS) {
-              if (k in rec && rec[k] !== null) copy[k] = null;
-            }
+          if (!refMaskable(orig as Rec)) return value;
+          const copy: Rec = { ...(value as Rec) };
+          for (const k of KEYS) {
+            if (k in value && copy[k] !== null) copy[k] = null;
           }
-          frames.set(copy, next);
           return copy;
         },
       );
-      return (JSON.parse(text) as { root: unknown }).root;
+      const mask = (v: unknown): unknown => {
+        if (v === null || typeof v !== 'object') return v;
+        if (Array.isArray(v)) return v.map(mask);
+        const rec = v as Rec;
+        const out: Rec = {};
+        for (const [k, x] of Object.entries(rec)) out[k] = mask(x);
+        if (refMaskable(rec)) {
+          for (const k of KEYS) if (k in rec && rec[k] !== null) out[k] = null;
+        }
+        return out;
+      };
+      return text === undefined ? undefined : mask(JSON.parse(text));
+    };
+
+    const outcome = (f: () => unknown): string => {
+      try {
+        return JSON.stringify(f()) ?? 'undefined';
+      } catch (e) {
+        return `threw ${(e as Error).constructor.name}`;
+      }
     };
 
     const build = (rand: () => number, cycles: boolean, stateful = false) => {
@@ -1032,59 +945,30 @@ describe('maskSourceFieldsForPublic', () => {
       return Object.values(rec).some(leaks);
     };
 
-    it('matches the reference on 300 acyclic graphs in both key orders', () => {
-      const mismatches: number[] = [];
-      for (let seed = 1; seed <= 300; seed++) {
-        const [x, y] = build(mulberry32(seed), false);
-        for (const root of [
-          { first: x, second: y },
-          { second: y, first: x },
-        ]) {
-          const actual: unknown = JSON.parse(
-            JSON.stringify(maskSourceFieldsForPublic(root)),
-          );
-          if (!isDeepStrictEqualJson(actual, reference(root))) {
-            mismatches.push(seed);
-          }
-        }
-      }
-      expect(mismatches).toEqual([]);
-    });
-
-    it('matches a non-memoising reference and never leaks on 300 graphs with cycles', () => {
-      const mismatches: number[] = [];
-      for (let seed = 1; seed <= 300; seed++) {
-        const [x, y] = build(mulberry32(seed), true);
-        for (const root of [
-          { first: x, second: y },
-          { second: y, first: x },
-        ]) {
-          const text = JSON.stringify(maskSourceFieldsForPublic(root));
-          expect(leaks(JSON.parse(text))).toBe(false);
-          if (!isDeepStrictEqualJson(JSON.parse(text), reference(root))) {
-            mismatches.push(seed);
-          }
-        }
-      }
-      expect(mismatches).toEqual([]);
-    });
-
-    it('never leaks on 300 graphs with hooks that change between calls', () => {
-      for (let seed = 1; seed <= 300; seed++) {
-        for (const cycles of [false, true]) {
-          const [x, y] = build(mulberry32(seed), cycles, true);
+    it.each([false, true])(
+      'matches the reference on 300 graphs (cycles: %s) in both key orders',
+      (cycles) => {
+        const mismatches: number[] = [];
+        for (let seed = 1; seed <= 300; seed++) {
+          const [x, y] = build(mulberry32(seed), cycles);
           for (const root of [
             { first: x, second: y },
             { second: y, first: x },
           ]) {
-            const text = JSON.stringify(maskSourceFieldsForPublic(root));
-            expect(leaks(JSON.parse(text))).toBe(false);
+            const actual = outcome(() => maskSourceFieldsForPublic(root));
+            if (!actual.startsWith('threw')) {
+              expect(leaks(JSON.parse(actual))).toBe(false);
+            }
+            if (actual !== outcome(() => reference(root))) {
+              mismatches.push(seed);
+            }
           }
         }
-      }
-    });
+        expect(mismatches).toEqual([]);
+      },
+    );
 
-    it('matches an unmemoised reference with hooks that change between calls at shared positions', () => {
+    it('matches the reference with hooks that change between calls at shared positions', () => {
       const mismatches: string[] = [];
       for (let seed = 1; seed <= 300; seed++) {
         for (const cycles of [false, true]) {
@@ -1093,10 +977,11 @@ describe('maskSourceFieldsForPublic', () => {
               const [x, y] = build(mulberry32(seed), cycles, true);
               return swap ? { second: y, first: x } : { first: x, second: y };
             };
-            const actual: unknown = JSON.parse(
-              JSON.stringify(maskSourceFieldsForPublic(run())),
-            );
-            if (!isDeepStrictEqualJson(actual, reference(run()))) {
+            const actual = outcome(() => maskSourceFieldsForPublic(run()));
+            if (!actual.startsWith('threw')) {
+              expect(leaks(JSON.parse(actual))).toBe(false);
+            }
+            if (actual !== outcome(() => reference(run()))) {
               mismatches.push(`${seed}:${cycles}:${swap}`);
             }
           }
@@ -1104,8 +989,5 @@ describe('maskSourceFieldsForPublic', () => {
       }
       expect(mismatches).toEqual([]);
     });
-
-    const isDeepStrictEqualJson = (a: unknown, b: unknown) =>
-      JSON.stringify(a) === JSON.stringify(b);
   });
 });

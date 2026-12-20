@@ -1,4 +1,5 @@
-import { CallHandler, ExecutionContext } from '@nestjs/common';
+import { CallHandler, ExecutionContext, StreamableFile } from '@nestjs/common';
+import { Readable } from 'stream';
 import * as fs from 'fs';
 import * as path from 'path';
 import { lastValueFrom, of } from 'rxjs';
@@ -59,6 +60,25 @@ describe('PublicCreditInterceptor', () => {
     await expect(run('/api/v1/stories', { items: [bad] })).rejects.toThrow(
       'boom',
     );
+  });
+
+  it.each([
+    ['a StreamableFile', () => new StreamableFile(Buffer.from('audio'))],
+    ['a Buffer', () => Buffer.from('audio')],
+    ['a stream', () => Readable.from(['audio'])],
+    ['an ArrayBuffer', () => new ArrayBuffer(4)],
+  ])('passes %s through untouched', async (_label, make) => {
+    const body = make();
+    expect(await run('/api/v1/stories/abc/audio', body)).toBe(body);
+  });
+
+  it('sends a plain JSON body with the provenance fields masked', async () => {
+    const when = new Date(0);
+    const out = await run('/api/v1/stories', { story: row(), when });
+    expect(out).toEqual({
+      story: { ...row(), sourceName: null, sourceUrl: null },
+      when: when.toISOString(),
+    });
   });
 
   it('does not treat a path that merely contains "admin" as admin', async () => {
