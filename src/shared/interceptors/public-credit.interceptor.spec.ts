@@ -50,6 +50,17 @@ describe('PublicCreditInterceptor', () => {
     expect(out.story.sourceUrl).toBe('https://x');
   });
 
+  it('errors the response when a toJSON throws, as serialisation would', async () => {
+    const bad = {
+      toJSON: () => {
+        throw new Error('boom');
+      },
+    };
+    await expect(run('/api/v1/stories', { items: [bad] })).rejects.toThrow(
+      'boom',
+    );
+  });
+
   it('does not treat a path that merely contains "admin" as admin', async () => {
     const out: any = await run('/api/v1/stories/administer', { s: row() });
     expect(out.s.sourceName).toBeNull();

@@ -340,16 +340,15 @@ describe('maskSourceFieldsForPublic', () => {
       expect(JSON.stringify(out)).not.toMatch(/gutenberg|example\.org\/ebooks/);
     });
 
-    it('drops an object whose toJSON throws', () => {
+    it('rethrows the error of a toJSON that throws, as JSON.stringify would', () => {
       const bad = {
         sourceUrl: 'https://www.gutenberg.org/1',
         toJSON: () => {
           throw new Error('boom');
         },
       };
-      expect(JSON.stringify(maskSourceFieldsForPublic({ bad }))).not.toMatch(
-        /gutenberg/i,
-      );
+      expect(() => JSON.stringify({ bad })).toThrow('boom');
+      expect(() => maskSourceFieldsForPublic({ bad })).toThrow('boom');
     });
 
     it('keeps the same reference for a toJSON value with nothing to mask', () => {
@@ -569,7 +568,7 @@ describe('maskSourceFieldsForPublic', () => {
       });
     });
 
-    it('drops a child of a projection whose toJSON throws', () => {
+    it('rethrows from a child of a projection whose toJSON throws', () => {
       const row = {
         toJSON: () => ({
           ok: 1,
@@ -581,7 +580,14 @@ describe('maskSourceFieldsForPublic', () => {
           },
         }),
       };
-      expect(serialise({ row })).toEqual({ row: { ok: 1, bad: null } });
+      expect(() => serialise({ row })).toThrow('boom');
+    });
+
+    it('serialises a non-throwing toJSON as before', () => {
+      const row = { toJSON: () => ({ ok: 1, story: pd() }) };
+      expect(serialise({ row })).toEqual({
+        row: { ok: 1, story: { ...pd(), sourceName: null, sourceUrl: null } },
+      });
     });
 
     it.each([
@@ -639,6 +645,43 @@ describe('maskSourceFieldsForPublic', () => {
     });
   });
 
+  describe('a result that depends on the active path is not reused', () => {
+    const build = () => {
+      const X: Record<string, unknown> = {};
+      const A = { x: X };
+      X.back = A;
+      return { A, X };
+    };
+
+    it('reaches the shared object through the cycle first', () => {
+      const { A, X } = build();
+      const out = maskSourceFieldsForPublic({ a: A, b: { c: X } });
+      expect(out.a).toEqual({ x: { back: null } });
+      expect(out.b.c).toEqual({ back: { x: null } });
+    });
+
+    it('reaches the shared object directly first', () => {
+      const { A, X } = build();
+      const out = maskSourceFieldsForPublic({ b: { c: X }, a: A });
+      expect(out.b.c).toEqual({ back: { x: null } });
+      expect(out.a).toEqual({ x: { back: null } });
+    });
+
+    it('does not reuse a result whose cycle was cut by the depth cap', () => {
+      const N: Record<string, unknown> = {};
+      const chainTo = (n: number): unknown => {
+        let v: unknown = N;
+        for (let i = 0; i < n; i++) v = { c: v };
+        return v;
+      };
+      const Y = { c: chainTo(40) };
+      N.y = Y;
+      const direct = chainTo(41);
+      const alone = maskSourceFieldsForPublic({ a: Y }).a;
+      expect(maskSourceFieldsForPublic({ b: direct, a: Y }).a).toEqual(alone);
+    });
+  });
+
   describe('seeded fuzz against a JSON.stringify replacer reference', () => {
     const KEYS = ['sourceName', 'sourceUrl'];
     const GUTENBERG_URL = 'https://www.gutenberg.org/1';
@@ -657,26 +700,38 @@ describe('maskSourceFieldsForPublic', () => {
       (typeof o.sourceName === 'string' && /gutenberg/i.test(o.sourceName)) ||
       o.sourceUrl === GUTENBERG_URL;
 
+    type Frame = { depth: number; parent: Frame | null; path: unknown[] };
+
     const reference = (input: unknown): unknown => {
-      const depthOf = new WeakMap<object, number>();
+      const frames = new WeakMap<object, Frame>();
       const top = { root: input };
-      depthOf.set(top, -1);
+      frames.set(top, { depth: -1, parent: null, path: [] });
+      const onPath = (f: Frame | null, v: unknown): boolean =>
+        f !== null && (f.path.includes(v) || onPath(f.parent, v));
       const text = JSON.stringify(
         top,
         function (this: unknown, key: string, value: unknown) {
           if (value === top) return value;
           const holder = this as Rec;
-          const holderDepth = depthOf.get(holder);
-          if (holderDepth === undefined) return value;
+          const frame = frames.get(holder);
+          if (frame === undefined) return value;
           if (value === null || typeof value !== 'object') return value;
           const orig = holder[key];
           if (orig instanceof Date || ArrayBuffer.isView(orig)) return value;
           const projected = orig !== value;
-          const depth = holderDepth + 1 + (projected ? 1 : 0);
+          if (frame.depth + 1 > MAX_MASK_DEPTH) return null;
+          if (onPath(frame, orig)) return null;
+          const depth = frame.depth + 1 + (projected ? 1 : 0);
           if (depth > MAX_MASK_DEPTH) return null;
+          if (projected && onPath(frame, value)) return null;
+          const next: Frame = {
+            depth,
+            parent: frame,
+            path: projected ? [orig, value] : [value],
+          };
           if (Array.isArray(value)) {
             const arr = value.slice();
-            depthOf.set(arr, depth);
+            frames.set(arr, next);
             return arr;
           }
           const rec = value as Rec;
@@ -686,7 +741,7 @@ describe('maskSourceFieldsForPublic', () => {
               if (k in rec && rec[k] !== null) copy[k] = null;
             }
           }
-          depthOf.set(copy, depth);
+          frames.set(copy, next);
           return copy;
         },
       );
@@ -804,7 +859,8 @@ describe('maskSourceFieldsForPublic', () => {
       expect(mismatches).toEqual([]);
     });
 
-    it('never throws or leaks on 300 graphs with cycles', () => {
+    it('matches a non-memoising reference and never leaks on 300 graphs with cycles', () => {
+      const mismatches: number[] = [];
       for (let seed = 1; seed <= 300; seed++) {
         const [x, y] = build(mulberry32(seed), true);
         for (const root of [
@@ -813,8 +869,12 @@ describe('maskSourceFieldsForPublic', () => {
         ]) {
           const text = JSON.stringify(maskSourceFieldsForPublic(root));
           expect(leaks(JSON.parse(text))).toBe(false);
+          if (!isDeepStrictEqualJson(JSON.parse(text), reference(root))) {
+            mismatches.push(seed);
+          }
         }
       }
+      expect(mismatches).toEqual([]);
     });
 
     const isDeepStrictEqualJson = (a: unknown, b: unknown) =>

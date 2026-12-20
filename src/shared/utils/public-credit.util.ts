@@ -59,12 +59,17 @@ const isWalkable = (v: unknown): v is object =>
   !ArrayBuffer.isView(v) &&
   !(v instanceof ArrayBuffer);
 
-type Seen = { active: Set<object>; done: Map<string, Map<object, unknown>> };
+type Seen = {
+  active: Set<object>;
+  done: Map<string, Map<object, unknown>>;
+  cut: boolean;
+};
 
 export function maskSourceFieldsForPublic<T>(value: T): T {
   const seen: Seen = {
     active: new Set(),
     done: new Map(),
+    cut: false,
   };
   return walk(value, seen, 0, '', false, false) as T;
 }
@@ -86,23 +91,28 @@ function walk(
   projected: boolean,
 ): unknown {
   if (!isWalkable(value)) return value;
-  if (depth > MAX_MASK_DEPTH) return null;
+  if (depth > MAX_MASK_DEPTH || seen.active.has(value)) {
+    seen.cut = true;
+    return null;
+  }
   const toJSON = projected ? undefined : (value as { toJSON?: unknown }).toJSON;
-  if (seen.active.has(value)) return null;
   const doneKey = `${depth}:${forceMask}:${projected}`;
   let done = seen.done.get(doneKey);
   if (!done) seen.done.set(doneKey, (done = new Map<object, unknown>()));
   if (done.has(value)) return done.get(value);
 
+  const outerCut = seen.cut;
+  seen.cut = false;
   seen.active.add(value);
   let result: unknown;
   if (typeof toJSON === 'function') {
     result = walkProjection(value, toJSON, seen, depth, key);
   } else {
     result = walkOwn(value, seen, depth, forceMask, projected);
-    done.set(value, result);
+    if (!seen.cut) done.set(value, result);
   }
   seen.active.delete(value);
+  seen.cut ||= outerCut;
   return result;
 }
 
@@ -113,12 +123,7 @@ function walkProjection(
   depth: number,
   key: string,
 ): unknown {
-  let json: unknown;
-  try {
-    json = toJSON.call(value, key);
-  } catch {
-    return null;
-  }
+  const json: unknown = toJSON.call(value, key);
   const force = isMaskable(value as Record<string, unknown>);
   if (json === value) return walkOwn(value, seen, depth, force, true);
   const masked = walk(json, seen, depth + 1, key, force, true);
