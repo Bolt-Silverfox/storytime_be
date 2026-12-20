@@ -427,6 +427,15 @@ describe('GutenbergImporter', () => {
     expect(store.rows).toHaveLength(1);
   });
 
+  it('reports a non-Error rejection as an error item with its text', async () => {
+    const { importer, store } = setup();
+    store.findBySource = jest.fn().mockRejectedValue('db unavailable');
+    const r = await importer.run({ mode: 'dry-run', only: '90001' });
+    expect(r.items[0]).toEqual(
+      expect.objectContaining({ outcome: 'error', reason: 'db unavailable' }),
+    );
+  });
+
   it('a create conflict with no visible winner is an error, not skip-exists', async () => {
     const { importer, store } = setup();
     await importer.run({ mode: 'commit', only: '90001' });

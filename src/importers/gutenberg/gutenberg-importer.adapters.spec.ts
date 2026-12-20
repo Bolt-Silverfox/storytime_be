@@ -82,13 +82,22 @@ describe('FsPayloadStore', () => {
   it('does not write through a symlink planted at the temporary path', async () => {
     const secret = path.join(dir, 'secret.txt');
     fs.writeFileSync(secret, 'outside');
-    const gdir = path.join(dir, 'cache', 'gutenberg');
-    fs.mkdirSync(gdir, { recursive: true });
-    fs.symlinkSync(secret, path.join(gdir, `1-abc.txt.${process.pid}.tmp`));
     const store = new FsPayloadStore(path.join(dir, 'cache'));
-    await store.write('gutenberg/1-abc.txt', 'raw');
+    const realOpen = fs.promises.open.bind(fs.promises);
+    const open = jest
+      .spyOn(fs.promises, 'open')
+      .mockImplementation((p, flags, mode) => {
+        fs.symlinkSync(secret, p);
+        return realOpen(p, flags, mode);
+      });
+    try {
+      await expect(store.write('gutenberg/1-abc.txt', 'raw')).rejects.toThrow(
+        /EEXIST/,
+      );
+    } finally {
+      open.mockRestore();
+    }
     expect(fs.readFileSync(secret, 'utf8')).toBe('outside');
-    expect(await store.read('gutenberg/1-abc.txt')).toBe('raw');
   });
 
   it('two writes of the same key in one process both succeed', async () => {

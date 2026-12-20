@@ -179,7 +179,7 @@ export class GutenbergImporter {
           ebookId: entry.ebookId,
           title: entry.title,
           outcome: 'error',
-          reason: (err as Error).message,
+          reason: err instanceof Error ? err.message : String(err),
           written: false,
         };
       }

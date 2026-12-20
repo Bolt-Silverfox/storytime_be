@@ -67,6 +67,8 @@ describeDb('GutenbergImporter (real Postgres)', () => {
   let cacheDir: string;
   let reads: string[];
   let idsAreOurs = false;
+  let categoryId: string | undefined;
+  let themeId: string | undefined;
 
   const build = (at = new Date()) => {
     const fsSource = new FilesystemGutenbergSource(srcDir);
@@ -125,8 +127,11 @@ describeDb('GutenbergImporter (real Postgres)', () => {
       );
     }
     idsAreOurs = true;
-    await prisma.category.create({ data: { name: `${tag}-cat` } });
-    await prisma.theme.create({ data: { name: `${tag}-theme` } });
+    categoryId = (
+      await prisma.category.create({ data: { name: `${tag}-cat` } })
+    ).id;
+    themeId = (await prisma.theme.create({ data: { name: `${tag}-theme` } }))
+      .id;
   });
   beforeEach(async () => {
     await clean();
@@ -143,8 +148,9 @@ describeDb('GutenbergImporter (real Postgres)', () => {
   afterAll(async () => {
     try {
       await clean();
-      await prisma.category.deleteMany({ where: { name: `${tag}-cat` } });
-      await prisma.theme.deleteMany({ where: { name: `${tag}-theme` } });
+      if (categoryId)
+        await prisma.category.deleteMany({ where: { id: categoryId } });
+      if (themeId) await prisma.theme.deleteMany({ where: { id: themeId } });
     } finally {
       await prisma.$disconnect();
     }
