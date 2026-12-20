@@ -383,4 +383,202 @@ describe('maskSourceFieldsForPublic', () => {
       expect(cur.story.sourceName).toBeNull();
     });
   });
+
+  describe('serialised output matches JSON.stringify of the masked value', () => {
+    const serialise = (v: unknown): unknown =>
+      JSON.parse(JSON.stringify(maskSourceFieldsForPublic(v)) ?? 'null');
+    const archive = {
+      sourceName: 'archive',
+      sourceUrl: 'https://archive.example/work',
+    };
+
+    it('masks the projection of a PD-US row when the projection has its own toJSON', () => {
+      const row = {
+        licenseCode: 'PD-US',
+        toJSON: () => ({ title: 'T', ...archive, toJSON: () => ({ x: 1 }) }),
+      };
+      expect(serialise(row)).toEqual({
+        title: 'T',
+        sourceName: null,
+        sourceUrl: null,
+      });
+    });
+
+    it('masks a projection that qualifies by itself even when it has its own toJSON', () => {
+      const row = {
+        toJSON: () => ({ ...pd(), toJSON: () => ({ clean: true }) }),
+      };
+      const out = serialise({ story: row }) as {
+        story: Record<string, unknown>;
+      };
+      expect(out.story.sourceName).toBeNull();
+      expect(out.story.sourceUrl).toBeNull();
+      expect(out.story.authorName).toBe('A');
+    });
+
+    it('does not let a masked projection run its prototype toJSON', () => {
+      class Projection {
+        sourceName = 'archive';
+        toJSON() {
+          return { sourceName: 'leaked' };
+        }
+      }
+      const row = { licenseCode: 'PD-US', toJSON: () => new Projection() };
+      expect(serialise({ row })).toEqual({ row: { sourceName: null } });
+    });
+
+    it('masks a PD-US row whose toJSON returns the original row from a closure', () => {
+      const row: Record<string, unknown> = { ...pd() };
+      row.toJSON = () => row;
+      const out = serialise({ story: row }) as {
+        story: Record<string, unknown>;
+      };
+      expect(out.story.sourceName).toBeNull();
+      expect(out.story.sourceUrl).toBeNull();
+    });
+
+    it('masks a PD-US row whose toJSON returns this', () => {
+      const row = {
+        ...pd(),
+        toJSON() {
+          return this;
+        },
+      };
+      const out = serialise(row) as Record<string, unknown>;
+      expect(out.sourceName).toBeNull();
+      expect(out.authorName).toBe('A');
+    });
+
+    it('re-evaluates a shared toJSON value at every key it is serialised under', () => {
+      const shared = {
+        toJSON: (key: string) => (key === 'b' ? pd() : { title: 'clean' }),
+      };
+      const out = serialise({ a: shared, b: shared }) as Record<
+        string,
+        Record<string, unknown>
+      >;
+      expect(out.a).toEqual({ title: 'clean' });
+      expect(out.b.sourceName).toBeNull();
+      expect(out.b.sourceUrl).toBeNull();
+    });
+
+    it('serialises a projection by its own fields, as JSON.stringify does, and still masks its children', () => {
+      const projection = {
+        title: 'P',
+        child: { toJSON: () => pd() },
+        toJSON: () => pd(),
+      };
+      const out = serialise({ row: { toJSON: () => projection } }) as {
+        row: { title: string; child: Record<string, unknown> };
+      };
+      expect(out.row.title).toBe('P');
+      expect(out.row.child.sourceName).toBeNull();
+      expect(out.row.child.sourceUrl).toBeNull();
+    });
+
+    it('does not force the mask onto a CC BY row nested inside a PD-US row', () => {
+      const cc = {
+        licenseCode: 'CC-BY-4.0',
+        sourceName: 'storyweaver',
+        sourceUrl: 'https://storyweaver.org.in/x',
+      };
+      const out = serialise({
+        licenseCode: 'PD-US',
+        toJSON: () => ({ ...archive, related: cc, list: [cc] }),
+      }) as Record<string, unknown>;
+      expect(out.sourceName).toBeNull();
+      expect(out.related).toEqual(cc);
+      expect(out.list).toEqual([cc]);
+    });
+
+    it('judges each element of an array projection of a PD-US row on its own', () => {
+      const cc = {
+        licenseCode: 'CC-BY-4.0',
+        sourceName: 'storyweaver',
+        sourceUrl: 'https://storyweaver.org.in/x',
+      };
+      const row = { licenseCode: 'PD-US', toJSON: () => [cc, pd()] };
+      const out = serialise({ row }) as { row: Record<string, unknown>[] };
+      const [first, second] = out.row;
+      expect(first).toEqual(cc);
+      expect(second.sourceName).toBeNull();
+    });
+
+    it('masks a PD-US class instance whose sourceName is a getter on the prototype', () => {
+      class Row {
+        licenseCode = 'PD-US';
+        sourceUrl = 'https://archive.example/work';
+        get sourceName() {
+          return 'archive';
+        }
+      }
+      expect(() => maskSourceFieldsForPublic(new Row())).not.toThrow();
+      const out = serialise({ row: new Row() }) as {
+        row: Record<string, unknown>;
+      };
+      expect(out.row.sourceUrl).toBeNull();
+      expect(out.row.sourceName ?? null).toBeNull();
+    });
+
+    it('masks a PD-US row whose own sourceName is an enumerable getter', () => {
+      const row = {
+        licenseCode: 'PD-US',
+        sourceUrl: 'https://archive.example/w',
+      };
+      Object.defineProperty(row, 'sourceName', {
+        get: () => 'archive',
+        enumerable: true,
+      });
+      const out = serialise(row) as Record<string, unknown>;
+      expect(out.sourceName).toBeNull();
+      expect(out.sourceUrl).toBeNull();
+    });
+
+    it.each([
+      ['a primitive', () => 'text'],
+      ['null', () => null],
+      ['a Date', () => new Date(0)],
+      ['a Map', () => new Map([['sourceName', 'archive']])],
+      ['a Set', () => new Set(['archive'])],
+      ['a Buffer', () => Buffer.from('archive')],
+    ])(
+      'serialises a PD-US row whose toJSON returns %s exactly as JSON.stringify would',
+      (_label, project) => {
+        const row = { licenseCode: 'PD-US', ...archive, toJSON: project };
+        expect(serialise({ row })).toEqual(JSON.parse(JSON.stringify({ row })));
+      },
+    );
+
+    it('masks a PD-US projection that is a new cyclic object', () => {
+      const row = {
+        licenseCode: 'PD-US',
+        toJSON: () => {
+          const p: Record<string, unknown> = { ...archive };
+          p.self = p;
+          return p;
+        },
+      };
+      const out = serialise({ row }) as { row: Record<string, unknown> };
+      expect(out.row).toEqual({
+        sourceName: null,
+        sourceUrl: null,
+        self: null,
+      });
+    });
+
+    it('drops a child of a projection whose toJSON throws', () => {
+      const row = {
+        toJSON: () => ({
+          ok: 1,
+          bad: {
+            ...pd(),
+            toJSON: () => {
+              throw new Error('boom');
+            },
+          },
+        }),
+      };
+      expect(serialise({ row })).toEqual({ row: { ok: 1, bad: null } });
+    });
+  });
 });

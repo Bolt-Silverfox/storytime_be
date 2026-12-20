@@ -212,3 +212,21 @@ prisma migrate deploy
 ```
 
 and redeploy at a quieter time.
+
+## Rollout order
+
+The mask runs in this backend only. An instance running an older build returns
+`sourceName` and `sourceUrl` unmasked, and a value already sent cannot be taken
+back.
+
+1. Deploy this backend to every instance that serves public traffic.
+2. Verify the mask on each of them: a public story response for a `PD-US` row
+   returns `sourceName` and `sourceUrl` as `null`, and the same story under
+   `/admin/...` still shows them.
+3. Only then create, seed or import any story that qualifies for the mask. Keep
+   imported stories unpublished (`isPublished: false`) until step 2 is done.
+   `prisma/seeds/stories.seed.ts` does not set `isPublished`, so seeded stories
+   are published by default; do not seed qualifying stories before step 2.
+
+Rollback: unpublish every story that qualifies for the mask first, then roll
+back. Republish only after the mask is deployed and verified again.

@@ -40,7 +40,6 @@ function isGutenbergUrl(raw: string): boolean {
 }
 
 const isMaskable = (o: Record<string, unknown>): boolean => {
-  if (!('sourceName' in o || 'sourceUrl' in o)) return false;
   if (o.licenseCode === 'PD-US') return true;
   if (
     typeof o.sourceName === 'string' &&
@@ -60,73 +59,108 @@ const isWalkable = (v: unknown): v is object =>
   !ArrayBuffer.isView(v) &&
   !(v instanceof ArrayBuffer);
 
+type Seen = { active: Set<object>; done: Map<object, unknown>[] };
+
 export function maskSourceFieldsForPublic<T>(value: T): T {
-  return walk(value, new Map(), 0) as T;
+  const seen: Seen = {
+    active: new Set(),
+    done: [new Map(), new Map(), new Map(), new Map()],
+  };
+  return walk(value, seen, 0, '', false, false) as T;
 }
+
+const setOwn = (target: object, k: string, v: unknown) =>
+  Object.defineProperty(target, k, {
+    value: v,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
 
 function walk(
   value: unknown,
-  seen: Map<object, unknown>,
+  seen: Seen,
   depth: number,
-  key = '',
-  forceMask = false,
+  key: string,
+  forceMask: boolean,
+  projected: boolean,
 ): unknown {
   if (!isWalkable(value)) return value;
   if (depth > MAX_MASK_DEPTH) return null;
-  if (forceMask) seen = new Map();
-  if (seen.has(value)) return seen.get(value);
-  seen.set(value, null);
+  const toJSON = projected ? undefined : (value as { toJSON?: unknown }).toJSON;
+  if (seen.active.has(value)) return null;
+  const done = seen.done[(forceMask ? 1 : 0) + (projected ? 2 : 0)];
+  if (done.has(value)) return done.get(value);
 
+  seen.active.add(value);
   let result: unknown;
-  const toJSON = (value as { toJSON?: unknown }).toJSON;
   if (typeof toJSON === 'function') {
-    let json: unknown;
-    try {
-      json = (toJSON as (k: string) => unknown).call(value, key);
-    } catch {
-      seen.set(value, null);
-      return null;
-    }
-    if (json !== value) {
-      const originalIsCredit = isMaskable(value as Record<string, unknown>);
-      const masked = walk(json, seen, depth + 1, key, originalIsCredit);
-      result = masked === json ? value : masked;
-      seen.set(value, result);
-      return result;
-    }
+    result = walkProjection(value, toJSON, seen, depth, key);
+  } else {
+    result = walkOwn(value, seen, depth, forceMask, projected);
+    done.set(value, result);
   }
+  seen.active.delete(value);
+  return result;
+}
+
+function walkProjection(
+  value: object,
+  toJSON: Function,
+  seen: Seen,
+  depth: number,
+  key: string,
+): unknown {
+  let json: unknown;
+  try {
+    json = toJSON.call(value, key);
+  } catch {
+    return null;
+  }
+  const force = isMaskable(value as Record<string, unknown>);
+  if (json === value) return walkOwn(value, seen, depth, force, true);
+  const masked = walk(json, seen, depth + 1, key, force, true);
+  return masked === json ? value : masked;
+}
+
+function walkOwn(
+  value: object,
+  seen: Seen,
+  depth: number,
+  forceMask: boolean,
+  projected: boolean,
+): unknown {
   if (Array.isArray(value)) {
     let copy: unknown[] | null = null;
     for (let i = 0; i < value.length; i++) {
-      const next = walk(value[i], seen, depth + 1, String(i));
+      const next = walk(value[i], seen, depth + 1, String(i), false, false);
       if (next !== value[i]) {
         copy ??= value.slice();
         copy[i] = next;
       }
     }
-    result = copy ?? value;
-  } else {
-    const rec = value as Record<string, unknown>;
-    let copy: Record<string, unknown> | null = null;
-    const ensure = () =>
-      (copy ??= Object.assign(
-        Object.create(Object.getPrototypeOf(rec) as object | null) as Record<
-          string,
-          unknown
-        >,
-        rec,
-      ));
-    for (const k of Object.keys(rec)) {
-      const next = walk(rec[k], seen, depth + 1, k);
-      if (next !== rec[k]) ensure()[k] = next;
-    }
-    if (forceMask || isMaskable(rec)) {
-      for (const k of MASKED_KEYS) {
-        if (k in rec && rec[k] !== null) ensure()[k] = null;
-      }
-    }
-    result = copy ?? value;
+    return copy ?? value;
   }
-  seen.set(value, result);
-  return result;
+  const rec = value as Record<string, unknown>;
+  let copy: object | null = null;
+  const ensure = (): object => {
+    if (copy) return copy;
+    copy = projected
+      ? {}
+      : (Object.create(Object.getPrototypeOf(rec) as object | null) as object);
+    for (const k of Object.keys(rec)) {
+      if (!(projected && k === 'toJSON')) setOwn(copy, k, rec[k]);
+    }
+    return copy;
+  };
+  for (const k of Object.keys(rec)) {
+    const next = walk(rec[k], seen, depth + 1, k, false, false);
+    if (next !== rec[k]) setOwn(ensure(), k, next);
+  }
+  if (forceMask || isMaskable(rec)) {
+    for (const k of MASKED_KEYS) {
+      if (k in rec && rec[k] !== null) setOwn(ensure(), k, null);
+    }
+  }
+  return copy ?? value;
 }
