@@ -489,14 +489,12 @@ export class PrismaStoryRepository implements IStoryRepository {
 
   async findDailyChallengesByDate(
     date: Date,
-    parentId: string,
   ): Promise<DailyChallengeWithStory[]> {
     return this.prisma.dailyChallenge.findMany({
       where: {
         challengeDate: date,
         isDeleted: false,
         story: { isDeleted: false, isPublished: true },
-        assignments: { some: { kid: { parentId, isDeleted: false } } },
       },
       include: { story: true },
     });

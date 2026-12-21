@@ -35,11 +35,8 @@ export class DailyChallengeService {
     });
   }
 
-  async getDailyChallenge(date: string, parentId: string) {
-    return await this.storyRepository.findDailyChallengesByDate(
-      new Date(date),
-      parentId,
-    );
+  async getDailyChallenge(date: string) {
+    return await this.storyRepository.findDailyChallengesByDate(new Date(date));
   }
 
   // =====================

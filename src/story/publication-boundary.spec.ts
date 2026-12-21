@@ -1,13 +1,9 @@
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { DailyChallengeService } from './daily-challenge.service';
 import { StoryRecommendationService } from './story-recommendation.service';
-import { StoryDailyChallengeController } from './story-daily-challenge.controller';
 import { PrismaStoryRepository } from './repositories/prisma-story.repository';
 import { PrismaStoryCoreRepository } from './repositories/prisma-story-core.repository';
 import { PrismaStoryRecommendationRepository } from './repositories/prisma-story-recommendation.repository';
-import type { StoryService } from './story.service';
-import type { KidOwnershipService } from './services/kid-ownership.service';
-import type { AuthenticatedRequest } from '@/shared/guards/auth.guard';
 
 const visibleStory = { isDeleted: false, isPublished: true };
 const story = (isPublished: boolean) => ({ id: 's1', isPublished });
@@ -100,49 +96,25 @@ describe('publication boundary on daily challenge, restriction and recommendatio
   });
 
   describe('GET /stories/daily-challenge (date lookup)', () => {
-    it('scopes the lookup to the signed-in parent', async () => {
-      const storyService = {
-        getDailyChallenge: jest.fn().mockResolvedValue([]),
-      };
-      const controller = new StoryDailyChallengeController(
-        storyService as unknown as StoryService,
-        {} as KidOwnershipService,
-      );
-      await controller.getDailyChallenge(
-        { authUserData: { userId: 'parent1' } } as AuthenticatedRequest,
-        '2026-12-20',
-      );
-      expect(storyService.getDailyChallenge).toHaveBeenCalledWith(
-        '2026-12-20',
-        'parent1',
-      );
-    });
-
-    it('passes the parent to the repository', async () => {
-      const repo = {
-        findDailyChallengesByDate: jest.fn().mockResolvedValue([]),
-      };
-      const service = new DailyChallengeService(repo as never);
-      await service.getDailyChallenge('2026-12-20', 'parent1');
-      expect(repo.findDailyChallengesByDate).toHaveBeenCalledWith(
-        new Date('2026-12-20'),
-        'parent1',
-      );
-    });
-
-    it("returns only published stories assigned to the parent's live kids", async () => {
+    const date = new Date('2026-12-20');
+    const lookup = async () => {
       const findMany = jest.fn().mockResolvedValue([]);
       const repo = new PrismaStoryRepository({
         dailyChallenge: { findMany },
       } as never);
-      await repo.findDailyChallengesByDate(new Date('2026-12-20'), 'parent1');
-      expect(findMany.mock.calls[0][0].where).toEqual({
-        challengeDate: new Date('2026-12-20'),
+      await repo.findDailyChallengesByDate(date);
+      return findMany.mock.calls[0][0].where;
+    };
+
+    it('returns an unassigned challenge so a caller can recover it after an interrupted create', async () => {
+      expect(await lookup()).not.toHaveProperty('assignments');
+    });
+
+    it('never returns a challenge whose story is unpublished or deleted', async () => {
+      expect(await lookup()).toEqual({
+        challengeDate: date,
         isDeleted: false,
         story: visibleStory,
-        assignments: {
-          some: { kid: { parentId: 'parent1', isDeleted: false } },
-        },
       });
     });
   });
