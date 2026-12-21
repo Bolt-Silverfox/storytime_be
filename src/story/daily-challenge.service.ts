@@ -24,7 +24,9 @@ export class DailyChallengeService {
 
   async setDailyChallenge(dto: DailyChallengeDto) {
     const story = await this.storyRepository.findStoryById(dto.storyId);
-    if (!story) throw new NotFoundException('Story not found');
+    if (!story || !story.isPublished) {
+      throw new NotFoundException('Story not found');
+    }
     return await this.storyRepository.createDailyChallenge({
       story: { connect: { id: dto.storyId } },
       challengeDate: dto.challengeDate,
@@ -63,6 +65,10 @@ export class DailyChallengeService {
       dto.challengeId,
     );
     if (!challenge) throw new NotFoundException('Daily challenge not found');
+    const story = await this.storyRepository.findStoryById(challenge.storyId);
+    if (!story || !story.isPublished) {
+      throw new NotFoundException('Daily challenge not found');
+    }
 
     const assignment =
       await this.storyRepository.createDailyChallengeAssignment(
