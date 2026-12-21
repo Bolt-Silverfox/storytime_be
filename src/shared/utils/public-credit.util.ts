@@ -65,9 +65,12 @@ const isBoxed = (v: object): boolean =>
   v instanceof Boolean ||
   v instanceof BigInt;
 
-function maskProjection(this: unknown, key: string, value: unknown): unknown {
+const lazySource = new WeakMap<object, object>();
+
+function maskProjection(this: object, key: string, value: unknown): unknown {
   if (!isObject(value) || Array.isArray(value) || isBoxed(value)) return value;
-  const slot = Object.getOwnPropertyDescriptor(this, key);
+  const holder = lazySource.get(this) ?? this;
+  const slot = Object.getOwnPropertyDescriptor(holder, key);
   if (!slot || !('value' in slot)) return value;
   const original: unknown = slot.value;
   if (
@@ -77,9 +80,16 @@ function maskProjection(this: unknown, key: string, value: unknown): unknown {
   ) {
     return value;
   }
-  const copy: Row = { ...(value as Row) };
-  nullSourceKeys(copy);
-  return copy;
+  const masked = MASKED_KEYS as readonly string[];
+  const lazy: Row = {};
+  for (const k of Object.keys(value)) {
+    Object.defineProperty(lazy, k, {
+      enumerable: true,
+      get: masked.includes(k) ? () => null : () => (value as Row)[k],
+    });
+  }
+  lazySource.set(lazy, value);
+  return lazy;
 }
 
 function maskPlain(root: unknown): void {

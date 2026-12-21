@@ -53,6 +53,123 @@ describe('maskSourceFieldsForPublic', () => {
     expect(input).toEqual(copy);
   });
 
+  describe('matches native JSON.stringify outside the masked keys', () => {
+    type Rec = Record<string, unknown>;
+    const withProto = (o: Rec, proto: object) =>
+      Object.assign(Object.create(proto) as Rec, o);
+    class Getters {
+      id = 1;
+      get hidden() {
+        return 'prototype getter';
+      }
+    }
+    const candidates: [string, () => unknown][] = [
+      [
+        'a non-enumerable field',
+        () => Object.defineProperty({ a: 1 }, 'b', { value: 2 }),
+      ],
+      ['a symbol-keyed field', () => ({ a: 1, [Symbol('s')]: 2 })],
+      ['an inherited enumerable field', () => withProto({ a: 1 }, { b: 2 })],
+      ['a class instance with a prototype getter', () => new Getters()],
+      ['a Map', () => new Map([['a', 1]])],
+      ['a Set', () => new Set([1])],
+      ['a typed array', () => new Uint8Array([1, 2])],
+      ['a Date', () => new Date(0)],
+      ['an own __proto__ key', () => JSON.parse('{"__proto__":{"x":1},"y":2}')],
+      ['a frozen object', () => Object.freeze({ a: 1, sourceName: 'x' })],
+      [
+        'a hook that changes a later field',
+        () => {
+          let late = 'old';
+          const p: Rec = {
+            a: {
+              toJSON: () => {
+                late = 'new';
+                return 1;
+              },
+            },
+          };
+          Object.defineProperty(p, 'c', { enumerable: true, get: () => late });
+          return p;
+        },
+      ],
+      [
+        'a getter that changes a later field',
+        () => {
+          const p: Rec = {};
+          let late = 'old';
+          Object.defineProperty(p, 'a', {
+            enumerable: true,
+            get: () => {
+              late = 'new';
+              return 1;
+            },
+          });
+          Object.defineProperty(p, 'b', { enumerable: true, get: () => late });
+          return p;
+        },
+      ],
+    ];
+    const native = (input: unknown, nulled: boolean) => {
+      const out = JSON.parse(JSON.stringify(input) ?? 'null') as Rec;
+      const row = (Array.isArray(out.row) ? out.row[0] : out.row) as Rec | null;
+      if (nulled && row && typeof row === 'object' && !Array.isArray(row)) {
+        for (const k of ['sourceName', 'sourceUrl'])
+          if (k in row) row[k] = null;
+      }
+      return JSON.stringify(out);
+    };
+
+    describe.each([
+      ['a row that does not qualify', 'CC-BY-4.0', false],
+      ['a PD-US row', 'PD-US', true],
+    ])('toJSON on %s', (_label, licenseCode, nulled) => {
+      it.each(candidates)('returns %s as native does', (_name, project) => {
+        const input = () => ({ row: { licenseCode, toJSON: project } });
+        expect(JSON.stringify(maskSourceFieldsForPublic(input()))).toBe(
+          native(input(), nulled),
+        );
+      });
+
+      it.each(candidates)(
+        'returns %s inside an array as native does',
+        (_name, project) => {
+          const input = () => ({ row: [{ licenseCode, toJSON: project }] });
+          expect(JSON.stringify(maskSourceFieldsForPublic(input()))).toBe(
+            native(input(), nulled),
+          );
+        },
+      );
+    });
+
+    it('masks a PD-US projection nested inside another PD-US projection', () => {
+      const inner = {
+        licenseCode: 'PD-US',
+        toJSON: () => ({
+          sourceName: 'archive',
+          sourceUrl: 'https://x.example',
+        }),
+      };
+      const outer = { licenseCode: 'PD-US', toJSON: () => ({ inner }) };
+      expect(JSON.stringify(maskSourceFieldsForPublic({ outer }))).toBe(
+        '{"outer":{"inner":{"sourceName":null,"sourceUrl":null}}}',
+      );
+    });
+
+    it('returns a row whose toJSON returns itself as native does', () => {
+      const row = {
+        licenseCode: 'CC-BY-4.0',
+        sourceName: 'bookdash',
+        toJSON() {
+          return this;
+        },
+      };
+      expect(JSON.stringify(maskSourceFieldsForPublic({ row }))).toBe(
+        JSON.stringify({ row }),
+      );
+    });
+  });
+
   describe('the forced projection mask', () => {
     const bookDash = {
       licenseCode: 'CC-BY-4.0',
@@ -900,16 +1017,26 @@ describe('maskSourceFieldsForPublic', () => {
       }
     };
 
-    const build = (rand: () => number, cycles: boolean, stateful = false) => {
+    const build = (
+      rand: () => number,
+      cycles: boolean,
+      stateful = false,
+      qualifying = true,
+    ) => {
       const pick = <T>(xs: readonly T[]): T =>
         xs[Math.floor(rand() * xs.length)];
       const shared: object[] = [];
       const stack: object[] = [];
+      const PD = qualifying ? 'PD-US' : 'CC-BY-SA-4.0';
       const credit = (o: Rec) => {
-        const lic = pick(['PD-US', 'CC-BY-4.0', undefined]);
-        const name = pick(['archive', ' Gutenberg ', undefined]);
+        const lic = pick([PD, 'CC-BY-4.0', undefined]);
+        const name = pick([
+          'archive',
+          qualifying ? ' Gutenberg ' : ' Bookdash ',
+          undefined,
+        ]);
         const url = pick([
-          GUTENBERG_URL,
+          qualifying ? GUTENBERG_URL : 'https://bookdash.org/1',
           'https://storyweaver.org.in/x',
           undefined,
         ]);
@@ -956,7 +1083,7 @@ describe('maskSourceFieldsForPublic', () => {
         }
         if (stateful && rand() < 0.2) {
           const clean = { t: 'clean' };
-          const dirty = credit({ licenseCode: 'PD-US', t: 'dirty' });
+          const dirty = credit({ licenseCode: PD, t: 'dirty' });
           let calls = 0;
           o.toJSON =
             rand() < 0.5
@@ -986,7 +1113,7 @@ describe('maskSourceFieldsForPublic', () => {
           const captured =
             rand() < 0.5
               ? node(depth + 1)
-              : credit({ licenseCode: 'PD-US', toJSON: () => viaGetter });
+              : credit({ licenseCode: PD, toJSON: () => viaGetter });
           Object.defineProperty(o, 'g', {
             get: () => captured,
             enumerable: true,
@@ -1036,6 +1163,25 @@ describe('maskSourceFieldsForPublic', () => {
         expect(mismatches).toEqual([]);
       },
     );
+
+    it('is byte-identical to native JSON.stringify on 300 graphs with no qualifying row', () => {
+      const mismatches: string[] = [];
+      for (let seed = 1; seed <= 300; seed++) {
+        for (const cycles of [false, true]) {
+          for (const stateful of [false, true]) {
+            const run = () => {
+              const [x, y] = build(mulberry32(seed), cycles, stateful, false);
+              return { first: x, second: y };
+            };
+            const masked = outcome(() => maskSourceFieldsForPublic(run()));
+            if (masked !== outcome(run)) {
+              mismatches.push(`${seed}:${cycles}:${stateful}`);
+            }
+          }
+        }
+      }
+      expect(mismatches).toEqual([]);
+    });
 
     it('matches the reference with hooks that change between calls at shared positions', () => {
       const mismatches: string[] = [];
