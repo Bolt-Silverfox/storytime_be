@@ -15,6 +15,15 @@ import {
   Prisma,
 } from '@prisma/client';
 
+function rowsAfter(cursorRow: { id: string; lastAccessed: Date }) {
+  return {
+    OR: [
+      { lastAccessed: { lt: cursorRow.lastAccessed } },
+      { lastAccessed: cursorRow.lastAccessed, id: { gt: cursorRow.id } },
+    ],
+  };
+}
+
 @Injectable()
 export class PrismaStoryProgressRepository implements IStoryProgressRepository {
   constructor(private readonly prisma: PrismaService) {}
@@ -82,18 +91,20 @@ export class PrismaStoryProgressRepository implements IStoryProgressRepository {
     kidId: string,
     opts?: ProgressPageOptions,
   ): Promise<StoryProgressWithStory[]> {
+    const afterCursor = await this.kidProgressAfterCursor(kidId, opts?.cursor);
+    if (!afterCursor) return [];
     return await this.prisma.storyProgress.findMany({
       where: {
         kidId,
         progress: { gt: 0 },
         completed: false,
         isDeleted: false,
-        story: { isDeleted: false },
+        story: { isDeleted: false, isPublished: true },
+        AND: [afterCursor],
       },
       orderBy: [{ lastAccessed: 'desc' }, { id: 'asc' }],
       include: { story: { include: { categories: true } } },
       ...(opts?.take !== undefined ? { take: opts.take } : {}),
-      ...(opts?.cursor ? { cursor: { id: opts.cursor }, skip: 1 } : {}),
     });
   }
 
@@ -101,17 +112,19 @@ export class PrismaStoryProgressRepository implements IStoryProgressRepository {
     kidId: string,
     opts?: ProgressPageOptions,
   ): Promise<StoryProgressWithStory[]> {
+    const afterCursor = await this.kidProgressAfterCursor(kidId, opts?.cursor);
+    if (!afterCursor) return [];
     return await this.prisma.storyProgress.findMany({
       where: {
         kidId,
         completed: true,
         isDeleted: false,
-        story: { isDeleted: false },
+        story: { isDeleted: false, isPublished: true },
+        AND: [afterCursor],
       },
       orderBy: [{ lastAccessed: 'desc' }, { id: 'asc' }],
       include: { story: { include: { categories: true } } },
       ...(opts?.take !== undefined ? { take: opts.take } : {}),
-      ...(opts?.cursor ? { cursor: { id: opts.cursor }, skip: 1 } : {}),
     });
   }
 
@@ -169,18 +182,23 @@ export class PrismaStoryProgressRepository implements IStoryProgressRepository {
     userId: string,
     opts?: ProgressPageOptions,
   ): Promise<UserStoryProgressWithStory[]> {
+    const afterCursor = await this.userProgressAfterCursor(
+      userId,
+      opts?.cursor,
+    );
+    if (!afterCursor) return [];
     return await this.prisma.userStoryProgress.findMany({
       where: {
         userId,
         progress: { gt: 0 },
         completed: false,
         isDeleted: false,
-        story: { isDeleted: false },
+        story: { isDeleted: false, isPublished: true },
+        AND: [afterCursor],
       },
       orderBy: [{ lastAccessed: 'desc' }, { id: 'asc' }],
       include: { story: { include: { categories: true } } },
       ...(opts?.take !== undefined ? { take: opts.take } : {}),
-      ...(opts?.cursor ? { cursor: { id: opts.cursor }, skip: 1 } : {}),
     });
   }
 
@@ -188,17 +206,22 @@ export class PrismaStoryProgressRepository implements IStoryProgressRepository {
     userId: string,
     opts?: ProgressPageOptions,
   ): Promise<UserStoryProgressWithStory[]> {
+    const afterCursor = await this.userProgressAfterCursor(
+      userId,
+      opts?.cursor,
+    );
+    if (!afterCursor) return [];
     return await this.prisma.userStoryProgress.findMany({
       where: {
         userId,
         completed: true,
         isDeleted: false,
-        story: { isDeleted: false },
+        story: { isDeleted: false, isPublished: true },
+        AND: [afterCursor],
       },
       orderBy: [{ lastAccessed: 'desc' }, { id: 'asc' }],
       include: { story: { include: { categories: true } } },
       ...(opts?.take !== undefined ? { take: opts.take } : {}),
-      ...(opts?.cursor ? { cursor: { id: opts.cursor }, skip: 1 } : {}),
     });
   }
 
@@ -218,5 +241,29 @@ export class PrismaStoryProgressRepository implements IStoryProgressRepository {
         },
       }),
     ]);
+  }
+
+  private async kidProgressAfterCursor(
+    kidId: string,
+    cursor?: string,
+  ): Promise<Prisma.StoryProgressWhereInput | null> {
+    if (!cursor) return {};
+    const row = await this.prisma.storyProgress.findFirst({
+      where: { id: cursor, kidId },
+      select: { id: true, lastAccessed: true },
+    });
+    return row ? rowsAfter(row) : null;
+  }
+
+  private async userProgressAfterCursor(
+    userId: string,
+    cursor?: string,
+  ): Promise<Prisma.UserStoryProgressWhereInput | null> {
+    if (!cursor) return {};
+    const row = await this.prisma.userStoryProgress.findFirst({
+      where: { id: cursor, userId },
+      select: { id: true, lastAccessed: true },
+    });
+    return row ? rowsAfter(row) : null;
   }
 }

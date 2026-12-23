@@ -101,7 +101,9 @@ const CONFUSABLE: Record<string, string> = {
   ᴛ: 't',
 };
 
-const matchForm = (s: string): string => s.normalize('NFKC');
+const NON_ASCII = /[^ -~\t\r\n]/;
+const matchForm = (s: string): string =>
+  NON_ASCII.test(s) ? s.normalize('NFKC') : s;
 
 const CONFUSABLE_RE = new RegExp(`[${Object.keys(CONFUSABLE).join('')}]`, 'g');
 const NOT_ALNUM = /[^\p{L}\p{N}]+/gu;
@@ -162,9 +164,10 @@ const lineValue = (lines: string[], field: string): string | null =>
   lineValues(lines, field)[0] ?? null;
 
 const COPYRIGHT_SIGNAL =
-  /copyrighted\s+project\s+gutenberg|all\s+rights\s+reserved|^contributor:/i;
+  /copyrighted\s+project\s+gutenberg|all\s+rights\s+reserved|^contributor:|©|\(c\)\s*\d{4}|\bcopyright(?:ed)?\s+(?:\(c\)\s*)?(?:\d{4}|by\b)/i;
 const COPYRIGHT_STATUS = /^copyright\s+status:[ \t]*(.*)$/i;
-const NOT_COPYRIGHTED = /^(?:not\s+copyrighted|public\s+domain)\b/i;
+const NOT_COPYRIGHTED =
+  /^(?:not\s+copyrighted(?:\s+in\s+the\s+united\s+states)?|public\s+domain(?:\s+in\s+the\s+united\s+states)?)\.?$/i;
 const TRANSLATION_CREDIT =
   /\b(?:translated|translation|revised|english\s+version)\b[\s\S]{0,100}?\bby\b/gi;
 const CREDIT_END = /^[ \t]*[.)\]]*[ \t]*(?:\n|$)/;
@@ -248,9 +251,10 @@ const PAGE_REFERENCE = /[\s.\u2026\u00b7]+[ivxlcdm\d]+\s*$/i;
 const CONTENTS_FAMILY =
   /^(?:tableof)?(?:contents?|listof|illustrations?|index|plates|colou?redplates)/;
 
-const CONTENTS_WORD = /contents|illustrations|index/i;
+const CONTENTS_WORD = /contents|illustrations|index|plates|list\s+of/i;
+const CONTENTS_FAMILY_LINE =
+  /^(?:tableof)?(?:contents?|listof\p{L}{1,40}|illustrations?|index|(?:colou?red)?plates)$/u;
 const HEADING_INITIAL = /^[^\p{L}\p{N}]*[CLITP]/iu;
-const NON_ASCII = /[^ -~\t\r\n]/;
 
 const mayBeContentsHeading = (line: string): boolean =>
   CONTENTS_WORD.test(line) ||
@@ -266,6 +270,7 @@ const isContentsHeading = (line: string): boolean => {
   if (h.length > MAX_CONTENTS_HEADING_CHARS) return false;
   const bare = h.replace(TRAILING_PAGE_LABEL, '');
   if (CONTENTS_HEADING.some((re) => re.test(h) || re.test(bare))) return true;
+  if (CONTENTS_FAMILY_LINE.test(probe(bare))) return true;
   return (
     !/\p{Ll}/u.test(h.replace(PAGE_REFERENCE, '')) &&
     CONTENTS_FAMILY.test(probe(h))
@@ -288,7 +293,7 @@ const TITLE_PAGE_AMBIGUOUS = {
 
 const BYLINE = /^[Bb][Yy]\s+(.+)$/;
 const BYLINE_SHAPE =
-  /^[Bb][Yy]\s+\p{Lu}\S*(?:\s+(?:\p{Lu}\S*|and|&|with|(?:de|la|van|von|der|du|le|di|da)\s+\p{Lu}\S*|d['’]\p{Lu}\S*)){0,7}[\s.]*$/u;
+  /^[Bb][Yy]\s+\p{Lu}\S{0,40}(?:\s+(?:\p{Lu}\S{0,40}|and|&|with|(?:de|la|van|von|der|du|le|di|da)\s+\p{Lu}\S{0,40}|d['’]\p{Lu}\S{0,40})){0,7}[\s.]*$/u;
 const CREDIT_START =
   /^(?:illustrated\s+by|written\s+and\s+illustrated\s+by|illustrations\s+by|(?:with\s+)?pictures\s+by|told\s+by|translated\s+from\s+(?:\S+\s+){1,4}by|with\s+illustrations|translated\s+by|edited\s+by|retold\s+by|adapted\s+by|being|or|(?:a|an)\s+(?:\p{L}+\s+){0,2}(?:story|tale|fable|poem)\s+for)\b/iu;
 const MAX_CREDIT_WORDS = 12;
@@ -318,6 +323,7 @@ const containsRun = (words: string[], run: string[]): boolean =>
   words.some((_w, i) => run.every((t, j) => words[i + j] === t));
 
 const TRANSLATOR_LABEL = /^\s*translator\s*:/i;
+const TRANSLATOR_CONTINUATION = /^(?:(?:and|with)\b|[&,])/i;
 
 function translatorContinues(head: string[]): boolean {
   return head.some((raw, i) => {
@@ -329,7 +335,8 @@ function translatorContinues(head: string[]): boolean {
       end.endsWith(',') ||
       end.endsWith('&') ||
       / and$/.test(end.slice(-4)) ||
-      /^\s+\S/.test(next)
+      /^\s+\S/.test(next) ||
+      TRANSLATOR_CONTINUATION.test(next.normalize('NFKC'))
     );
   });
 }
@@ -354,7 +361,7 @@ const wordsIn = (s: string): number => s.split(/\s+/).length;
 function isTitlePageResidue(lines: string[]): boolean {
   const text = lines.join(' ');
   if (/\p{L}/u.test(text) && !/\p{Ll}/u.test(text)) return true;
-  if (wordsIn(text) <= MAX_CREDIT_WORDS && CREDIT_START.test(text)) return true;
+  if (CREDIT_START.test(text) && wordsIn(text) <= MAX_CREDIT_WORDS) return true;
   return lines.some((l) => BYLINE_SHAPE.test(l));
 }
 
@@ -427,7 +434,16 @@ const MAX_SHAPE_PARAGRAPH_CHARS = 200;
 const PRODUCER_CREDIT =
   /^(?:e-?text\s+)?(?:produced|prepared|transcribed|scanned|proofread|proofed|digitized|digitised|converted)\s+by\s+(.+)$/i;
 
+const SENTENCE_BREAK = /(?<=\p{Ll}{2}[.!?]["”’)\]]?)\s+(?=["“‘(]?\p{Lu})/u;
+
+const isBoilerplateSentence = (s: string): boolean => {
+  const t = s.replace(/^[("“‘[]+/, '');
+  return BOILERPLATE_START.test(t) || hasSourceReference(t);
+};
+
 function isProducerParagraph(m: string): boolean {
+  if (!m.split(SENTENCE_BREAK).slice(1).every(isBoilerplateSentence))
+    return false;
   const short = m.length <= MAX_SHAPE_PARAGRAPH_CHARS;
   if (short && KNOWN_SHORT_BOILERPLATE.test(m)) return true;
   const opener = BOILERPLATE_START.exec(m);
@@ -475,16 +491,20 @@ export function processGutenbergText(
     MAX_IMPORT_WORDS,
   );
   const all = normalise(raw).split('\n');
-  const startIdx = all.findIndex((l) => START.test(l));
-  if (startIdx < 0) return { ok: false, reason: 'no-start-marker' };
-  const endRel = all.slice(startIdx + 1).findIndex((l) => END.test(l));
-  if (endRel < 0) return { ok: false, reason: 'no-end-marker' };
-  if (
-    all.filter((l) => START.test(l)).length > 1 ||
-    all.slice(startIdx + 1).filter((l) => END.test(l)).length > 1
-  ) {
+  const starts: number[] = [];
+  const ends: number[] = [];
+  all.forEach((l, i) => {
+    if (START.test(l)) starts.push(i);
+    else if (END.test(l)) ends.push(i);
+  });
+  if (starts.length === 0) return { ok: false, reason: 'no-start-marker' };
+  const startIdx = starts[0];
+  const endsAfter = ends.filter((i) => i > startIdx);
+  if (endsAfter.length === 0) return { ok: false, reason: 'no-end-marker' };
+  if (starts.length > 1 || endsAfter.length > 1) {
     return { ok: false, reason: 'marker-ambiguous' };
   }
+  const endRel = endsAfter[0] - startIdx - 1;
   const startLabel = markerLabel(all[startIdx], START);
   const endLabel = markerLabel(all[startIdx + 1 + endRel], END);
   if (startLabel && endLabel && startLabel !== endLabel) {
@@ -571,8 +591,9 @@ export function processGutenbergText(
     const flat = unwrap(lines);
     const m = matchForm(flat);
 
+    const hasHeadingLine = () => lines.some((l) => HEADING.test(matchForm(l)));
     if (noteDepth > 0) {
-      if (HEADING.test(m) || ++noteParagraphs > MAX_NOTE_PARAGRAPHS)
+      if (hasHeadingLine() || ++noteParagraphs > MAX_NOTE_PARAGRAPHS)
         return UNCLOSED_NOTE;
       const depth = scanNote(m, noteDepth);
       if (depth === null) return UNCLOSED_NOTE;
@@ -583,6 +604,7 @@ export function processGutenbergText(
       return AMBIGUOUS_CONTENTS;
     }
     if (/^\[\s*transcriber/i.test(m)) {
+      if (hasHeadingLine()) return UNCLOSED_NOTE;
       const depth = scanNote(m, 0);
       if (depth === null) return UNCLOSED_NOTE;
       noteDepth = depth;
@@ -618,7 +640,8 @@ export function processGutenbergText(
     const leading: boolean = out.length === 0 || carryLeading;
     carryLeading = false;
     const isTitle = (t: string) => matchForm(t).toLowerCase() === titleLc;
-    if (!titleDropped && leading && isTitle(p)) {
+    const pIsTitle = leading && isTitle(p);
+    if (!titleDropped && pIsTitle) {
       titleDropped = true;
       continue;
     }
@@ -628,7 +651,7 @@ export function processGutenbergText(
     }
     if (
       leading &&
-      !isTitle(p) &&
+      !pIsTitle &&
       !HEADING.test(pLines[0]) &&
       (isTitle(pLines[0]) && pLines.length > 1
         ? true

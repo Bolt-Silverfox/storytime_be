@@ -494,6 +494,7 @@ export class PrismaStoryRepository implements IStoryRepository {
       where: {
         challengeDate: date,
         isDeleted: false,
+        story: { isDeleted: false, isPublished: true },
       },
       include: { story: true },
     });
@@ -582,6 +583,7 @@ export class PrismaStoryRepository implements IStoryRepository {
             lt: tomorrow,
           },
           isDeleted: false,
+          story: { isDeleted: false, isPublished: true },
         },
       },
       include: {
@@ -606,6 +608,7 @@ export class PrismaStoryRepository implements IStoryRepository {
             lt: weekEnd,
           },
           isDeleted: false,
+          story: { isDeleted: false, isPublished: true },
         },
       },
       include: {

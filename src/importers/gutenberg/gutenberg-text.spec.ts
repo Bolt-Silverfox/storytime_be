@@ -1629,6 +1629,14 @@ describe('processGutenbergText review round 2', () => {
     });
   });
 
+  it('routes a second START marker inside the story to review', () => {
+    const body = `${STORY}\n\n*** START OF THE PROJECT GUTENBERG EBOOK X ***\n\nThe fox slept.`;
+    expect(processGutenbergText(wrap(body), plain())).toEqual({
+      ok: false,
+      reason: 'marker-ambiguous',
+    });
+  });
+
   it('keeps a word that only ends in "book" before a number', () => {
     const line = 'She opened casebook 12 and read the first page.';
     expect(processGutenbergText(wrap(`${STORY}\n\n${line}`), plain())).toEqual(
@@ -1706,4 +1714,112 @@ describe('processGutenbergText review round 3', () => {
     };
     expect(Math.min(run(), run(), run())).toBeLessThan(200);
   }, 60_000);
+});
+
+describe('processGutenbergText review round 4', () => {
+  const head = (extra: string) =>
+    `Title: Lantern Fox\nAuthor: Ada Example\n${extra}`;
+  const withHead = (extra: string) =>
+    processGutenbergText(wrap(STORY, head(extra)), plain());
+  const contentOf = (body: string) => {
+    const r = processGutenbergText(wrap(body), plain());
+    return r.ok ? r.content : r;
+  };
+
+  it.each([
+    'Copyright 2001 John Modern',
+    'Copyright (C) 2001 John Modern',
+    '© 2001 John Modern',
+    'Copyright by John Modern',
+  ])('routes an affirmative copyright notice to review: %s', (line) => {
+    expect(withHead(line)).toEqual({ ok: false, reason: 'copyright-signal' });
+  });
+
+  it('accepts the standard disclaimer that mentions copyright laws', () => {
+    expect(
+      withHead(
+        'Copyright laws are changing all over the world. Be sure to check the\ncopyright laws for your country before downloading or redistributing\nthis or any other Project Gutenberg eBook.',
+      ),
+    ).toMatchObject({ ok: true });
+  });
+
+  it.each([
+    'Copyright Status: Public domain except for the translation, which is copyrighted.',
+    'Copyright Status: Not copyrighted in the United States, but copyrighted elsewhere.',
+  ])('routes a qualified copyright status to review: %s', (line) => {
+    expect(withHead(line)).toEqual({ ok: false, reason: 'copyright-signal' });
+  });
+
+  it.each([
+    'Copyright Status: Not copyrighted in the United States.',
+    'Copyright Status: Public domain',
+  ])('accepts a plain public-domain status: %s', (line) => {
+    expect(withHead(line)).toMatchObject({ ok: true });
+  });
+
+  it.each(['List of Plates', 'Coloured Plates', 'List of Coloured Plates'])(
+    'routes a mixed-case contents heading to review: %s',
+    (heading) => {
+      expect(
+        contentOf(`${heading}\n\nI. The Wood\nII. The Lantern\n\n${STORY}`),
+      ).toEqual({ ok: false, reason: 'table-of-contents-ambiguous' });
+    },
+  );
+
+  it('checks a capitalised leading byline in linear time', () => {
+    const text = wrap(`By A${'.'.repeat(40_000)} x\n\n${STORY}`);
+    const run = () => {
+      const before = process.cpuUsage();
+      processGutenbergText(text, plain());
+      const used = process.cpuUsage(before);
+      return (used.user + used.system) / 1000;
+    };
+    expect(Math.min(run(), run(), run())).toBeLessThan(200);
+  }, 60_000);
+
+  it.each(['and John Modern', '& John Modern', 'with John Modern'])(
+    'routes an unindented translator continuation to review: %s',
+    (continuation) => {
+      expect(
+        processGutenbergText(
+          wrap(STORY, head(`Translator: Bram Sample\n${continuation}`)),
+          plain({ translator: { name: 'Bram Sample', deathYear: 1900 } }),
+        ),
+      ).toEqual({ ok: false, reason: 'unlisted-translator' });
+    },
+  );
+
+  it('accepts an independent field after the translator', () => {
+    expect(
+      processGutenbergText(
+        wrap(STORY, head('Translator: Bram Sample\nLanguage: English')),
+        plain({ translator: { name: 'Bram Sample', deathYear: 1900 } }),
+      ),
+    ).toMatchObject({ ok: true });
+  });
+
+  it.each([
+    'This eBook was produced by Jane Doe.\nThe fox ran home.',
+    'Produced by Jane Doe and the Online Distributed Proofreading Team.\nThe fox ran home.',
+    'Produced by Jane Doe at www.example.org.\nThe fox ran home.',
+  ])('never deletes story text after a producer credit: %j', (para) => {
+    expect(contentOf(`${para}\n\n${STORY}`)).toEqual({
+      ok: false,
+      reason: 'boilerplate-ambiguous',
+    });
+    expect(contentOf(`${STORY}\n\n${para}`)).toEqual({
+      ok: false,
+      reason: 'boilerplate-mid-body',
+    });
+  });
+
+  it.each([
+    "[Transcriber's Note: spelling.\n\nSome notes.\nCHAPTER II. HOME\nThe fox left.]",
+    "[Transcriber's Note: spelling.\nCHAPTER II. HOME\nThe fox left.]",
+  ])('a chapter on any line of a note fails closed: %j', (note) => {
+    expect(contentOf(`${STORY}\n\n${note}\n\n${STORY}`)).toEqual({
+      ok: false,
+      reason: 'transcriber-note-unclosed',
+    });
+  });
 });
