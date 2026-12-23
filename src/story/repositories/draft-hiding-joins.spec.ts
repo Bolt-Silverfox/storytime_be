@@ -1,5 +1,6 @@
 import { PrismaStoryRepository } from './prisma-story.repository';
 import { PrismaStoryFavoriteRepository } from './prisma-story-favorite.repository';
+import { PrismaStoryProgressRepository } from './prisma-story-progress.repository';
 import { PrismaStoryDownloadRepository } from './prisma-story-download.repository';
 import { PrismaGuestRepository } from '../../guest/repositories/prisma-guest.repository';
 
@@ -39,6 +40,44 @@ describe('draft-hiding on library/history joins', () => {
       await repo.findUserCompletedProgress('user1');
       expect(whereOf(findMany).story).toEqual({ isPublished: true });
     });
+  });
+
+  describe('PrismaStoryProgressRepository library joins', () => {
+    const findMany = jest.fn().mockResolvedValue([]);
+    const repo = new PrismaStoryProgressRepository({
+      storyProgress: { findMany },
+      userStoryProgress: { findMany },
+    } as never);
+    const page = { take: 11 };
+
+    beforeEach(() => findMany.mockClear());
+
+    it.each([
+      [
+        'findContinueReadingProgress',
+        () => repo.findContinueReadingProgress('kid1', page),
+      ],
+      ['findCompletedProgress', () => repo.findCompletedProgress('kid1', page)],
+      [
+        'findUserContinueReadingProgress',
+        () => repo.findUserContinueReadingProgress('user1', page),
+      ],
+      [
+        'findUserCompletedProgress',
+        () => repo.findUserCompletedProgress('user1', page),
+      ],
+    ])(
+      '%s hides unpublished stories inside the paged query',
+      async (_name, run) => {
+        await run();
+        const args = findMany.mock.calls[0][0];
+        expect(args.where.story).toEqual({
+          isDeleted: false,
+          isPublished: true,
+        });
+        expect(args.take).toBe(11);
+      },
+    );
   });
 
   it('favorites join filters story.isPublished', async () => {
