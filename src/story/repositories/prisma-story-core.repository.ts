@@ -189,7 +189,7 @@ export class PrismaStoryCoreRepository implements IStoryCoreRepository {
     kidId: string,
   ): Promise<RestrictedStoryWithStory[]> {
     return await this.prisma.restrictedStory.findMany({
-      where: { kidId },
+      where: { kidId, story: { isDeleted: false, isPublished: true } },
       include: { story: true },
     });
   }
