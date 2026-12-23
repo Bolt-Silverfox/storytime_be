@@ -517,6 +517,7 @@ export class PrismaStoryRepository implements IStoryRepository {
     endOfDay.setHours(23, 59, 59, 999);
 
     return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`daily-challenge:${storyId}:${startOfDay.toISOString()}`}))`;
       const existing = await tx.dailyChallenge.findFirst({
         where: { storyId, challengeDate: { gte: startOfDay, lte: endOfDay } },
       });
@@ -543,6 +544,7 @@ export class PrismaStoryRepository implements IStoryRepository {
     challengeId: string,
   ): Promise<{ assignment: DailyChallengeAssignment; created: boolean }> {
     return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`daily-challenge-assignment:${kidId}:${challengeId}`}))`;
       const existing = await tx.dailyChallengeAssignment.findFirst({
         where: { kidId, challengeId },
       });
