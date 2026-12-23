@@ -1629,6 +1629,14 @@ describe('processGutenbergText review round 2', () => {
     });
   });
 
+  it('routes a second START marker inside the story to review', () => {
+    const body = `${STORY}\n\n*** START OF THE PROJECT GUTENBERG EBOOK X ***\n\nThe fox slept.`;
+    expect(processGutenbergText(wrap(body), plain())).toEqual({
+      ok: false,
+      reason: 'marker-ambiguous',
+    });
+  });
+
   it('keeps a word that only ends in "book" before a number', () => {
     const line = 'She opened casebook 12 and read the first page.';
     expect(processGutenbergText(wrap(`${STORY}\n\n${line}`), plain())).toEqual(
