@@ -12,8 +12,8 @@ before the first public import.
 
 | Field | Meaning | Exposed to clients |
 | --- | --- | --- |
-| `sourceName` | `gutenberg`, `bookdash`, `storyweaver`, `africanstorybook`, `community` | yes |
-| `sourceUrl` | page the story came from | yes |
+| `sourceName` | `gutenberg`, `bookdash`, `storyweaver`, `africanstorybook`, `community` | yes, except `null` for public-domain (`PD-US`) stories |
+| `sourceUrl` | page the story came from | yes, except `null` for public-domain (`PD-US`) stories |
 | `licenseCode` | `PD-US`, `CC0`, `CC-BY-4.0`, `STORYTIME_SUBMISSION_V1` | yes |
 | `licenseUrl` | link to the licence text | yes |
 | `authorName` | primary author | yes |
@@ -31,6 +31,32 @@ Uniqueness: `@@unique([sourceName, sourceId])`. Postgres treats NULLs as
 distinct, so stories with no source never collide. A partial unique index was
 not used because Prisma cannot express it and `prisma migrate diff` would then
 report drift. `contentHash` has a plain index.
+
+### Public-domain stories hide their upstream site
+
+`sourceName` and `sourceUrl` stay stored for provenance, but public responses
+return them as `null` for a row that is `licenseCode = 'PD-US'`, whose
+`sourceName` matches /gutenberg/i (after trim), or whose `sourceUrl` is on a
+known Gutenberg site (`gutenberg.org`, `gutenberg.net`, `gutenberg.net.au`,
+`gutenberg.ca`, `projectgutenberg.org`, `pglaf.org`, `readingroo.ms` and their
+subdomains, plus the `/gutenberg/` trees of the xmission, ibiblio and
+uwaterloo mirrors). Those values would name the Project Gutenberg trademark.
+The public credit comes from `attributionText`, `authorName`, `licenseCode` and
+`licenseUrl`. CC BY rows on any other host keep `sourceUrl`, because the licence
+needs the link back.
+
+`PublicCreditInterceptor` (`src/shared/interceptors/public-credit.interceptor.ts`,
+a global `APP_INTERCEPTOR`) applies `maskSourceFieldsForPublic` to every HTTP
+response except `/admin/...` routes, so reviewers still see the source. The
+guest story mapping applies the same helper. The helper serialises the response
+once with `JSON.stringify`, as the client would receive it, masks the plain JSON
+and returns that plain tree; the input is never mutated. A cycle or a throwing
+`toJSON` fails exactly as it would in an unmasked response. The interceptor
+passes `StreamableFile`, `Buffer` and stream bodies through untouched. Not
+covered: handlers that write the response with `@Res()`,
+websockets, queue payloads and logs. Do not put raw story rows there. The user
+data export uses `@Res()`, but it lists download and favourite link rows and the
+kid's own created stories, none of which carry `sourceName` or `sourceUrl`.
 
 ### How internal fields stay hidden
 
@@ -193,3 +219,15 @@ prisma migrate deploy
 ```
 
 and redeploy at a quieter time.
+
+## Rollout order
+
+Deploy this build to every instance that serves public traffic and verify the
+mask on each (a public response for a `PD-US` story returns `sourceName` and
+`sourceUrl` as `null`) before any story with either field populated is
+published. Imported stories stay unpublished until then. An instance on a build
+without the mask returns both fields on every route that returns full story
+rows, including cached top-picks and recommendation reads, and some of those
+routes ignore `isPublished`. So keep the mask on every public path, or do not
+publish such stories. The full rollout and rollback procedure, with the
+per-route table, ships with the importer PR (#772).

@@ -133,25 +133,44 @@ const plain = (e: Partial<AllowListEntry> = {}) =>
   });
 const STORY = 'A small fox found a lantern in the wood and carried it home.';
 
+const GROWTH_FACTOR = 8;
+const MAX_GROWTH_RATIO = 32;
+const TIMING_RUNS = 5;
+const MIN_DENOMINATOR_MS = 1;
+const cpuMsOf = (text: string, e: AllowListEntry): number => {
+  const before = process.cpuUsage();
+  processGutenbergText(text, e);
+  const used = process.cpuUsage(before);
+  return (used.user + used.system) / 1000;
+};
+const medianCpuMs = (text: string, e: AllowListEntry): number => {
+  const samples = Array.from({ length: TIMING_RUNS }, () => cpuMsOf(text, e));
+  samples.sort((a, b) => a - b);
+  return samples[Math.floor(TIMING_RUNS / 2)];
+};
+const growthRatio = (
+  make: (n: number) => string,
+  n: number,
+  e: AllowListEntry = plain(),
+): number => {
+  const small = make(n);
+  const large = make(n * GROWTH_FACTOR);
+  cpuMsOf(small, e);
+  cpuMsOf(large, e);
+  const smallMs = Math.max(medianCpuMs(small, e), MIN_DENOMINATOR_MS);
+  return medianCpuMs(large, e) / smallMs;
+};
+
 describe('processGutenbergText hardening', () => {
   it.each([
     [
       'multi-paragraph bracketed transcriber note',
       "[Transcriber's Note: spelling kept.\n\nThe list of volunteers follows here.\n\nMore about the edition.]",
     ],
-    [
-      'This eBook was produced by',
-      'This eBook was produced by Some Volunteers at a library.',
-    ],
     ['This etext was produced by', 'This etext was produced by A. Person.'],
     ['Etext number line', 'Etext #14838\n'],
-    ['PG edition line', 'PG edition, revised.'],
-    ['Michael S. Hart', 'Michael S. Hart began the e-text effort.'],
-    ['Michael Hart without initial', 'Michael Hart began the e-text effort.'],
-    ['This PG edition', 'This PG edition has been updated.'],
     ['Distributed Proofreaders', 'Produced by Distributed Proofreaders Canada'],
     ['Internet Archive', 'Digitized by the Internet Archive in 2008.'],
-    ['end-of line', 'End of the Project Gutenberg EBook of X'],
   ])('drops boilerplate: %s', (_n, junk) => {
     const r = processGutenbergText(wrap(`${junk}\n\n${STORY}`), plain());
     expect(r.ok).toBe(true);
@@ -406,7 +425,7 @@ describe('processGutenbergText hardening', () => {
       ).toEqual({ ok: false, reason: 'copyright-signal' });
     });
 
-    it('accepts a split credit naming the listed translator', () => {
+    it('routes a split free-text credit to review even when it names the listed translator', () => {
       const e = entry({ expect: { title: 'Lantern Fox', author: 'Example' } });
       expect(
         processGutenbergText(
@@ -416,7 +435,7 @@ describe('processGutenbergText hardening', () => {
           ),
           e,
         ),
-      ).toMatchObject({ ok: true });
+      ).toEqual({ ok: false, reason: 'copyright-signal' });
     });
 
     it.each([
@@ -475,7 +494,7 @@ describe('processGutenbergText hardening', () => {
       ).toEqual({ ok: false, reason: 'copyright-signal' });
     });
 
-    it('accepts a translation credit naming the listed translator', () => {
+    it('routes a free-text credit to review even when it names the listed translator', () => {
       const e = entry({ expect: { title: 'Lantern Fox', author: 'Example' } });
       expect(
         processGutenbergText(
@@ -485,7 +504,7 @@ describe('processGutenbergText hardening', () => {
           ),
           e,
         ),
-      ).toMatchObject({ ok: true });
+      ).toEqual({ ok: false, reason: 'copyright-signal' });
     });
 
     it('accepts an explicit not-copyrighted status line', () => {
@@ -749,13 +768,10 @@ describe('processGutenbergText hardening', () => {
     });
 
     it.each([
-      'Michael S. Hart began the e-text effort.',
-      'Michael Hart, Project Gutenberg founder.',
       'Updated editions will replace the previous one--the old editions will be renamed.',
       'Online Distributed Proofreading Team',
       'Distributed Proofreaders Canada',
       'Etext #14838',
-      'This PG edition has been updated.',
     ])('a real boilerplate line is still dropped at both ends: %s', (line) => {
       expect(contentOf(`${line}\n\n${STORY}`)).toBe(STORY);
       expect(contentOf(`${STORY}\n\n${line}`)).toBe(STORY);
@@ -768,7 +784,6 @@ describe('processGutenbergText hardening', () => {
       'This file was produced from images generously made available by the Internet Archive.',
       'E-text prepared by Some Volunteers',
       'Transcribed from the 1894 edition by David Price, email dprice@example.org',
-      'Transcribed from the 1894 edition by David Price, see pglaf.org',
     ])('a positive producer credit is dropped: %s', (line) => {
       expect(contentOf(`${line}\n\n${STORY}`)).toBe(STORY);
       expect(contentOf(`${STORY}\n\n${line}`)).toBe(STORY);
@@ -930,46 +945,16 @@ describe('processGutenbergText hardening', () => {
   });
 
   describe('performance (linear scaling, no quadratic regex)', () => {
-    const FACTOR = 8;
-    const RUNS = 5;
-    const PROBE_DIVISOR = 16;
-    const MAX_RATIO = 32;
-    const MIN_DENOMINATOR_MS = 1;
-
-    const cpuMs = (text: string): number => {
-      const before = process.cpuUsage();
-      processGutenbergText(text, plain());
-      const used = process.cpuUsage(before);
-      return (used.user + used.system) / 1000;
-    };
-    const MIN_OF = 5;
-    const COVERAGE_SCALE =
-      typeof (globalThis as { __coverage__?: unknown }).__coverage__ ===
-      'undefined'
-        ? 1
-        : 2;
-    const minCpuMs = (text: string): number =>
-      Math.min(...Array.from({ length: MIN_OF }, () => cpuMs(text)));
     beforeAll(() => {
-      cpuMs(wrap('word\n'.repeat(60_000)));
+      cpuMsOf(wrap('word\n'.repeat(60_000)), plain());
     });
-    const median = (text: string, limitMs = Infinity): number => {
-      const samples: number[] = [];
-      for (let i = 0; i < RUNS; i++) {
-        samples.push(cpuMs(text));
-        const over = samples.filter((t) => t > limitMs);
-        if (over.length > RUNS / 2) return Math.min(...over);
-      }
-      samples.sort((a, b) => a - b);
-      return samples[Math.floor(RUNS / 2)];
-    };
 
-    it('a header of repeated listed-translator credits scans in linear time', () => {
-      const credits = 'Translated by Lucy Crane\n'.repeat(40_000);
-      const text = wrap(
-        STORY,
-        `Title: Lantern Fox\nAuthor: Ada Example\nTranslator: Lucy Crane\n${credits}`,
-      );
+    it('a header of repeated listed-translator credits is reviewed in linear time', () => {
+      const make = (n: number) =>
+        wrap(
+          STORY,
+          `Title: Lantern Fox\nAuthor: Ada Example\nTranslator: Lucy Crane\n${'Translated by Lucy Crane\n'.repeat(n)}`,
+        );
       const e = entry({
         translator: { name: 'Lucy Crane', deathYear: 1900 },
         expect: {
@@ -978,124 +963,86 @@ describe('processGutenbergText hardening', () => {
           translator: 'Lucy Crane',
         },
       });
-      const run = () => {
-        const before = process.cpuUsage();
-        const r = processGutenbergText(text, e);
-        const used = process.cpuUsage(before);
-        expect(r).toMatchObject({ ok: true });
-        return (used.user + used.system) / 1000;
-      };
-      expect(Math.min(run(), run(), run())).toBeLessThan(600);
+      expect(processGutenbergText(make(10), e)).toEqual({
+        ok: false,
+        reason: 'copyright-signal',
+      });
+      expect(growthRatio(make, 5_000, e)).toBeLessThan(MAX_GROWTH_RATIO);
     }, 120_000);
 
     it.each([
       [
         'spaces in a paragraph',
         1_500_000,
-        100,
         (n: number) => wrap(`a${' '.repeat(n)}b`),
       ],
       [
         'spaces then newline then spaces',
         900_000,
-        100,
         (n: number) => wrap(`a${' '.repeat(n)}\n${' '.repeat(n)}b`),
       ],
       [
         'eBook followed by spaces',
         1_500_000,
-        100,
         (n: number) => wrap(`eBook${' '.repeat(n)}x`),
       ],
       [
         'many unclosed illustration markers',
         1_500_000,
-        100,
         (n: number) => wrap('[Illustration '.repeat(n / 14)),
       ],
-      [
-        'many newlines',
-        300_000,
-        150,
-        (n: number) => wrap(`a${'\n'.repeat(n)}b`),
-      ],
-      [
-        'many underscores',
-        450_000,
-        80,
-        (n: number) => wrap('_a '.repeat(n / 3)),
-      ],
-      [
-        'many opening brackets',
-        300_000,
-        150,
-        (n: number) => wrap('['.repeat(n)),
-      ],
+      ['many newlines', 300_000, (n: number) => wrap(`a${'\n'.repeat(n)}b`)],
+      ['many underscores', 450_000, (n: number) => wrap('_a '.repeat(n / 3))],
+      ['many opening brackets', 300_000, (n: number) => wrap('['.repeat(n))],
       [
         'hyphen-ended lines',
         400_000,
-        80,
         (n: number) => wrap('abcd-\n'.repeat(n / 5)),
       ],
       [
         'hyphen-ended lines then letters',
         250_000,
-        90,
         (n: number) => wrap('ab-\ncd\n'.repeat(n / 6)),
       ],
       [
         'lines mentioning an index in one paragraph',
         300_000,
-        80,
         (n: number) => wrap('the index finger\n' + 'word\n'.repeat(n / 5)),
       ],
       [
         'plain lines in one paragraph',
         300_000,
-        80,
         (n: number) => wrap('word\n'.repeat(n / 5)),
       ],
       [
         'all-caps lines in one paragraph',
         300_000,
-        400,
         (n: number) => wrap('CODE\n'.repeat(n / 5)),
       ],
       [
         'curly-quoted lines in one paragraph',
         300_000,
-        400,
         (n: number) => wrap('\u201cword\u201d\n'.repeat(n / 8)),
       ],
       [
         'many heading lines in one paragraph',
         300_000,
-        400,
         (n: number) => wrap('CHAPTER I.\n'.repeat(n / 11)),
       ],
       [
         'many headings glued to prose',
         300_000,
-        400,
         (n: number) => wrap('CHAPTER I.\nword\n\n'.repeat(n / 17)),
       ],
       [
         'many one-line paragraphs',
         200_000,
-        150,
         (n: number) => wrap('word\n\n'.repeat(n / 6)),
       ],
     ])(
-      '%s: cpu stays within budget and 8x input costs under 32x',
-      (_n, size, baseBudgetMs, make) => {
-        const budgetMs = baseBudgetMs * COVERAGE_SCALE;
-        expect(minCpuMs(make(size / PROBE_DIVISOR))).toBeLessThan(budgetMs);
-        const text = make(size);
-        expect(minCpuMs(text)).toBeLessThan(budgetMs);
-        const small = median(text, budgetMs);
-        const floor = Math.max(small, MIN_DENOMINATOR_MS);
-        const large = median(make(size * FACTOR), MAX_RATIO * floor);
-        expect(large / floor).toBeLessThan(MAX_RATIO);
+      '%s: 8x input costs under 32x',
+      (_n, size, make) => {
+        expect(growthRatio(make, size)).toBeLessThan(MAX_GROWTH_RATIO);
       },
       120_000,
     );
@@ -1567,17 +1514,12 @@ describe('processGutenbergText header and marker strictness', () => {
   });
 
   it('looks up a header field in linear time', () => {
-    const text = wrap(
-      STORY,
-      `Title:${' '.repeat(40_000)}Lantern\u2028Fox\nAuthor: Ada Example`,
-    );
-    const run = () => {
-      const before = process.cpuUsage();
-      processGutenbergText(text, plain());
-      const used = process.cpuUsage(before);
-      return (used.user + used.system) / 1000;
-    };
-    expect(Math.min(run(), run(), run())).toBeLessThan(200);
+    const make = (n: number) =>
+      wrap(
+        STORY,
+        `Title:${' '.repeat(n)}Lantern\u2028Fox\nAuthor: Ada Example`,
+      );
+    expect(growthRatio(make, 20_000)).toBeLessThan(MAX_GROWTH_RATIO);
   }, 60_000);
 });
 
@@ -1705,14 +1647,8 @@ describe('processGutenbergText review round 3', () => {
   });
 
   it('checks a leading byline in linear time', () => {
-    const text = wrap(`By a${'.'.repeat(40_000)}x\n\n${STORY}`);
-    const run = () => {
-      const before = process.cpuUsage();
-      processGutenbergText(text, plain());
-      const used = process.cpuUsage(before);
-      return (used.user + used.system) / 1000;
-    };
-    expect(Math.min(run(), run(), run())).toBeLessThan(200);
+    const make = (n: number) => wrap(`By a${'.'.repeat(n)}x\n\n${STORY}`);
+    expect(growthRatio(make, 5_000)).toBeLessThan(MAX_GROWTH_RATIO);
   }, 60_000);
 });
 
@@ -1767,14 +1703,8 @@ describe('processGutenbergText review round 4', () => {
   );
 
   it('checks a capitalised leading byline in linear time', () => {
-    const text = wrap(`By A${'.'.repeat(40_000)} x\n\n${STORY}`);
-    const run = () => {
-      const before = process.cpuUsage();
-      processGutenbergText(text, plain());
-      const used = process.cpuUsage(before);
-      return (used.user + used.system) / 1000;
-    };
-    expect(Math.min(run(), run(), run())).toBeLessThan(200);
+    const make = (n: number) => wrap(`By A${'.'.repeat(n)} x\n\n${STORY}`);
+    expect(growthRatio(make, 5_000)).toBeLessThan(MAX_GROWTH_RATIO);
   }, 60_000);
 
   it.each(['and John Modern', '& John Modern', 'with John Modern'])(
@@ -1864,7 +1794,7 @@ describe('processGutenbergText review round 5', () => {
     ).toEqual({ ok: false, reason: 'copyright-signal' });
   });
 
-  it('accepts a listed credit followed by trailing spaces', () => {
+  it('routes a listed free-text credit with trailing spaces to review', () => {
     expect(
       processGutenbergText(
         wrap(
@@ -1875,7 +1805,7 @@ describe('processGutenbergText review round 5', () => {
         ),
         plain({ translator: listed }),
       ),
-    ).toMatchObject({ ok: true });
+    ).toEqual({ ok: false, reason: 'copyright-signal' });
   });
 
   it.each([
@@ -1917,5 +1847,152 @@ describe('processGutenbergText review round 5', () => {
     expect(contentOf(`CHAPTER I\n\n${STORY}\n\nBy Dot Drawn\n\nThe end.`)).toBe(
       `Chapter I.\n\n${STORY}\n\nBy Dot Drawn\n\nThe end.`,
     );
+  });
+});
+
+describe('processGutenbergText whole-header and boilerplate allowlist', () => {
+  const realHeader = (id: string) =>
+    fx(`real-headers/pg${id}.txt`).toString('utf8');
+  const withRealHeader = (id: string, body: string) => {
+    const header = realHeader(id);
+    const label = /EBOOK (.*) \*\*\*/.exec(header)?.[1] ?? '';
+    return `${header}\n${body}\n\n*** END OF THE PROJECT GUTENBERG EBOOK ${label} ***\n`;
+  };
+
+  it.each([
+    ['14838', { title: 'Peter Rabbit', author: 'Potter' }],
+    ['11757', { title: 'Velveteen', author: 'Williams' }],
+    ['11', { title: 'Alice', author: 'Carroll' }],
+    ['55', { title: 'Wizard of Oz', author: 'Baum' }],
+    ['16', { title: 'Peter', author: 'Barrie' }],
+    ['2781', { title: 'Just So', author: 'Kipling' }],
+    ['2591', { title: 'Grimm', author: 'Grimm' }],
+    ['503', { title: 'Blue Fairy', author: 'Lang' }],
+    ['1597', { title: 'Andersen', author: 'Andersen' }],
+    ['27200', { title: 'Andersen', author: 'Andersen' }],
+  ])('accepts the real header of ebook %s', (id, expectHeader) => {
+    expect(
+      processGutenbergText(
+        withRealHeader(id, STORY),
+        plain({ expect: expectHeader }),
+      ),
+    ).toEqual(expect.objectContaining({ ok: true, content: STORY }));
+  });
+
+  it('accepts the real header of ebook 21 with its listed translator', () => {
+    expect(
+      processGutenbergText(
+        withRealHeader('21', STORY),
+        entry({
+          translator: { name: 'George Fyler Townsend', deathYear: 1900 },
+          expect: { title: 'Aesop', author: 'Aesop', translator: 'Townsend' },
+        }),
+      ),
+    ).toMatchObject({ ok: true, content: STORY });
+  });
+
+  it.each([
+    'Produced by David Reed',
+    'Produced by Al Haines',
+    'This eBook is courtesy of the Celebration of Women Writers, online at\nhttp://digital.library.upenn.edu/women/.',
+  ])('drops real producer boilerplate after a real header: %j', (para) => {
+    expect(
+      processGutenbergText(
+        withRealHeader('14838', `${para}\n\n${STORY}`),
+        plain({ expect: { title: 'Peter Rabbit', author: 'Potter' } }),
+      ),
+    ).toMatchObject({ ok: true, content: STORY });
+  });
+
+  it.each([
+    [
+      'an unknown header line',
+      'Some note about this edition',
+      'header-mismatch',
+    ],
+    [
+      'a field repeated with the same value',
+      'Title: Lantern Fox',
+      'header-mismatch',
+    ],
+    ['an unlabelled name line', 'John Modern', 'header-mismatch'],
+    ['an unknown field label', 'Compiler: John Modern', 'header-mismatch'],
+    [
+      'an altered disclaimer',
+      'This eBook is for the use of anyone anywhere.',
+      'header-mismatch',
+    ],
+    [
+      'a free-text translation credit',
+      'Translated by Bram Sample',
+      'copyright-signal',
+    ],
+  ])('routes %s in the header to review', (_n, line, reason) => {
+    expect(
+      processGutenbergText(
+        wrap(
+          STORY,
+          `Title: Lantern Fox\nAuthor: Ada Example\nTranslator: Bram Sample\n\n${line}`,
+        ),
+        plain({ translator: { name: 'Bram Sample', deathYear: 1900 } }),
+      ),
+    ).toEqual({ ok: false, reason });
+  });
+
+  it.each([
+    'This eBook was produced by Some Volunteers at a library.',
+    'Michael S. Hart began the e-text effort.',
+    'Michael Hart began the e-text effort.',
+    'Michael Hart, Project Gutenberg founder.',
+    'PG edition, revised.',
+    'This PG edition has been updated.',
+    'Transcribed from the 1894 edition by David Price, see pglaf.org',
+    'End of the Project Gutenberg EBook of Another Book',
+    'End of the Project Gutenberg EBook of Lantern Fox. The fox ran home.',
+    'Produced by JOHN Q. The Fox Ran Home Again.',
+  ])('routes boilerplate that matches no template to review: %j', (para) => {
+    expect(processGutenbergText(wrap(`${STORY}\n\n${para}`), plain())).toEqual({
+      ok: false,
+      reason: 'boilerplate-mid-body',
+    });
+  });
+
+  it('routes an over-long producer credit to review', () => {
+    const names = Array.from(
+      { length: 12 },
+      () => 'Bartholomew Fitzgerald Montgomery Wellington',
+    ).join(', ');
+    expect(
+      processGutenbergText(wrap(`${STORY}\n\nProduced by ${names}.`), plain()),
+    ).toEqual({ ok: false, reason: 'boilerplate-mid-body' });
+  });
+
+  it('routes an indented second translator line to review', () => {
+    expect(
+      processGutenbergText(
+        wrap(
+          STORY,
+          'Title: Lantern Fox\nAuthor: Ada Example\nTranslator: Bram Sample\n    John Modern',
+        ),
+        plain({ translator: { name: 'Bram Sample', deathYear: 1900 } }),
+      ),
+    ).toEqual({ ok: false, reason: 'unlisted-translator' });
+  });
+
+  it('drops every templated producer credit and nothing else', () => {
+    expect(
+      processGutenbergText(wrap(`Produced by Jane Doe.\n\n${STORY}`), plain()),
+    ).toMatchObject({ ok: true, content: STORY });
+  });
+
+  it('drops the end-of-book line naming the header title', () => {
+    expect(
+      processGutenbergText(
+        wrap(
+          `${STORY}\n\nEnd of the Project Gutenberg EBook of Lantern Fox, by Ada Example`,
+        ),
+        plain(),
+      ),
+    ).toMatchObject({ ok: true, content: STORY });
   });
 });

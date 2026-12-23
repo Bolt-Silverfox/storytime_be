@@ -1,4 +1,6 @@
 import { AllowListEntry } from './allowlist.types';
+import { isKnownBoilerplate } from './gutenberg-boilerplate';
+import { parseHeader } from './gutenberg-header';
 
 export const MAX_IMPORT_WORDS = 8000;
 
@@ -131,7 +133,7 @@ export function hasSourceReference(s: string): boolean {
 }
 
 const BOILERPLATE_START = new RegExp(
-  '^(?:' +
+  '^\\(?(?:' +
     [
       'this\\s+(?:e-?book|e-?text|file)\\s+(?:was|is|should)\\b',
       '(?:e-?text\\s+)?(?:produced|prepared|transcribed|scanned|proofread|proofed|digitized|digitised|converted)\\s+(?:by|from)\\b',
@@ -147,62 +149,6 @@ const BOILERPLATE_START = new RegExp(
     ')',
   'i',
 );
-
-const lineValues = (lines: string[], field: string): string[] => {
-  const label = `${field.toLowerCase()}:`;
-  const values: string[] = [];
-  for (const l of lines) {
-    const t = l.normalize('NFKC').trimStart();
-    if (t.slice(0, label.length).toLowerCase() !== label) continue;
-    const v = t.slice(label.length).trim();
-    if (v) values.push(v);
-  }
-  return values;
-};
-
-const SPACED_FIELD_LABEL =
-  /^\s*(?:title|author|translator|illustrator|editor|contributor|copyright\s+status)\s+:/i;
-
-const lineValue = (lines: string[], field: string): string | null =>
-  lineValues(lines, field)[0] ?? null;
-
-const COPYRIGHT_SIGNAL =
-  /copyrighted\s+project\s+gutenberg|all\s+rights\s+reserved|^contributor:|©|\(c\)\s*\d{4}|\bcopyright(?:ed)?\s+(?:\(c\)\s*)?(?:\d{4}|by\b)/i;
-const COPYRIGHT_STATUS = /^copyright\s+status:[ \t]*(.*)$/i;
-const NOT_COPYRIGHTED =
-  /^(?:not\s+copyrighted(?:\s+in\s+the\s+united\s+states)?|public\s+domain(?:\s+in\s+the\s+united\s+states)?)\.?$/i;
-const TRANSLATION_CREDIT =
-  /\b(?:translated|translation|revised|english\s+version)\b[\s\S]{0,100}?\bby\b/gi;
-const CREDIT_END = /^[ \t]*[.)\]]*[ \t]*(?:\n|$)/;
-const CREDIT_CONTINUED = /^[ \t]*[.)\]]*[ \t]*\n[ \t]*(?:and|&|with)(?:\s|$)/;
-
-function hasCopyrightSignal(head: string[], entry: AllowListEntry): boolean {
-  const translator = entry.translator
-    ? matchForm(entry.translator.name).toLowerCase()
-    : null;
-  const lower = head
-    .map((raw) => matchForm(raw).trim())
-    .join('\n')
-    .toLowerCase();
-  for (const m of lower.matchAll(TRANSLATION_CREDIT)) {
-    let pos = m.index + m[0].length;
-    while (pos < lower.length && /\s/.test(lower[pos])) pos++;
-    if (translator === null || !lower.startsWith(translator, pos)) return true;
-    const tailStart = pos + translator.length;
-    const tail = lower.slice(tailStart, tailStart + 40);
-    const end = CREDIT_END.exec(tail);
-    const atHeadEnd = tailStart + tail.length === lower.length;
-    if (!end || (!end[0].endsWith('\n') && !atHeadEnd)) return true;
-    if (CREDIT_CONTINUED.test(tail)) return true;
-  }
-  return head.some((raw) => {
-    const l = matchForm(raw).trim();
-    if (COPYRIGHT_SIGNAL.test(l)) return true;
-    const status = COPYRIGHT_STATUS.exec(l);
-    if (status && !NOT_COPYRIGHTED.test(status[1].trim())) return true;
-    return false;
-  });
-}
 
 const titleCase = (s: string): string =>
   s
@@ -326,25 +272,6 @@ const nameTokens = (s: string): string[] =>
 const containsRun = (words: string[], run: string[]): boolean =>
   words.some((_w, i) => run.every((t, j) => words[i + j] === t));
 
-const TRANSLATOR_LABEL = /^\s*translator\s*:/i;
-const TRANSLATOR_CONTINUATION = /^(?:(?:and|with)\b|[&,])/i;
-
-function translatorContinues(head: string[]): boolean {
-  return head.some((raw, i) => {
-    const l = raw.normalize('NFKC');
-    if (!TRANSLATOR_LABEL.test(l)) return false;
-    const next = head[i + 1] ?? '';
-    const end = l.trimEnd().toLowerCase();
-    return (
-      end.endsWith(',') ||
-      end.endsWith('&') ||
-      / and$/.test(end.slice(-4)) ||
-      /^\s+\S/.test(next) ||
-      TRANSLATOR_CONTINUATION.test(next.normalize('NFKC'))
-    );
-  });
-}
-
 function isBylineFor(text: string, author: string | null): boolean {
   const m = BYLINE.exec(text);
   if (!m || !author) return false;
@@ -427,64 +354,6 @@ function scanNote(m: string, startDepth: number): number | null {
   return depth > 0 && m.trimEnd().endsWith(']') ? null : depth;
 }
 
-const PRODUCER_CREDIT_OPENER =
-  /^(?:e-?text\s+)?(?:produced|prepared|transcribed|scanned|proofread|proofed|digitized|digitised|converted)\s+(?:by|from)\b/i;
-const WEAK_PRODUCER_SHAPE = /\be-?texts?\b|\be-?books?\b/i;
-const PRODUCER_SHAPE =
-  /\bpgdp\b|\bpglaf\b|\S+@\S+\.\S+|https?:\/\/\S+|www\.\S+|internet archive|page images|proofreading team|this file was produced/i;
-const KNOWN_SHORT_BOILERPLATE =
-  /^(?:this\s+(?:e-?book|e-?text|file)\s+was\s+produced\b|(?:e-?text|e-?book)\s*(?:(?:no\.?|number|#)\s*)?\d+|(?:this\s+)?pg\s+(?:edition|version)\b|updated\s+editions\s+will\s+replace\b|distributed\s+proofread)/i;
-const MAX_SHAPE_PARAGRAPH_CHARS = 200;
-const PRODUCER_CREDIT =
-  /^(?:e-?text\s+)?(?:produced|prepared|transcribed|scanned|proofread|proofed|digitized|digitised|converted)\s+by\s+(.+)$/i;
-
-const SENTENCE_BREAK =
-  /(?<=[\p{L}\p{N}]{2}[.!?]["”’)\]]?)\s+(?=["“‘(]?\p{Lu})/u;
-const CREDIT_WORDS = new Set(
-  'a an and archive at available be began been book by collection com courtesy digital digitised digitized distributed e ebook edition editions effort email end etext file files for founder from generously gutenberg has have html http https images in internet is library made mail net no number of old on one online org original page pages pg pgdp pglaf prepared previous printed produced project proofed proofread proofreaders proofreading renamed replace revised scanned see should team text the this to transcribed updated version volunteers was were will with www'.split(
-    ' ',
-  ),
-);
-const URL_OR_EMAIL = /https?:\/\/\S+|www\.\S+|\S+@\S+/gi;
-
-const hasOnlyCreditWords = (m: string): boolean =>
-  m
-    .replace(URL_OR_EMAIL, ' ')
-    .split(/[^\p{L}\p{N}]+/u)
-    .every((w) => !/^\p{Ll}/u.test(w) || CREDIT_WORDS.has(w.toLowerCase()));
-
-const isBoilerplateSentence = (s: string): boolean => {
-  const t = s.replace(/^[("“‘[]+/, '');
-  return BOILERPLATE_START.test(t) || hasSourceReference(t);
-};
-
-function isProducerParagraph(m: string): boolean {
-  if (!hasOnlyCreditWords(m)) return false;
-  if (!m.split(SENTENCE_BREAK).slice(1).every(isBoilerplateSentence))
-    return false;
-  const short = m.length <= MAX_SHAPE_PARAGRAPH_CHARS;
-  if (short && KNOWN_SHORT_BOILERPLATE.test(m)) return true;
-  const opener = BOILERPLATE_START.exec(m);
-  const rest = opener ? m.slice(opener[0].length) : m;
-  const weakCounts = !PRODUCER_CREDIT_OPENER.test(m);
-  if (
-    hasSourceReference(rest) ||
-    (short &&
-      (PRODUCER_SHAPE.test(rest) ||
-        (weakCounts && WEAK_PRODUCER_SHAPE.test(rest))))
-  )
-    return true;
-  const credit = PRODUCER_CREDIT.exec(m);
-  return (
-    !!credit &&
-    short &&
-    credit[1]
-      .split(/[\s,]+/)
-      .filter(Boolean)
-      .every((tok) => /^(?:and|&|\p{Lu}[\p{L}.'’-]*)$/u.test(tok))
-  );
-}
-
 function unwrap(lines: string[]): string {
   const parts: string[] = [];
   let prevHyphen = false;
@@ -531,32 +400,30 @@ export function processGutenbergText(
   const head = all.slice(0, startIdx);
   const bodyLines = all.slice(startIdx + 1, startIdx + 1 + endRel);
 
-  const mf = (v: string | null) => (v === null ? null : matchForm(v));
-  const hTitle = mf(lineValue(head, 'Title'));
-  const hAuthor = mf(lineValue(head, 'Author'));
-  const hTranslator = mf(lineValue(head, 'Translator'));
+  const header = parseHeader(head);
+  if (header.problem === 'header-mismatch') {
+    return { ok: false, reason: 'header-mismatch' };
+  }
+  const fieldText = (label: string): string | null => {
+    const f = header.fields.get(label);
+    return f ? matchForm([f.value, ...f.continued].join(' ')) : null;
+  };
+  const hTitle = fieldText('title');
+  const hAuthor = fieldText('author');
+  const hTranslator = fieldText('translator');
   const has = (hay: string | null, needle: string) =>
     !!hay && hay.toLowerCase().includes(matchForm(needle).toLowerCase());
-  const conflicting = (field: string) =>
-    new Set(lineValues(head, field).map((v) => matchForm(v).toLowerCase()))
-      .size > 1;
   if (
-    head.some((l) => SPACED_FIELD_LABEL.test(matchForm(l))) ||
-    conflicting('Title') ||
-    conflicting('Author') ||
     !has(hTitle, entry.expect.title) ||
     !has(hAuthor, entry.expect.author) ||
     (entry.expect.translator && !has(hTranslator, entry.expect.translator))
   ) {
     return { ok: false, reason: 'header-mismatch' };
   }
-  if (hTranslator && !entry.translator) {
+  if (header.problem === 'unlisted-translator') {
     return { ok: false, reason: 'unlisted-translator' };
   }
-  const translators = new Set(
-    lineValues(head, 'Translator').map((t) => matchForm(t).toLowerCase()),
-  );
-  if (translators.size > 1 || translatorContinues(head)) {
+  if (hTranslator && !entry.translator) {
     return { ok: false, reason: 'unlisted-translator' };
   }
   if (hTranslator && entry.translator) {
@@ -575,7 +442,7 @@ export function processGutenbergText(
       return { ok: false, reason: 'unlisted-translator' };
     }
   }
-  if (hasCopyrightSignal(head, entry)) {
+  if (header.problem === 'copyright-signal') {
     return { ok: false, reason: 'copyright-signal' };
   }
 
@@ -635,7 +502,7 @@ export function processGutenbergText(
       return { ok: false, reason: 'transcriber-note-unbracketed' };
     }
     if (BOILERPLATE_START.test(m)) {
-      if (!isProducerParagraph(m)) {
+      if (!isKnownBoilerplate(m, hTitle, hAuthor)) {
         return out.length > 0 ? MID_BODY_BOILERPLATE : BOILERPLATE_AMBIGUOUS;
       }
       if (out.length > 0) boilerplateAfterStory = true;
