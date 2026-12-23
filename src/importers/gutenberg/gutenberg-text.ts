@@ -160,6 +160,9 @@ const lineValues = (lines: string[], field: string): string[] => {
   return values;
 };
 
+const SPACED_FIELD_LABEL =
+  /^\s*(?:title|author|translator|illustrator|editor|contributor|copyright\s+status)\s+:/i;
+
 const lineValue = (lines: string[], field: string): string | null =>
   lineValues(lines, field)[0] ?? null;
 
@@ -185,11 +188,12 @@ function hasCopyrightSignal(head: string[], entry: AllowListEntry): boolean {
     let pos = m.index + m[0].length;
     while (pos < lower.length && /\s/.test(lower[pos])) pos++;
     if (translator === null || !lower.startsWith(translator, pos)) return true;
-    const tail = lower.slice(
-      pos + translator.length,
-      pos + translator.length + 40,
-    );
-    if (!CREDIT_END.test(tail) || CREDIT_CONTINUED.test(tail)) return true;
+    const tailStart = pos + translator.length;
+    const tail = lower.slice(tailStart, tailStart + 40);
+    const end = CREDIT_END.exec(tail);
+    const atHeadEnd = tailStart + tail.length === lower.length;
+    if (!end || (!end[0].endsWith('\n') && !atHeadEnd)) return true;
+    if (CREDIT_CONTINUED.test(tail)) return true;
   }
   return head.some((raw) => {
     const l = matchForm(raw).trim();
@@ -434,7 +438,20 @@ const MAX_SHAPE_PARAGRAPH_CHARS = 200;
 const PRODUCER_CREDIT =
   /^(?:e-?text\s+)?(?:produced|prepared|transcribed|scanned|proofread|proofed|digitized|digitised|converted)\s+by\s+(.+)$/i;
 
-const SENTENCE_BREAK = /(?<=\p{Ll}{2}[.!?]["”’)\]]?)\s+(?=["“‘(]?\p{Lu})/u;
+const SENTENCE_BREAK =
+  /(?<=[\p{L}\p{N}]{2}[.!?]["”’)\]]?)\s+(?=["“‘(]?\p{Lu})/u;
+const CREDIT_WORDS = new Set(
+  'a an and archive at available be began been book by collection com courtesy digital digitised digitized distributed e ebook edition editions effort email end etext file files for founder from generously gutenberg has have html http https images in internet is library made mail net no number of old on one online org original page pages pg pgdp pglaf prepared previous printed produced project proofed proofread proofreaders proofreading renamed replace revised scanned see should team text the this to transcribed updated version volunteers was were will with www'.split(
+    ' ',
+  ),
+);
+const URL_OR_EMAIL = /https?:\/\/\S+|www\.\S+|\S+@\S+/gi;
+
+const hasOnlyCreditWords = (m: string): boolean =>
+  m
+    .replace(URL_OR_EMAIL, ' ')
+    .split(/[^\p{L}\p{N}]+/u)
+    .every((w) => !/^\p{Ll}/u.test(w) || CREDIT_WORDS.has(w.toLowerCase()));
 
 const isBoilerplateSentence = (s: string): boolean => {
   const t = s.replace(/^[("“‘[]+/, '');
@@ -442,6 +459,7 @@ const isBoilerplateSentence = (s: string): boolean => {
 };
 
 function isProducerParagraph(m: string): boolean {
+  if (!hasOnlyCreditWords(m)) return false;
   if (!m.split(SENTENCE_BREAK).slice(1).every(isBoilerplateSentence))
     return false;
   const short = m.length <= MAX_SHAPE_PARAGRAPH_CHARS;
@@ -523,6 +541,7 @@ export function processGutenbergText(
     new Set(lineValues(head, field).map((v) => matchForm(v).toLowerCase()))
       .size > 1;
   if (
+    head.some((l) => SPACED_FIELD_LABEL.test(matchForm(l))) ||
     conflicting('Title') ||
     conflicting('Author') ||
     !has(hTitle, entry.expect.title) ||
@@ -584,7 +603,7 @@ export function processGutenbergText(
   let titleDropped = false;
   let next = 0;
   let carry: string[] | null = null;
-  let carryLeading: boolean = false;
+  let storyStarted = false;
   while (carry || next < paras.length) {
     const lines: string[] = carry ?? paras[next++];
     carry = null;
@@ -637,8 +656,7 @@ export function processGutenbergText(
       if (pLines.length === 0) continue;
       p = unwrap(pLines);
     }
-    const leading: boolean = out.length === 0 || carryLeading;
-    carryLeading = false;
+    const leading = !storyStarted;
     const isTitle = (t: string) => matchForm(t).toLowerCase() === titleLc;
     const pIsTitle = leading && isTitle(p);
     if (!titleDropped && pIsTitle) {
@@ -679,7 +697,6 @@ export function processGutenbergText(
       );
       if (headings < pLines.length) {
         carry = pLines.slice(headings);
-        carryLeading = leading;
       }
       continue;
     }
@@ -690,6 +707,7 @@ export function processGutenbergText(
     if (unItalic !== p) notes.add('italic markers removed');
     if (boilerplateAfterStory) return MID_BODY_BOILERPLATE;
     out.push(unItalic);
+    storyStarted = true;
   }
 
   if (noteDepth > 0) return UNCLOSED_NOTE;
