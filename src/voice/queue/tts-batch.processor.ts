@@ -388,6 +388,7 @@ export class TtsBatchProcessor extends WorkerHost {
         aggregateFailed > 0
           ? `${aggregateFailed}/${totalQueued} paragraphs failed`
           : '',
+      finalized: !retryScheduled,
     });
 
     // Terminal SSE, emitted ONLY when no self-heal retry is still pending —
@@ -426,7 +427,10 @@ export class TtsBatchProcessor extends WorkerHost {
   }
 
   @OnWorkerEvent('failed')
-  onFailed(job: Job<TtsBatchJobData> | undefined, error: Error): void {
+  async onFailed(
+    job: Job<TtsBatchJobData> | undefined,
+    error: Error,
+  ): Promise<void> {
     if (!job) {
       this.logger.error('TTS batch job failed with no job data', error.stack);
       return;
@@ -445,14 +449,15 @@ export class TtsBatchProcessor extends WorkerHost {
       error.stack,
     );
 
-    this.queueService
-      .updateBatchMeta(batchJobId, {
+    try {
+      await this.queueService.updateBatchMeta(batchJobId, {
         status: TtsBatchStatus.FAILED,
         error: error.message,
-      })
-      .catch((err) =>
-        this.logger.error(`Failed to update batch meta for ${batchJobId}`, err),
-      );
+        finalized: true,
+      });
+    } catch (err) {
+      this.logger.error(`Failed to update batch meta for ${batchJobId}`, err);
+    }
 
     // Close out any live reader — otherwise it waits on a stream that will
     // never deliver another paragraph.

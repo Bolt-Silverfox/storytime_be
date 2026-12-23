@@ -310,6 +310,19 @@ export class TtsBatchQueueService implements OnModuleDestroy {
     };
   }
 
+  async getBatchSnapshot(
+    batchJobId: string,
+    userId: string,
+  ): Promise<{ status: TtsBatchStatusResponse; finalized: boolean } | null> {
+    const status = await this.getBatchStatus(batchJobId, userId);
+    if (!status) return null;
+    const finalized = await this.redis.hget(
+      `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:meta`,
+      'finalized',
+    );
+    return { status, finalized: finalized === '1' };
+  }
+
   async markParagraphCompleted(
     batchJobId: string,
     index: number,
@@ -341,12 +354,17 @@ export class TtsBatchQueueService implements OnModuleDestroy {
 
   async updateBatchMeta(
     batchJobId: string,
-    updates: Partial<{ status: TtsBatchStatus; error: string }>,
+    updates: Partial<{
+      status: TtsBatchStatus;
+      error: string;
+      finalized: boolean;
+    }>,
   ): Promise<void> {
     const metaKey = `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:meta`;
     const fields: Record<string, string> = {};
     if (updates.status !== undefined) fields.status = updates.status;
     if (updates.error !== undefined) fields.error = updates.error;
+    if (updates.finalized) fields.finalized = '1';
     if (Object.keys(fields).length > 0) {
       const pipeline = this.redis.pipeline();
       pipeline.hset(metaKey, fields);

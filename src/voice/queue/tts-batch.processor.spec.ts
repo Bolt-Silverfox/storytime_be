@@ -258,6 +258,35 @@ describe('TtsBatchProcessor', () => {
       expect(jobEvents.emitVoiceBatchCompleted).not.toHaveBeenCalled();
       expect(jobEvents.emitFailed).not.toHaveBeenCalled();
     });
+
+    it('records the batch as finalized when the terminal event is sent', async () => {
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/0',
+      });
+
+      await processor.process(makeJob());
+
+      expect(queueService.updateBatchMeta).toHaveBeenCalledWith(
+        'batch-1',
+        expect.objectContaining({ finalized: true }),
+      );
+      expect(
+        queueService.updateBatchMeta.mock.invocationCallOrder[0],
+      ).toBeLessThan(
+        jobEvents.emitVoiceBatchCompleted.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('does not record the batch as finalized while a self-heal retry is scheduled', async () => {
+      ttsService.generateSingleParagraphTTS.mockRejectedValue({ status: 400 });
+
+      await processor.process(makeJob({ retryGeneration: 0 }));
+
+      expect(queueService.updateBatchMeta).toHaveBeenCalledWith(
+        'batch-1',
+        expect.objectContaining({ finalized: false }),
+      );
+    });
   });
 
   describe('transient-only retry', () => {
@@ -302,15 +331,21 @@ describe('TtsBatchProcessor', () => {
         finishedOn,
       });
 
-    it('stays silent when BullMQ will retry the job', () => {
-      processor.onFailed(failedJob(undefined), new Error('attempt failed'));
+    it('stays silent when BullMQ will retry the job', async () => {
+      await processor.onFailed(
+        failedJob(undefined),
+        new Error('attempt failed'),
+      );
 
       expect(jobEvents.emitFailed).not.toHaveBeenCalled();
       expect(queueService.updateBatchMeta).not.toHaveBeenCalled();
     });
 
-    it('marks the batch failed and ends live streams once no attempt remains', () => {
-      processor.onFailed(failedJob(Date.now()), new Error('out of attempts'));
+    it('marks the batch failed and finalized, then ends live streams, once no attempt remains', async () => {
+      await processor.onFailed(
+        failedJob(Date.now()),
+        new Error('out of attempts'),
+      );
 
       expect(jobEvents.emitFailed).toHaveBeenCalledWith(
         'batch-1',
@@ -321,7 +356,38 @@ describe('TtsBatchProcessor', () => {
       expect(queueService.updateBatchMeta).toHaveBeenCalledWith('batch-1', {
         status: TtsBatchStatus.FAILED,
         error: 'out of attempts',
+        finalized: true,
       });
+    });
+
+    it('stores the failed state before announcing it so a late subscriber can replay it', async () => {
+      let metaStored = false;
+      let metaStoredWhenAnnounced: boolean | undefined;
+      queueService.updateBatchMeta.mockImplementation(async () => {
+        await Promise.resolve();
+        metaStored = true;
+      });
+      jobEvents.emitFailed.mockImplementation(() => {
+        metaStoredWhenAnnounced = metaStored;
+      });
+
+      await processor.onFailed(
+        failedJob(Date.now()),
+        new Error('out of attempts'),
+      );
+
+      expect(metaStoredWhenAnnounced).toBe(true);
+    });
+
+    it('still ends live streams when storing the failed state throws', async () => {
+      queueService.updateBatchMeta.mockRejectedValue(new Error('redis down'));
+
+      await processor.onFailed(
+        failedJob(Date.now()),
+        new Error('out of attempts'),
+      );
+
+      expect(jobEvents.emitFailed).toHaveBeenCalled();
     });
   });
 });
