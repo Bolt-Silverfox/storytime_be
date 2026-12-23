@@ -26,17 +26,18 @@ const makeRepo = () => ({
   findAllKids: jest.fn().mockResolvedValue([kid('k1'), kid('k2')]),
   findStories: jest.fn().mockResolvedValue([story('s1')]),
   findAllDailyChallengeAssignments: jest.fn().mockResolvedValue([]),
-  findDailyChallengeByStoryAndDate: jest.fn().mockResolvedValue(null),
-  createDailyChallenge: jest
+  findOrCreateDailyChallenge: jest
     .fn()
-    .mockImplementation(
-      ({ story: s }: { story: { connect: { id: string } } }) =>
-        Promise.resolve({ id: `c-${s.connect.id}`, storyId: s.connect.id }),
+    .mockImplementation((storyId: string) =>
+      Promise.resolve({ id: `c-${storyId}`, storyId }),
     ),
-  createDailyChallengeAssignment: jest
+  findOrCreateDailyChallengeAssignment: jest
     .fn()
     .mockImplementation((kidId: string, challengeId: string) =>
-      Promise.resolve({ id: `a-${kidId}`, kidId, challengeId }),
+      Promise.resolve({
+        assignment: { id: `a-${kidId}`, kidId, challengeId },
+        created: true,
+      }),
     ),
 });
 
@@ -67,14 +68,16 @@ describe('daily challenge assignment job', () => {
         'NX',
       );
       expect(repo.findAllKids).toHaveBeenCalledTimes(1);
-      expect(repo.createDailyChallengeAssignment).toHaveBeenCalledTimes(2);
+      expect(repo.findOrCreateDailyChallengeAssignment).toHaveBeenCalledTimes(
+        2,
+      );
     });
 
     it('skips when another worker holds the lock', async () => {
       const { repo, service } = setup(jest.fn().mockResolvedValue(null));
       await service.handleDailyChallengeAssignment();
       expect(repo.findAllKids).not.toHaveBeenCalled();
-      expect(repo.createDailyChallengeAssignment).not.toHaveBeenCalled();
+      expect(repo.findOrCreateDailyChallengeAssignment).not.toHaveBeenCalled();
     });
 
     it('skips when Redis is unreachable', async () => {
@@ -91,11 +94,14 @@ describe('daily challenge assignment job', () => {
   describe('one bad kid', () => {
     it('logs the failure and still assigns the remaining kids', async () => {
       const repo = makeRepo();
-      repo.createDailyChallengeAssignment.mockImplementation(
+      repo.findOrCreateDailyChallengeAssignment.mockImplementation(
         (kidId: string, challengeId: string) =>
           kidId === 'k1'
             ? Promise.reject(new Error('row failed'))
-            : Promise.resolve({ id: `a-${kidId}`, kidId, challengeId }),
+            : Promise.resolve({
+                assignment: { id: `a-${kidId}`, kidId, challengeId },
+                created: true,
+              }),
       );
       const error = jest
         .spyOn(Logger.prototype, 'error')
@@ -109,7 +115,7 @@ describe('daily challenge assignment job', () => {
         undefined,
       );
 
-      expect(repo.createDailyChallengeAssignment).toHaveBeenCalledWith(
+      expect(repo.findOrCreateDailyChallengeAssignment).toHaveBeenCalledWith(
         'k2',
         'c-s1',
       );

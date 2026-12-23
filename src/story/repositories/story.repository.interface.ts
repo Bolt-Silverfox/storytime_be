@@ -259,12 +259,18 @@ export interface IStoryRepository {
 
   findDailyChallengesByDate(date: Date): Promise<DailyChallengeWithStory[]>;
 
-  findDailyChallengeByStoryAndDate(
+  findDailyChallengeById(id: string): Promise<DailyChallenge | null>;
+
+  findOrCreateDailyChallenge(
     storyId: string,
     date: Date,
-  ): Promise<DailyChallenge | null>;
+    content: { wordOfTheDay: string; meaning: string },
+  ): Promise<DailyChallenge>;
 
-  findDailyChallengeById(id: string): Promise<DailyChallenge | null>;
+  findOrCreateDailyChallengeAssignment(
+    kidId: string,
+    challengeId: string,
+  ): Promise<{ assignment: DailyChallengeAssignment; created: boolean }>;
 
   // ==================== Daily Challenge Assignment Operations ====================
 

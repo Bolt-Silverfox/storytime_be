@@ -207,30 +207,24 @@ export class DailyChallengeService {
       ? description.split('. ')[0] + (description.includes('.') ? '.' : '')
       : '';
 
-    let challenge = await this.storyRepository.findDailyChallengeByStoryAndDate(
+    const challenge = await this.storyRepository.findOrCreateDailyChallenge(
       story.id,
       today,
+      { wordOfTheDay, meaning },
     );
 
-    if (!challenge) {
-      challenge = await this.storyRepository.createDailyChallenge({
-        story: { connect: { id: story.id } },
-        challengeDate: today,
-        wordOfTheDay,
-        meaning,
-      });
-    }
-
-    const challengeId = challenge.id;
-    const existingAssignment = allPastAssignments.find(
-      (a) => a.kidId === kid.id && a.challengeId === challengeId,
+    const alreadyAssigned = allPastAssignments.some(
+      (a) => a.kidId === kid.id && a.challengeId === challenge.id,
     );
-    if (existingAssignment) return false;
+    if (alreadyAssigned) return false;
 
-    await this.storyRepository.createDailyChallengeAssignment(
-      kid.id,
-      challengeId,
-    );
+    const { created } =
+      await this.storyRepository.findOrCreateDailyChallengeAssignment(
+        kid.id,
+        challenge.id,
+      );
+    if (!created) return false;
+
     this.logger.log(
       `Assigned story ${story.id} to kid ${kid.id.substring(0, 8)} for daily challenge.`,
     );

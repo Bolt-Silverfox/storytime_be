@@ -506,23 +506,24 @@ export class PrismaStoryRepository implements IStoryRepository {
     });
   }
 
-  async findDailyChallengeByStoryAndDate(
+  async findOrCreateDailyChallenge(
     storyId: string,
     date: Date,
-  ): Promise<DailyChallenge | null> {
+    content: { wordOfTheDay: string; meaning: string },
+  ): Promise<DailyChallenge> {
     const startOfDay = new Date(date);
     startOfDay.setHours(0, 0, 0, 0);
     const endOfDay = new Date(date);
     endOfDay.setHours(23, 59, 59, 999);
 
-    return this.prisma.dailyChallenge.findFirst({
-      where: {
-        storyId,
-        challengeDate: {
-          gte: startOfDay,
-          lte: endOfDay,
-        },
-      },
+    return this.prisma.$transaction(async (tx) => {
+      const existing = await tx.dailyChallenge.findFirst({
+        where: { storyId, challengeDate: { gte: startOfDay, lte: endOfDay } },
+      });
+      if (existing) return existing;
+      return tx.dailyChallenge.create({
+        data: { storyId, challengeDate: date, ...content },
+      });
     });
   }
 
@@ -534,6 +535,22 @@ export class PrismaStoryRepository implements IStoryRepository {
   ): Promise<DailyChallengeAssignment> {
     return this.prisma.dailyChallengeAssignment.create({
       data: { kidId, challengeId },
+    });
+  }
+
+  async findOrCreateDailyChallengeAssignment(
+    kidId: string,
+    challengeId: string,
+  ): Promise<{ assignment: DailyChallengeAssignment; created: boolean }> {
+    return this.prisma.$transaction(async (tx) => {
+      const existing = await tx.dailyChallengeAssignment.findFirst({
+        where: { kidId, challengeId },
+      });
+      if (existing) return { assignment: existing, created: false };
+      const assignment = await tx.dailyChallengeAssignment.create({
+        data: { kidId, challengeId },
+      });
+      return { assignment, created: true };
     });
   }
 
