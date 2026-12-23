@@ -1823,3 +1823,99 @@ describe('processGutenbergText review round 4', () => {
     });
   });
 });
+
+describe('processGutenbergText review round 5', () => {
+  const head = (extra: string) =>
+    `Title: Lantern Fox\nAuthor: Ada Example\n${extra}`;
+  const contentOf = (body: string) => {
+    const r = processGutenbergText(wrap(body), plain());
+    return r.ok ? r.content : r;
+  };
+  const listed = { name: 'Bram Sample', deathYear: 1900 };
+
+  it.each([
+    ['Translator : John Modern', plain()],
+    ['Translator\t: John Modern', plain()],
+    ['Title : Other Book', plain()],
+    ['Author : John Modern', plain()],
+  ])('routes a spaced field label to review: %j', (line, e) => {
+    expect(processGutenbergText(wrap(STORY, head(line)), e)).toEqual({
+      ok: false,
+      reason: 'header-mismatch',
+    });
+  });
+
+  it('keeps an independent field after the header valid', () => {
+    expect(
+      processGutenbergText(wrap(STORY, head('Language: English')), plain()),
+    ).toMatchObject({ ok: true });
+  });
+
+  it.each([
+    `Translated by Bram Sample${' '.repeat(40)}and John Modern`,
+    `Translated by Bram Sample${' '.repeat(200)}and John Modern`,
+    `Translated by Bram Sample${')'.repeat(45)} and John Modern`,
+  ])('checks a credit past the lookahead window: %j', (credit) => {
+    expect(
+      processGutenbergText(
+        wrap(STORY, head(`Translator: Bram Sample\n${credit}`)),
+        plain({ translator: listed }),
+      ),
+    ).toEqual({ ok: false, reason: 'copyright-signal' });
+  });
+
+  it('accepts a listed credit followed by trailing spaces', () => {
+    expect(
+      processGutenbergText(
+        wrap(
+          STORY,
+          head(
+            `Translator: Bram Sample\nTranslated by Bram Sample${' '.repeat(60)}`,
+          ),
+        ),
+        plain({ translator: listed }),
+      ),
+    ).toMatchObject({ ok: true });
+  });
+
+  it.each([
+    'This eBook was produced by JANE DOE. The fox ran home.',
+    'This eBook was produced by JANE DOE. The Fox Ran Home.',
+    'This eBook was produced by JOHN Q. The fox ran home.',
+    'This eBook was produced by JANE DOE Jr. The fox ran home.',
+    'This eBook was produced by Jane Doe and the fox ran home.',
+    'This eBook was produced by J. R. Smith and the fox ran home.',
+    'This eBook was produced by Acme Inc. The fox ran home.',
+    'This eBook was produced in 1999. The fox ran home.',
+    'Produced by Jane Doe at the Online Distributed Proofreading Team and the fox ran home.',
+  ])('never deletes prose attached to a producer credit: %j', (para) => {
+    expect(contentOf(`${para}\n\n${STORY}`)).toEqual({
+      ok: false,
+      reason: 'boilerplate-ambiguous',
+    });
+  });
+
+  it.each([
+    'This eBook was produced by JANE DOE.',
+    'This eBook was produced by J. R. Smith.',
+    'Produced by Acme Inc. and the Online Distributed Proofreading Team.',
+  ])('still drops a standalone producer credit: %j', (para) => {
+    expect(contentOf(`${para}\n\n${STORY}`)).toBe(STORY);
+  });
+
+  it.each([
+    'CHAPTER I\n\nBy Dot Drawn\n\nA small fox went home.',
+    'CHAPTER I\nBy Dot Drawn\n\nA small fox went home.',
+  ])('checks a byline after a leading heading: %j', (body) => {
+    expect(contentOf(body)).toEqual({
+      ok: false,
+      reason: 'title-page-ambiguous',
+    });
+  });
+
+  it('keeps a byline-shaped line after story prose', () => {
+    expect(contentOf(`CHAPTER I\n\n${STORY}\n\nBy Dot Drawn\n\nThe end.`)).toBe(
+      `Chapter I.\n\n${STORY}\n\nBy Dot Drawn\n\nThe end.`,
+    );
+  });
+});
