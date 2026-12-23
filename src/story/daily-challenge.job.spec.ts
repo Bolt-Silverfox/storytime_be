@@ -1,0 +1,123 @@
+import { Logger } from '@nestjs/common';
+import { DailyChallengeService } from './daily-challenge.service';
+import { StoryService } from './story.service';
+
+const CRON_METADATA = 'SCHEDULE_CRON_OPTIONS';
+
+const cronHandlers = (cls: { prototype: object }) =>
+  Object.getOwnPropertyNames(cls.prototype).filter((name) => {
+    const member = (cls.prototype as Record<string, unknown>)[name];
+    return (
+      typeof member === 'function' &&
+      Reflect.getMetadata(CRON_METADATA, member) !== undefined
+    );
+  });
+
+const kid = (id: string) => ({ id, name: `name-${id}`, ageRange: '5-7' });
+const story = (id: string) => ({
+  id,
+  title: `title-${id}`,
+  description: 'A story. More text.',
+  ageMin: 3,
+  ageMax: 8,
+});
+
+const makeRepo = () => ({
+  findAllKids: jest.fn().mockResolvedValue([kid('k1'), kid('k2')]),
+  findStories: jest.fn().mockResolvedValue([story('s1')]),
+  findAllDailyChallengeAssignments: jest.fn().mockResolvedValue([]),
+  findDailyChallengeByStoryAndDate: jest.fn().mockResolvedValue(null),
+  createDailyChallenge: jest
+    .fn()
+    .mockImplementation(
+      ({ story: s }: { story: { connect: { id: string } } }) =>
+        Promise.resolve({ id: `c-${s.connect.id}`, storyId: s.connect.id }),
+    ),
+  createDailyChallengeAssignment: jest
+    .fn()
+    .mockImplementation((kidId: string, challengeId: string) =>
+      Promise.resolve({ id: `a-${kidId}`, kidId, challengeId }),
+    ),
+});
+
+describe('daily challenge assignment job', () => {
+  it('is scheduled by exactly one cron handler', () => {
+    expect(cronHandlers(StoryService)).toEqual([]);
+    expect(cronHandlers(DailyChallengeService)).toEqual([
+      'handleDailyChallengeAssignment',
+    ]);
+  });
+
+  describe('cluster lock', () => {
+    const setup = (set: jest.Mock) => {
+      const repo = makeRepo();
+      const redis = { set };
+      const service = new DailyChallengeService(repo as never, redis as never);
+      return { repo, redis, service };
+    };
+
+    it('runs the assignment when this worker wins the lock', async () => {
+      const { repo, redis, service } = setup(jest.fn().mockResolvedValue('OK'));
+      await service.handleDailyChallengeAssignment();
+      expect(redis.set).toHaveBeenCalledWith(
+        'cron-lock:dailyChallengeAssignment',
+        expect.any(String),
+        'EX',
+        expect.any(Number),
+        'NX',
+      );
+      expect(repo.findAllKids).toHaveBeenCalledTimes(1);
+      expect(repo.createDailyChallengeAssignment).toHaveBeenCalledTimes(2);
+    });
+
+    it('skips when another worker holds the lock', async () => {
+      const { repo, service } = setup(jest.fn().mockResolvedValue(null));
+      await service.handleDailyChallengeAssignment();
+      expect(repo.findAllKids).not.toHaveBeenCalled();
+      expect(repo.createDailyChallengeAssignment).not.toHaveBeenCalled();
+    });
+
+    it('skips when Redis is unreachable', async () => {
+      const { repo, service } = setup(
+        jest.fn().mockRejectedValue(new Error('redis down')),
+      );
+      await expect(service.handleDailyChallengeAssignment()).resolves.toBe(
+        undefined,
+      );
+      expect(repo.findAllKids).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('one bad kid', () => {
+    it('logs the failure and still assigns the remaining kids', async () => {
+      const repo = makeRepo();
+      repo.createDailyChallengeAssignment.mockImplementation(
+        (kidId: string, challengeId: string) =>
+          kidId === 'k1'
+            ? Promise.reject(new Error('row failed'))
+            : Promise.resolve({ id: `a-${kidId}`, kidId, challengeId }),
+      );
+      const error = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      const service = new DailyChallengeService(
+        repo as never,
+        { set: jest.fn().mockResolvedValue('OK') } as never,
+      );
+
+      await expect(service.assignDailyChallengeToAllKids()).resolves.toBe(
+        undefined,
+      );
+
+      expect(repo.createDailyChallengeAssignment).toHaveBeenCalledWith(
+        'k2',
+        'c-s1',
+      );
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('row failed'));
+      expect(error).not.toHaveBeenCalledWith(
+        expect.stringContaining('name-k1'),
+      );
+      error.mockRestore();
+    });
+  });
+});

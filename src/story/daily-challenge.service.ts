@@ -7,7 +7,17 @@ import {
   CompleteDailyChallengeDto,
   DailyChallengeAssignmentDto,
 } from './dto/story.dto';
-import { DailyChallengeAssignment, DailyChallenge } from '@prisma/client';
+import {
+  DailyChallengeAssignment,
+  DailyChallenge,
+  Kid,
+  Story,
+} from '@prisma/client';
+import Redis from 'ioredis';
+import { NOTIFICATION_REDIS } from '@/notification/notification-redis.provider';
+import { runExclusive } from '@/notification/cron-lock';
+
+const DAILY_CHALLENGE_JOB = 'dailyChallengeAssignment';
 
 @Injectable()
 export class DailyChallengeService {
@@ -16,6 +26,7 @@ export class DailyChallengeService {
   constructor(
     @Inject(STORY_REPOSITORY)
     private readonly storyRepository: IStoryRepository,
+    @Inject(NOTIFICATION_REDIS) private readonly redis: Redis,
   ) {}
 
   // =====================
@@ -129,75 +140,18 @@ export class DailyChallengeService {
     let totalAssigned = 0;
 
     for (const kid of kids) {
-      let kidAge = 0;
-      if (kid.ageRange) {
-        const match = kid.ageRange.match(/(\d+)/);
-        if (match) kidAge = parseInt(match[1], 10);
-      }
-
-      // Filter stories by age from pre-fetched data
-      const stories = allStories.filter(
-        (s) =>
-          (s.ageMin === null || s.ageMin <= kidAge) &&
-          (s.ageMax === null || s.ageMax >= kidAge),
-      );
-
-      if (stories.length === 0) continue;
-
-      // Filter past assignments for this kid from pre-fetched data
-      const pastAssignments = allPastAssignments.filter(
-        (a) => a.kidId === kid.id,
-      );
-
-      const usedStoryIds = new Set(
-        pastAssignments.map(
-          (a: DailyChallengeAssignment & { challenge: DailyChallenge }) =>
-            a.challenge.storyId,
-        ),
-      );
-
-      const availableStories = stories.filter(
-        (s: { id: string }) => !usedStoryIds.has(s.id),
-      );
-      const storyPool =
-        availableStories.length > 0 ? availableStories : stories;
-      const story = storyPool[Math.floor(Math.random() * storyPool.length)];
-
-      const wordOfTheDay = story.title;
-      const description = story.description ?? '';
-      const meaning = description
-        ? description.split('. ')[0] + (description.includes('.') ? '.' : '')
-        : '';
-
-      let challenge =
-        await this.storyRepository.findDailyChallengeByStoryAndDate(
-          story.id,
-          today,
+      try {
+        if (
+          await this.assignToKid(kid, allStories, allPastAssignments, today)
+        ) {
+          totalAssigned++;
+        }
+      } catch (error) {
+        this.logger.error(
+          `Daily challenge assignment failed for kid ${kid.id.substring(0, 8)}: ${
+            (error as Error).message
+          }`,
         );
-
-      if (!challenge) {
-        challenge = await this.storyRepository.createDailyChallenge({
-          story: { connect: { id: story.id } },
-          challengeDate: today,
-          wordOfTheDay,
-          meaning,
-        });
-      }
-
-      // Check if assignment exists from pre-fetched data
-      const existingAssignment = allPastAssignments.find(
-        (a) => a.kidId === kid.id && a.challengeId === challenge.id,
-      );
-
-      if (!existingAssignment) {
-        await this.storyRepository.createDailyChallengeAssignment(
-          kid.id,
-          challenge.id,
-        );
-        this.logger.log(
-          `Assigned story '${story.title}' to kid '${kid.name ?? kid.id}' for daily challenge.`,
-        );
-        totalAssigned++;
       }
     }
 
@@ -206,10 +160,81 @@ export class DailyChallengeService {
     );
   }
 
-  @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT)
+  @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT, {
+    name: DAILY_CHALLENGE_JOB,
+  })
   async handleDailyChallengeAssignment() {
-    await this.assignDailyChallengeToAllKids();
-    this.logger.log('Daily challenges assigned to all kids at midnight');
+    await runExclusive(this.redis, this.logger, DAILY_CHALLENGE_JOB, () =>
+      this.assignDailyChallengeToAllKids(),
+    );
+  }
+
+  private async assignToKid(
+    kid: Kid,
+    allStories: Story[],
+    allPastAssignments: (DailyChallengeAssignment & {
+      challenge: DailyChallenge;
+    })[],
+    today: Date,
+  ): Promise<boolean> {
+    let kidAge = 0;
+    if (kid.ageRange) {
+      const match = kid.ageRange.match(/(\d+)/);
+      if (match) kidAge = parseInt(match[1], 10);
+    }
+
+    const stories = allStories.filter(
+      (s) =>
+        (s.ageMin === null || s.ageMin <= kidAge) &&
+        (s.ageMax === null || s.ageMax >= kidAge),
+    );
+
+    if (stories.length === 0) return false;
+
+    const usedStoryIds = new Set(
+      allPastAssignments
+        .filter((a) => a.kidId === kid.id)
+        .map((a) => a.challenge.storyId),
+    );
+
+    const availableStories = stories.filter((s) => !usedStoryIds.has(s.id));
+    const storyPool = availableStories.length > 0 ? availableStories : stories;
+    const story = storyPool[Math.floor(Math.random() * storyPool.length)];
+
+    const wordOfTheDay = story.title;
+    const description = story.description ?? '';
+    const meaning = description
+      ? description.split('. ')[0] + (description.includes('.') ? '.' : '')
+      : '';
+
+    let challenge = await this.storyRepository.findDailyChallengeByStoryAndDate(
+      story.id,
+      today,
+    );
+
+    if (!challenge) {
+      challenge = await this.storyRepository.createDailyChallenge({
+        story: { connect: { id: story.id } },
+        challengeDate: today,
+        wordOfTheDay,
+        meaning,
+      });
+    }
+
+    const challengeId = challenge.id;
+    const existingAssignment = allPastAssignments.find(
+      (a) => a.kidId === kid.id && a.challengeId === challengeId,
+    );
+    if (existingAssignment) return false;
+
+    await this.storyRepository.createDailyChallengeAssignment(
+      kid.id,
+      challengeId,
+    );
+    this.logger.log(
+      `Assigned story ${story.id} to kid ${kid.id.substring(0, 8)} for daily challenge.`,
+    );
+    return true;
   }
 
   // =====================

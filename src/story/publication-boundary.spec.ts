@@ -22,7 +22,10 @@ describe('publication boundary on daily challenge, restriction and recommendatio
         findStoryById: jest.fn().mockResolvedValue(found),
         createDailyChallenge: jest.fn().mockResolvedValue({ id: 'c1' }),
       };
-      return { repo, service: new DailyChallengeService(repo as never) };
+      return {
+        repo,
+        service: new DailyChallengeService(repo as never, {} as never),
+      };
     };
 
     it('creates a challenge for a published story', async () => {
@@ -69,7 +72,10 @@ describe('publication boundary on daily challenge, restriction and recommendatio
           assignedAt: new Date('2026-12-20'),
         }),
       };
-      return { repo, service: new DailyChallengeService(repo as never) };
+      return {
+        repo,
+        service: new DailyChallengeService(repo as never, {} as never),
+      };
     };
 
     it('assigns a challenge whose story is published', async () => {
