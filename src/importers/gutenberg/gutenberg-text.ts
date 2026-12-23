@@ -101,7 +101,9 @@ const CONFUSABLE: Record<string, string> = {
   ᴛ: 't',
 };
 
-const matchForm = (s: string): string => s.normalize('NFKC');
+const NON_ASCII = /[^ -~\t\r\n]/;
+const matchForm = (s: string): string =>
+  NON_ASCII.test(s) ? s.normalize('NFKC') : s;
 
 const CONFUSABLE_RE = new RegExp(`[${Object.keys(CONFUSABLE).join('')}]`, 'g');
 const NOT_ALNUM = /[^\p{L}\p{N}]+/gu;
@@ -253,7 +255,6 @@ const CONTENTS_WORD = /contents|illustrations|index|plates|list\s+of/i;
 const CONTENTS_FAMILY_LINE =
   /^(?:tableof)?(?:contents?|listof\p{L}{1,40}|illustrations?|index|(?:colou?red)?plates)$/u;
 const HEADING_INITIAL = /^[^\p{L}\p{N}]*[CLITP]/iu;
-const NON_ASCII = /[^ -~\t\r\n]/;
 
 const mayBeContentsHeading = (line: string): boolean =>
   CONTENTS_WORD.test(line) ||
@@ -360,7 +361,7 @@ const wordsIn = (s: string): number => s.split(/\s+/).length;
 function isTitlePageResidue(lines: string[]): boolean {
   const text = lines.join(' ');
   if (/\p{L}/u.test(text) && !/\p{Ll}/u.test(text)) return true;
-  if (wordsIn(text) <= MAX_CREDIT_WORDS && CREDIT_START.test(text)) return true;
+  if (CREDIT_START.test(text) && wordsIn(text) <= MAX_CREDIT_WORDS) return true;
   return lines.some((l) => BYLINE_SHAPE.test(l));
 }
 
@@ -490,16 +491,20 @@ export function processGutenbergText(
     MAX_IMPORT_WORDS,
   );
   const all = normalise(raw).split('\n');
-  const startIdx = all.findIndex((l) => START.test(l));
-  if (startIdx < 0) return { ok: false, reason: 'no-start-marker' };
-  const endRel = all.slice(startIdx + 1).findIndex((l) => END.test(l));
-  if (endRel < 0) return { ok: false, reason: 'no-end-marker' };
-  if (
-    all.filter((l) => START.test(l)).length > 1 ||
-    all.slice(startIdx + 1).filter((l) => END.test(l)).length > 1
-  ) {
+  const starts: number[] = [];
+  const ends: number[] = [];
+  all.forEach((l, i) => {
+    if (START.test(l)) starts.push(i);
+    else if (END.test(l)) ends.push(i);
+  });
+  if (starts.length === 0) return { ok: false, reason: 'no-start-marker' };
+  const startIdx = starts[0];
+  const endsAfter = ends.filter((i) => i > startIdx);
+  if (endsAfter.length === 0) return { ok: false, reason: 'no-end-marker' };
+  if (starts.length > 1 || endsAfter.length > 1) {
     return { ok: false, reason: 'marker-ambiguous' };
   }
+  const endRel = endsAfter[0] - startIdx - 1;
   const startLabel = markerLabel(all[startIdx], START);
   const endLabel = markerLabel(all[startIdx + 1 + endRel], END);
   if (startLabel && endLabel && startLabel !== endLabel) {
@@ -635,7 +640,8 @@ export function processGutenbergText(
     const leading: boolean = out.length === 0 || carryLeading;
     carryLeading = false;
     const isTitle = (t: string) => matchForm(t).toLowerCase() === titleLc;
-    if (!titleDropped && leading && isTitle(p)) {
+    const pIsTitle = leading && isTitle(p);
+    if (!titleDropped && pIsTitle) {
       titleDropped = true;
       continue;
     }
@@ -645,7 +651,7 @@ export function processGutenbergText(
     }
     if (
       leading &&
-      !isTitle(p) &&
+      !pIsTitle &&
       !HEADING.test(pLines[0]) &&
       (isTitle(pLines[0]) && pLines.length > 1
         ? true
