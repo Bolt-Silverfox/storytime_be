@@ -7,6 +7,9 @@ import {
 } from '@/notification/services/job-events.service';
 import { TtsBatchStatus } from './tts-batch-job.interface';
 import { TtsBatchQueueService } from './tts-batch-queue.service';
+import { batchProgress } from './tts-batch-progress';
+
+export const MAX_PENDING_SNAPSHOTS = 50;
 
 @Injectable()
 export class TtsBatchReplaySource implements JobReplaySource, OnModuleInit {
@@ -19,22 +22,26 @@ export class TtsBatchReplaySource implements JobReplaySource, OnModuleInit {
     this.jobEvents.registerReplaySource(this);
   }
 
+  private pendingSnapshots = 0;
+
   async snapshot(jobId: string, userId: string): Promise<JobEvent[] | null> {
-    const snapshot = await this.queueService.getBatchSnapshot(jobId, userId);
+    if (this.pendingSnapshots >= MAX_PENDING_SNAPSHOTS) return null;
+    this.pendingSnapshots++;
+    let snapshot: Awaited<ReturnType<TtsBatchQueueService['getBatchSnapshot']>>;
+    try {
+      snapshot = await this.queueService.getBatchSnapshot(jobId, userId);
+    } finally {
+      this.pendingSnapshots--;
+    }
     if (!snapshot) return null;
 
-    const { status, finalized } = snapshot;
+    const { status, finalized, totalPositions } = snapshot;
     const completedCount = status.completedParagraphs.length;
     const failedCount = status.failedParagraphs.length;
-    const progress =
-      status.totalQueued > 0
-        ? Math.min(
-            99,
-            Math.round(
-              ((completedCount + failedCount) / status.totalQueued) * 100,
-            ),
-          )
-        : 0;
+    const progress = batchProgress(
+      completedCount + failedCount,
+      totalPositions,
+    );
     const timestamp = new Date();
     const base = { jobId, userId, jobType: 'voice' as const, timestamp };
 
