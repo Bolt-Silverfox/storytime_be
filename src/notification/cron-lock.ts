@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { Logger } from '@nestjs/common';
 import Redis from 'ioredis';
 
@@ -7,11 +8,30 @@ import Redis from 'ioredis';
  * and must stay well below the daily interval so the next scheduled run is free.
  */
 const CRON_LOCK_TTL_SECONDS = 10 * 60;
-export const CRON_LOCK_READY_TIMEOUT_MS = 5_000;
+export const CRON_LOCK_DEADLINE_MS = 5_000;
 
-type LockClient = Pick<Redis, 'set' | 'status' | 'connect' | 'once' | 'off'>;
+const RELEASE_IF_OWNER =
+  "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0";
 
-const untilReady = (redis: LockClient): Promise<void> => {
+type LockClient = Pick<
+  Redis,
+  'set' | 'eval' | 'status' | 'connect' | 'once' | 'off'
+>;
+
+const remainingUntil = (deadline: number) => Math.max(0, deadline - Date.now());
+
+const beforeDeadline = <T>(promise: Promise<T>, deadline: number) => {
+  let timer: NodeJS.Timeout | undefined;
+  const expiry = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error('cron lock deadline passed')),
+      remainingUntil(deadline),
+    );
+  });
+  return Promise.race([promise, expiry]).finally(() => clearTimeout(timer));
+};
+
+const untilReady = (redis: LockClient, deadline: number): Promise<void> => {
   if (redis.status === 'ready') return Promise.resolve();
   if (redis.status === 'wait') redis.connect().catch(() => undefined);
   return new Promise((resolve, reject) => {
@@ -22,7 +42,7 @@ const untilReady = (redis: LockClient): Promise<void> => {
     const timer = setTimeout(() => {
       cleanup();
       reject(new Error('Redis not ready'));
-    }, CRON_LOCK_READY_TIMEOUT_MS);
+    }, remainingUntil(deadline));
     const cleanup = () => {
       clearTimeout(timer);
       redis.off('ready', onReady);
@@ -44,18 +64,28 @@ export async function runExclusive(
   logger: Logger,
   jobName: string,
   run: () => Promise<void>,
+  deadlineMs = CRON_LOCK_DEADLINE_MS,
 ): Promise<void> {
   const lockKey = `cron-lock:${jobName}`;
+  const token = `${process.pid}:${randomUUID()}`;
+  const deadline = Date.now() + deadlineMs;
   let acquired: string | null = null;
   try {
-    await untilReady(redis);
-    acquired = await redis.set(
+    await untilReady(redis, deadline);
+    const request = redis.set(
       lockKey,
-      String(process.pid),
+      token,
       'EX',
       CRON_LOCK_TTL_SECONDS,
       'NX',
     );
+    try {
+      acquired = await beforeDeadline(request, deadline);
+    } catch (err) {
+      request.catch(() => undefined);
+      redis.eval(RELEASE_IF_OWNER, 1, lockKey, token).catch(() => undefined);
+      throw err;
+    }
   } catch (err) {
     logger.error(
       `${jobName}: failed to acquire cron lock, skipping run: ${

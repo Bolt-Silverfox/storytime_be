@@ -10,6 +10,106 @@ type Factory = (config: ConfigService) => Redis;
 const factory = (NotificationRedisProvider as { useFactory: Factory })
   .useFactory;
 
+type Reply = string;
+
+class FakeRedis {
+  readonly store = new Map<string, string>();
+  readonly seen: string[][] = [];
+  paused = false;
+  infoDelayMs = 0;
+  private readonly held: { socket: Socket; args: string[] }[] = [];
+  private readonly sockets = new Set<Socket>();
+  private readonly server = createServer((socket) => {
+    this.sockets.add(socket);
+    socket.on('close', () => this.sockets.delete(socket));
+    let buffer = '';
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      let parsed: { args: string[]; rest: string } | null;
+      while ((parsed = FakeRedis.parse(buffer))) {
+        buffer = parsed.rest;
+        this.receive(socket, parsed.args);
+      }
+    });
+  });
+
+  static parse(buffer: string): { args: string[]; rest: string } | null {
+    if (!buffer.startsWith('*')) return null;
+    let at = buffer.indexOf('\r\n');
+    if (at < 0) return null;
+    const count = Number(buffer.slice(1, at));
+    let pos = at + 2;
+    const args: string[] = [];
+    for (let i = 0; i < count; i++) {
+      at = buffer.indexOf('\r\n', pos);
+      if (at < 0) return null;
+      const length = Number(buffer.slice(pos + 1, at));
+      const start = at + 2;
+      if (buffer.length < start + length + 2) return null;
+      args.push(buffer.slice(start, start + length));
+      pos = start + length + 2;
+    }
+    return { args, rest: buffer.slice(pos) };
+  }
+
+  listen(): Promise<number> {
+    return new Promise((resolve) =>
+      this.server.listen(0, '127.0.0.1', () =>
+        resolve((this.server.address() as { port: number }).port),
+      ),
+    );
+  }
+
+  resume() {
+    this.paused = false;
+    for (const { socket, args } of this.held.splice(0)) {
+      socket.write(this.execute(args));
+    }
+  }
+
+  async close() {
+    for (const socket of this.sockets) socket.destroy();
+    await new Promise((resolve) => this.server.close(resolve));
+  }
+
+  private receive(socket: Socket, args: string[]) {
+    this.seen.push(args);
+    const command = args[0].toUpperCase();
+    if (command === 'INFO') {
+      setTimeout(() => socket.write(this.execute(args)), this.infoDelayMs);
+    } else if (this.paused && ['SET', 'EVAL', 'PING'].includes(command)) {
+      this.held.push({ socket, args });
+    } else {
+      socket.write(this.execute(args));
+    }
+  }
+
+  private execute(args: string[]): Reply {
+    const [command, key, value] = args;
+    switch (command.toUpperCase()) {
+      case 'INFO': {
+        const info = '# Server\r\nloading:0\r\n';
+        return `$${info.length}\r\n${info}\r\n`;
+      }
+      case 'SET':
+        if (this.store.has(key)) return '$-1\r\n';
+        this.store.set(key, value);
+        return '+OK\r\n';
+      case 'EVAL': {
+        const [, script, , lockKey, token] = args;
+        const guarded = script.includes(
+          "redis.call('GET', KEYS[1]) == ARGV[1]",
+        );
+        if (guarded && this.store.get(lockKey) !== token) return ':0\r\n';
+        this.store.delete(lockKey);
+        return ':1\r\n';
+      }
+      default:
+        return '+OK\r\n';
+    }
+  }
+}
+
 const settledWithin = async (promise: Promise<unknown>, ms: number) => {
   let timer: NodeJS.Timeout | undefined;
   const outcome = await Promise.race([
@@ -92,6 +192,7 @@ describe('runExclusive on the notification Redis client', () => {
       status: 'wait',
       connect: jest.fn(),
       set: jest.fn().mockResolvedValue('OK'),
+      eval: jest.fn().mockResolvedValue(0),
     });
     fake.connect.mockImplementation(() => {
       fake.status = 'connecting';
@@ -114,5 +215,64 @@ describe('runExclusive on the notification Redis client', () => {
     expect(fake.connect).toHaveBeenCalledTimes(1);
     expect(runs[0]).toHaveBeenCalled();
     expect(runs[1]).toHaveBeenCalled();
+  });
+
+  describe('against a Redis that stalls after the connection is ready', () => {
+    let fake: FakeRedis;
+
+    beforeEach(async () => {
+      fake = new FakeRedis();
+      const fakePort = await fake.listen();
+      client = factory({
+        get: () => `redis://127.0.0.1:${fakePort}`,
+      } as unknown as ConfigService);
+    });
+
+    afterEach(async () => {
+      client.disconnect();
+      await fake.close();
+    });
+
+    it('takes the lock with a unique token and runs the job when Redis answers', async () => {
+      const run = jest.fn().mockResolvedValue(undefined);
+
+      await runExclusive(client, logger, 'job', run, 2_000);
+
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(fake.store.get('cron-lock:job')).toMatch(/^\d+:[0-9a-f-]{36}$/);
+    });
+
+    it('leaves no lock behind when a stalled lock request is answered after the deadline', async () => {
+      fake.paused = true;
+      const run = jest.fn().mockResolvedValue(undefined);
+
+      await runExclusive(client, logger, 'job', run, 500);
+      fake.resume();
+      await client.ping();
+
+      expect(run).not.toHaveBeenCalled();
+      expect(fake.store.has('cron-lock:job')).toBe(false);
+    });
+
+    it('does not release a lock another worker holds', async () => {
+      fake.store.set('cron-lock:job', 'other-worker');
+      fake.paused = true;
+
+      await runExclusive(client, logger, 'job', jest.fn(), 500);
+      fake.resume();
+      await client.ping();
+
+      expect(fake.store.get('cron-lock:job')).toBe('other-worker');
+    });
+
+    it('spends one deadline across connecting and acquiring', async () => {
+      fake.infoDelayMs = 1_500;
+      fake.paused = true;
+      const started = Date.now();
+
+      await runExclusive(client, logger, 'job', jest.fn(), 2_000);
+
+      expect(Date.now() - started).toBeLessThan(2_800);
+    }, 10_000);
   });
 });

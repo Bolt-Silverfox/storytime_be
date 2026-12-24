@@ -19,6 +19,7 @@ const mockNotificationService = {
 // develop's RedisService wrapper, so the mock exposes `set` directly.
 const mockRedisClient = {
   status: 'ready',
+  eval: jest.fn().mockResolvedValue(0),
   set: jest.fn().mockResolvedValue('OK'),
 };
 
