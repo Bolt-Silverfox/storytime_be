@@ -273,6 +273,7 @@ describe('TtsBatchProcessor', () => {
 
       expect(queueService.updateBatchMeta).toHaveBeenCalledWith(
         'batch-1',
+        0,
         expect.objectContaining({ finalized: true }),
       );
       expect(
@@ -320,8 +321,95 @@ describe('TtsBatchProcessor', () => {
 
       expect(queueService.updateBatchMeta).toHaveBeenCalledWith(
         'batch-1',
+        0,
         expect.objectContaining({ finalized: false }),
       );
+    });
+
+    it('never reports less progress than replay while a retry generation heals still-failed paragraphs', async () => {
+      queueService.getBatchStatus.mockResolvedValue({
+        status: TtsBatchStatus.COMPLETED,
+        completedParagraphs: [0, 1, 2, 3].map((index) => ({
+          index,
+          audioUrl: `https://audio/${index}`,
+        })),
+        failedParagraphs: [4, 5],
+        totalQueued: 6,
+      });
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/healed',
+      });
+
+      await processor.process(
+        makeJob({
+          paragraphs: [
+            { index: 4, text: 'e', hash: 'h4' },
+            { index: 5, text: 'f', hash: 'h5' },
+          ],
+          totalParagraphs: 6,
+          retryGeneration: 1,
+        }),
+      );
+
+      const progress = jobEvents.emitVoiceParagraphReady.mock.calls.map(
+        (call) => call[4] as number,
+      );
+      expect(progress).toEqual([99, 99]);
+    });
+
+    it('counts a paragraph that failed earlier in the same run toward later progress', async () => {
+      ttsService.generateSingleParagraphTTS.mockImplementation(
+        (_storyId: string, text: string) =>
+          text === 'a'
+            ? Promise.reject(
+                Object.assign(new Error('bad request'), { status: 400 }),
+              )
+            : Promise.resolve({ audioUrl: 'https://audio/1' }),
+      );
+
+      await processor.process(
+        makeJob({
+          paragraphs: [
+            { index: 0, text: 'a', hash: 'h0' },
+            { index: 1, text: 'b', hash: 'h1' },
+          ],
+          totalParagraphs: 2,
+        }),
+      );
+
+      expect(jobEvents.emitVoiceParagraphReady).toHaveBeenCalledWith(
+        'batch-1',
+        'user-1',
+        1,
+        'https://audio/1',
+        99,
+      );
+    });
+
+    it('records the writing generation with the final state', async () => {
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/0',
+      });
+
+      await processor.process(makeJob({ retryGeneration: 2 }));
+
+      expect(queueService.updateBatchMeta).toHaveBeenCalledWith(
+        'batch-1',
+        2,
+        expect.objectContaining({ finalized: true }),
+      );
+    });
+
+    it('sends no terminal event when a newer generation already owns the batch', async () => {
+      queueService.updateBatchMeta.mockResolvedValue('stale');
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/0',
+      });
+
+      await processor.process(makeJob());
+
+      expect(jobEvents.emitVoiceBatchCompleted).not.toHaveBeenCalled();
+      expect(jobEvents.emitFailed).not.toHaveBeenCalled();
     });
   });
 
@@ -389,11 +477,22 @@ describe('TtsBatchProcessor', () => {
         'voice',
         'out of attempts',
       );
-      expect(queueService.updateBatchMeta).toHaveBeenCalledWith('batch-1', {
+      expect(queueService.updateBatchMeta).toHaveBeenCalledWith('batch-1', 0, {
         status: TtsBatchStatus.FAILED,
         error: 'out of attempts',
         finalized: true,
       });
+    });
+
+    it('sends no failure when a newer generation already wrote the batch state', async () => {
+      queueService.updateBatchMeta.mockResolvedValue('stale');
+
+      await processor.onFailed(
+        failedJob(Date.now()),
+        new Error('out of attempts'),
+      );
+
+      expect(jobEvents.emitFailed).not.toHaveBeenCalled();
     });
 
     it('stores the failed state before announcing it so a late subscriber can replay it', async () => {

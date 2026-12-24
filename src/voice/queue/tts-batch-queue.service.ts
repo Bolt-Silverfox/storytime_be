@@ -18,6 +18,7 @@ import {
   TtsBatchStatusResponse,
 } from './tts-batch-job.interface';
 import { TTS_BATCH_REDIS } from './tts-batch-redis.provider';
+import { MARK_FAILED_SCRIPT, UPDATE_META_SCRIPT } from './tts-batch-scripts';
 
 /** Max time a start holds the per-(story, voice) lock (crash safety). */
 const START_LOCK_TTL_SECONDS = 60;
@@ -33,6 +34,11 @@ export interface StartLock {
 }
 
 const NOOP_LOCK: StartLock = { release: () => Promise.resolve() };
+
+const throwOnCommandError = (results: [Error | null, unknown][] | null) => {
+  const commandError = results?.find(([error]) => error)?.[0];
+  if (commandError) throw commandError;
+};
 
 @Injectable()
 export class TtsBatchQueueService implements OnModuleDestroy {
@@ -250,9 +256,7 @@ export class TtsBatchQueueService implements OnModuleDestroy {
       // ioredis resolves exec() with one [error, result] tuple per command, so
       // an EXPIRE that failed does NOT reject — surface the first command error
       // to the catch below rather than silently reporting success.
-      const results = await pipeline.exec();
-      const commandError = results?.find(([error]) => error)?.[0];
-      if (commandError) throw commandError;
+      throwOnCommandError(await pipeline.exec());
     } catch (ttlErr) {
       this.logger.warn(
         `TTS batch retry ${batchJobId} (generation ${generation}) was enqueued, but refreshing Redis TTLs failed: ${
@@ -303,7 +307,11 @@ export class TtsBatchQueueService implements OnModuleDestroy {
       `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:meta`,
       'generation',
     );
-    return Number(scheduled ?? 0) > generation;
+    if (Number(scheduled ?? 0) > generation) return true;
+    const successor = await this.batchQueue.getJob(
+      `${batchJobId}-retry-${generation + 1}`,
+    );
+    return Boolean(successor);
   }
 
   private async readBatch(
@@ -373,42 +381,45 @@ export class TtsBatchQueueService implements OnModuleDestroy {
     pipeline.expire(completedKey, TTS_BATCH_REDIS_TTL);
     pipeline.expire(failedKey, TTS_BATCH_REDIS_TTL);
     pipeline.expire(metaKey, TTS_BATCH_REDIS_TTL);
-    await pipeline.exec();
+    throwOnCommandError(await pipeline.exec());
   }
 
   async markParagraphFailed(batchJobId: string, index: number): Promise<void> {
-    const failedKey = `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:failed`;
-    const metaKey = `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:meta`;
-    const pipeline = this.redis.pipeline();
-    pipeline.sadd(failedKey, String(index));
-    pipeline.expire(failedKey, TTS_BATCH_REDIS_TTL);
-    pipeline.expire(metaKey, TTS_BATCH_REDIS_TTL);
-    await pipeline.exec();
+    await this.redis.eval(
+      MARK_FAILED_SCRIPT,
+      3,
+      `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:failed`,
+      `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:completed`,
+      `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:meta`,
+      String(index),
+      String(TTS_BATCH_REDIS_TTL),
+    );
   }
 
   async updateBatchMeta(
     batchJobId: string,
+    generation: number,
     updates: Partial<{
       status: TtsBatchStatus;
       error: string;
       finalized: boolean;
     }>,
-  ): Promise<boolean> {
-    const metaKey = `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:meta`;
-    const fields: Record<string, string> = {};
-    if (updates.status !== undefined) fields.status = updates.status;
-    if (updates.error !== undefined) fields.error = updates.error;
+  ): Promise<'written' | 'missing' | 'stale'> {
+    const fields: string[] = [];
+    if (updates.status !== undefined) fields.push('status', updates.status);
+    if (updates.error !== undefined) fields.push('error', updates.error);
     if (updates.finalized !== undefined) {
-      fields.finalized = updates.finalized ? '1' : '0';
+      fields.push('finalized', updates.finalized ? '1' : '0');
     }
-    if (Object.keys(fields).length === 0) return false;
-    if (!(await this.redis.exists(metaKey))) return false;
-    const pipeline = this.redis.pipeline();
-    pipeline.hset(metaKey, fields);
-    pipeline.expire(metaKey, TTS_BATCH_REDIS_TTL);
-    const results = await pipeline.exec();
-    const commandError = results?.find(([error]) => error)?.[0];
-    if (commandError) throw commandError;
-    return true;
+    const outcome = await this.redis.eval(
+      UPDATE_META_SCRIPT,
+      1,
+      `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:meta`,
+      String(generation),
+      String(TTS_BATCH_REDIS_TTL),
+      ...fields,
+    );
+    if (outcome === 1) return 'written';
+    return outcome === -1 ? 'stale' : 'missing';
   }
 }

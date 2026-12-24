@@ -241,6 +241,7 @@ export class JobEventsService {
     return new Observable<JobEvent>((subscriber) => {
       const deliveredParagraphs = new Set<number>();
       let terminalDelivered = false;
+      let highestProgress = 0;
       const deliver = (event: JobEvent): void => {
         if (isTerminal(event)) {
           if (terminalDelivered) return;
@@ -250,6 +251,14 @@ export class JobEventsService {
           if (typeof index === 'number') {
             if (deliveredParagraphs.has(index)) return;
             deliveredParagraphs.add(index);
+          }
+          const { progress } = event;
+          if (typeof progress === 'number') {
+            if (progress < highestProgress) {
+              event = { ...event, progress: highestProgress };
+            } else {
+              highestProgress = progress;
+            }
           }
         }
         subscriber.next(event);

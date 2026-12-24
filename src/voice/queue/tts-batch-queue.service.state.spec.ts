@@ -1,3 +1,4 @@
+import { TtsBatchRedisModel } from '@/shared/testing/tts-batch-redis-model';
 import { TtsBatchStatus } from './tts-batch-job.interface';
 import { TTS_BATCH_REDIS_PREFIX } from './tts-batch-queue.constants';
 import { TtsBatchQueueService } from './tts-batch-queue.service';
@@ -5,20 +6,32 @@ import { TtsBatchQueueService } from './tts-batch-queue.service';
 const BATCH = 'batch-1';
 const META = `${TTS_BATCH_REDIS_PREFIX}:${BATCH}:meta`;
 const COMPLETED = `${TTS_BATCH_REDIS_PREFIX}:${BATCH}:completed`;
+const FAILED = `${TTS_BATCH_REDIS_PREFIX}:${BATCH}:failed`;
 
 const memoryRedis = () => {
-  const hashes = new Map<string, Record<string, string>>();
-  const sets = new Map<string, Set<string>>();
-  let failNextHset = false;
+  const model = new TtsBatchRedisModel();
+  const { hashes, sets } = model;
+  let failNextWrite = false;
+  const refuse = () => {
+    failNextWrite = false;
+    return new Error('OOM command not allowed');
+  };
   const hset = (key: string, fields: Record<string, string>) => {
     hashes.set(key, { ...(hashes.get(key) ?? {}), ...fields });
   };
   const redis = {
     hashes,
     sets,
-    failNextHset: () => {
-      failNextHset = true;
+    failNextWrite: () => {
+      failNextWrite = true;
     },
+    eval: jest.fn((script: string, numKeys: number, ...args: string[]) =>
+      failNextWrite
+        ? Promise.reject(refuse())
+        : Promise.resolve(
+            model.run(script, args.slice(0, numKeys), args.slice(numKeys)),
+          ),
+    ),
     hgetall: jest.fn((key: string) =>
       Promise.resolve({ ...(hashes.get(key) ?? {}) }),
     ),
@@ -37,10 +50,7 @@ const memoryRedis = () => {
       const p = {
         hset: (key: string, a: Record<string, string> | string, b?: string) => {
           ops.push(() => {
-            if (failNextHset) {
-              failNextHset = false;
-              return [new Error('OOM command not allowed'), null];
-            }
+            if (failNextWrite) return [refuse(), null];
             hset(key, typeof a === 'string' ? { [a]: b ?? '' } : a);
             return [null, 1];
           });
@@ -53,7 +63,13 @@ const memoryRedis = () => {
           });
           return p;
         },
-        srem: () => p,
+        srem: (key: string, member: string) => {
+          ops.push(() => {
+            sets.get(key)?.delete(member);
+            return [null, 1];
+          });
+          return p;
+        },
         expire: () => {
           ops.push(() => [null, 1]);
           return p;
@@ -68,7 +84,7 @@ const memoryRedis = () => {
 
 describe('TtsBatchQueueService batch state', () => {
   let redis: ReturnType<typeof memoryRedis>;
-  let queue: { add: jest.Mock };
+  let queue: { add: jest.Mock; getJob: jest.Mock };
   let service: TtsBatchQueueService;
 
   const seedMeta = (meta: Record<string, string>) => {
@@ -78,7 +94,10 @@ describe('TtsBatchQueueService batch state', () => {
 
   beforeEach(() => {
     redis = memoryRedis();
-    queue = { add: jest.fn().mockResolvedValue(undefined) };
+    queue = {
+      add: jest.fn().mockResolvedValue(undefined),
+      getJob: jest.fn().mockResolvedValue(undefined),
+    };
     service = new TtsBatchQueueService(queue as never, redis as never);
   });
 
@@ -128,30 +147,103 @@ describe('TtsBatchQueueService batch state', () => {
         finalized: '1',
       });
 
-      await service.updateBatchMeta(BATCH, { finalized: false });
+      await service.updateBatchMeta(BATCH, 0, { finalized: false });
 
       expect(redis.hashes.get(META)?.finalized).toBe('0');
     });
 
     it('does not recreate the metadata of a batch whose tracking keys expired', async () => {
-      const written = await service.updateBatchMeta(BATCH, {
+      const written = await service.updateBatchMeta(BATCH, 0, {
         status: TtsBatchStatus.COMPLETED,
         finalized: true,
       });
 
-      expect(written).toBe(false);
+      expect(written).toBe('missing');
       expect(redis.hashes.has(META)).toBe(false);
     });
 
-    it('rejects when Redis refuses the metadata write inside the pipeline', async () => {
+    it('rejects when Redis refuses the metadata write', async () => {
       seedMeta({ status: TtsBatchStatus.PROCESSING, userId: 'u' });
-      redis.failNextHset();
+      redis.failNextWrite();
 
       await expect(
-        service.updateBatchMeta(BATCH, {
+        service.updateBatchMeta(BATCH, 0, {
           status: TtsBatchStatus.COMPLETED,
           finalized: true,
         }),
+      ).rejects.toThrow('OOM command not allowed');
+    });
+  });
+
+  describe('generation fencing', () => {
+    it("keeps a newer generation's finalized state when a stalled older generation writes late", async () => {
+      seedMeta({
+        status: TtsBatchStatus.COMPLETED,
+        userId: 'u',
+        finalized: '1',
+        writtenGeneration: '1',
+      });
+
+      const written = await service.updateBatchMeta(BATCH, 0, {
+        status: TtsBatchStatus.COMPLETED,
+        error: '1/3 paragraphs failed',
+        finalized: false,
+      });
+
+      expect(written).toBe('stale');
+      expect(redis.hashes.get(META)).toEqual(
+        expect.objectContaining({ finalized: '1', writtenGeneration: '1' }),
+      );
+      expect(redis.hashes.get(META)?.error).toBeUndefined();
+    });
+
+    it("lets the newest generation replace an older generation's state", async () => {
+      seedMeta({
+        status: TtsBatchStatus.FAILED,
+        userId: 'u',
+        finalized: '0',
+        writtenGeneration: '0',
+      });
+
+      const written = await service.updateBatchMeta(BATCH, 1, {
+        status: TtsBatchStatus.COMPLETED,
+        finalized: true,
+      });
+
+      expect(written).toBe('written');
+      expect(redis.hashes.get(META)).toEqual(
+        expect.objectContaining({
+          status: TtsBatchStatus.COMPLETED,
+          finalized: '1',
+          writtenGeneration: '1',
+        }),
+      );
+    });
+
+    it('does not mark a paragraph failed after another generation completed it', async () => {
+      seedMeta({ status: TtsBatchStatus.PROCESSING, userId: 'u' });
+      redis.sets.set(FAILED, new Set(['_placeholder']));
+
+      await service.markParagraphFailed(BATCH, 0);
+
+      expect([...(redis.sets.get(FAILED) ?? [])]).toEqual(['_placeholder']);
+    });
+
+    it('marks a paragraph failed while no generation has completed it', async () => {
+      seedMeta({ status: TtsBatchStatus.PROCESSING, userId: 'u' });
+      redis.sets.set(FAILED, new Set(['_placeholder']));
+
+      await service.markParagraphFailed(BATCH, 1);
+
+      expect(redis.sets.get(FAILED)?.has('1')).toBe(true);
+    });
+
+    it('rejects when Redis refuses a completed-paragraph write', async () => {
+      seedMeta({ status: TtsBatchStatus.PROCESSING, userId: 'u' });
+      redis.failNextWrite();
+
+      await expect(
+        service.markParagraphCompleted(BATCH, 1, 'https://audio/1'),
       ).rejects.toThrow('OOM command not allowed');
     });
   });
@@ -235,6 +327,16 @@ describe('TtsBatchQueueService batch state', () => {
       seedMeta({ status: TtsBatchStatus.PROCESSING, userId: 'user-1' });
 
       await service.queueRetryBatch(job, job.paragraphs, 1);
+
+      await expect(service.hasPendingRetry(BATCH, 0)).resolves.toBe(true);
+      await expect(service.hasPendingRetry(BATCH, 1)).resolves.toBe(false);
+    });
+
+    it('finds a queued self-heal retry even when its marker was never stored', async () => {
+      seedMeta({ status: TtsBatchStatus.PROCESSING, userId: 'user-1' });
+      queue.getJob.mockImplementation((id: string) =>
+        Promise.resolve(id === `${BATCH}-retry-1` ? { id } : undefined),
+      );
 
       await expect(service.hasPendingRetry(BATCH, 0)).resolves.toBe(true);
       await expect(service.hasPendingRetry(BATCH, 1)).resolves.toBe(false);
