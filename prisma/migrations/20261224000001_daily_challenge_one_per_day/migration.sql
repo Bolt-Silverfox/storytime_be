@@ -14,9 +14,14 @@
 -- server timezone and the UTC day boundaries in this release would shift existing challenges by a day.
 -- The last query must return no rows.
 --
--- Rollback, in order:
+-- If the guard below raises, Prisma records this migration as failed and every later `migrate deploy` stops with
+-- P3009. Soft-delete the extra future challenges, then run this and deploy again:
+-- IF THE GUARD FAILS: npx prisma migrate resolve --rolled-back 20261224000001_daily_challenge_one_per_day
+--
+-- Rollback after it applied, in order. `migrate resolve --rolled-back` refuses an applied migration (P3012), so the
+-- history row is deleted instead; a later `migrate deploy` then re-creates the index.
 -- ROLLBACK SQL: DROP INDEX IF EXISTS "daily_challenges_one_active_per_day_key";
--- ROLLBACK CLI: npx prisma migrate resolve --rolled-back 20261224000001_daily_challenge_one_per_day
+-- ROLLBACK HISTORY SQL: DELETE FROM "_prisma_migrations" WHERE "migration_name" = '20261224000001_daily_challenge_one_per_day';
 DO $$
 DECLARE
     cutoff date := (now() AT TIME ZONE 'UTC')::date + 1;
