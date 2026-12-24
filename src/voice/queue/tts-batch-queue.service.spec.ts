@@ -1,3 +1,4 @@
+import { fakeMulti } from '@/shared/testing/redis-multi';
 import { TtsBatchQueueService } from './tts-batch-queue.service';
 import { TtsBatchJobData } from './tts-batch-job.interface';
 
@@ -193,6 +194,10 @@ describe('TtsBatchQueueService', () => {
       (redis as { smembers?: jest.Mock }).smembers = jest
         .fn()
         .mockResolvedValue([]);
+      (redis as { multi?: unknown }).multi = fakeMulti({
+        hgetall: (k) => r().hgetall(k) as Promise<unknown>,
+        smembers: () => Promise.resolve([]),
+      });
       expect(
         await service.getBatchStatus('b', 'guest-B', { storyId: 'story-2' }),
       ).toBeNull();

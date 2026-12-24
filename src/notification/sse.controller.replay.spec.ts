@@ -1,3 +1,4 @@
+import { fakeMulti } from '@/shared/testing/redis-multi';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
@@ -17,11 +18,15 @@ const BATCH = 'batch-1';
 describe('SseController replaying a TTS batch to a late subscriber', () => {
   let app: INestApplication<App>;
   const hashes = new Map<string, Record<string, string>>();
+  const hgetall = (key: string) =>
+    Promise.resolve({ ...(hashes.get(key) ?? {}) });
+  const smembers = () => Promise.resolve(['_placeholder', '1']);
   const redis = {
-    hgetall: (key: string) => Promise.resolve({ ...(hashes.get(key) ?? {}) }),
+    hgetall,
     hget: (key: string, field: string) =>
       Promise.resolve(hashes.get(key)?.[field] ?? null),
-    smembers: () => Promise.resolve(['_placeholder', '1']),
+    smembers,
+    multi: fakeMulti({ hgetall, smembers }),
     quit: () => Promise.resolve('OK'),
   };
 
