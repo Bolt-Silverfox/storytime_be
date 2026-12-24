@@ -761,6 +761,17 @@ model DailyChallenge {
   @@map("daily_challenges")
 }
 
+model DailyChallengeDedupBackup {
+  kind            String
+  rowId           String
+  fromChallengeId String?
+  toChallengeId   String?
+  createdAt       DateTime @default(now())
+
+  @@id([kind, rowId])
+  @@map("daily_challenge_dedup_backup")
+}
+
 model Voice {
   id                String    @id @default(uuid())
   userId            String?

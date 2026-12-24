@@ -121,4 +121,17 @@ describe('StoryDailyChallengeController authorization', () => {
     ).expect(201);
     expect(story.completeDailyChallenge).toHaveBeenCalledTimes(1);
   });
+
+  it('passes the week start to the service as UTC midnight', async () => {
+    await request(server())
+      .get(
+        `/stories/daily-challenge/kid/${ALICE_KID}/week?weekStart=2026-12-20`,
+      )
+      .set('Authorization', bearer('alice'))
+      .expect(200);
+    expect(story.getWeeklyDailyChallengeAssignments).toHaveBeenCalledWith(
+      ALICE_KID,
+      new Date('2026-12-20T00:00:00.000Z'),
+    );
+  });
 });

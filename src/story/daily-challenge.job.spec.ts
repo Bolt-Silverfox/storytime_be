@@ -1,8 +1,13 @@
-import { Logger } from '@nestjs/common';
-import { DailyChallengeService } from './daily-challenge.service';
+import { ConflictException, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import {
+  DAILY_CHALLENGE_NO_REPEAT_DAYS,
+  DailyChallengeService,
+} from './daily-challenge.service';
 import { StoryService } from './story.service';
 
 const CRON_METADATA = 'SCHEDULE_CRON_OPTIONS';
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const cronHandlers = (cls: { prototype: object }) =>
   Object.getOwnPropertyNames(cls.prototype).filter((name) => {
@@ -13,24 +18,34 @@ const cronHandlers = (cls: { prototype: object }) =>
     );
   });
 
+const NOW = new Date('2026-12-24T03:00:00.000Z');
+const TODAY = new Date('2026-12-24T00:00:00.000Z');
+const daysAgo = (n: number) => new Date(TODAY.getTime() - n * DAY_MS);
+
 const kid = (id: string) => ({ id, name: `name-${id}`, ageRange: '5-7' });
-const story = (id: string) => ({
+const story = (id: string, ageMin = 4, ageMax = 6) => ({
   id,
   title: `title-${id}`,
-  description: 'A story. More text.',
-  ageMin: 3,
-  ageMax: 8,
+  description: `First sentence of ${id}. Second sentence.`,
+  ageMin,
+  ageMax,
 });
 
 const makeRepo = () => ({
-  findAllKids: jest.fn().mockResolvedValue([kid('k1'), kid('k2')]),
-  findStories: jest.fn().mockResolvedValue([story('s1')]),
-  findAllDailyChallengeAssignments: jest.fn().mockResolvedValue([]),
-  findOrCreateDailyChallenge: jest
+  findActiveDailyChallengeForDay: jest.fn().mockResolvedValue(null),
+  findDailyChallengeCandidates: jest.fn().mockResolvedValue([story('s1')]),
+  findDailyChallengeStoryLastUse: jest.fn().mockResolvedValue([]),
+  findOrCreateDailyChallengeForDay: jest
     .fn()
-    .mockImplementation((storyId: string) =>
-      Promise.resolve({ id: `c-${storyId}`, storyId }),
+    .mockImplementation((day: Date, data: { storyId: string }) =>
+      Promise.resolve({
+        id: `c-${data.storyId}`,
+        challengeDate: day,
+        ...data,
+      }),
     ),
+  findAllKids: jest.fn().mockResolvedValue([kid('k1'), kid('k2')]),
+  findKidIdsAssignedToChallenge: jest.fn().mockResolvedValue([]),
   findOrCreateDailyChallengeAssignment: jest
     .fn()
     .mockImplementation((kidId: string, challengeId: string) =>
@@ -39,26 +54,57 @@ const makeRepo = () => ({
         created: true,
       }),
     ),
+  findTodaysDailyChallengeAssignment: jest.fn().mockResolvedValue({ id: 'a' }),
+  findWeeklyDailyChallengeAssignments: jest.fn().mockResolvedValue([]),
+  findKidById: jest.fn().mockResolvedValue({ id: 'k1' }),
+  findStoryById: jest.fn().mockResolvedValue({ id: 's1', isPublished: true }),
+  createDailyChallenge: jest.fn(),
 });
 
-describe('daily challenge assignment job', () => {
-  it('is scheduled by exactly one cron handler', () => {
+const lockWon = () => ({ set: jest.fn().mockResolvedValue('OK') });
+
+const build = (repo = makeRepo(), redis = lockWon()) => ({
+  repo,
+  redis,
+  service: new DailyChallengeService(repo as never, redis as never),
+});
+
+const chosenStoryId = (repo: ReturnType<typeof makeRepo>) =>
+  (
+    repo.findOrCreateDailyChallengeForDay.mock.calls[0][1] as {
+      storyId: string;
+    }
+  ).storyId;
+
+describe('daily challenge job', () => {
+  beforeEach(() => {
+    jest.useFakeTimers({ now: NOW });
+    jest.spyOn(Math, 'random').mockReturnValue(0);
+    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  it('is scheduled by exactly one cron handler, at midnight UTC', () => {
     expect(cronHandlers(StoryService)).toEqual([]);
     expect(cronHandlers(DailyChallengeService)).toEqual([
       'handleDailyChallengeAssignment',
     ]);
+    expect(
+      Reflect.getMetadata(
+        CRON_METADATA,
+        DailyChallengeService.prototype.handleDailyChallengeAssignment,
+      ),
+    ).toEqual(expect.objectContaining({ timeZone: 'UTC' }));
   });
 
   describe('cluster lock', () => {
-    const setup = (set: jest.Mock) => {
-      const repo = makeRepo();
-      const redis = { set };
-      const service = new DailyChallengeService(repo as never, redis as never);
-      return { repo, redis, service };
-    };
-
-    it('runs the assignment when this worker wins the lock', async () => {
-      const { repo, redis, service } = setup(jest.fn().mockResolvedValue('OK'));
+    it('runs the job when this worker wins the lock', async () => {
+      const { repo, redis, service } = build();
       await service.handleDailyChallengeAssignment();
       expect(redis.set).toHaveBeenCalledWith(
         'cron-lock:dailyChallengeAssignment',
@@ -67,32 +113,152 @@ describe('daily challenge assignment job', () => {
         expect.any(Number),
         'NX',
       );
-      expect(repo.findAllKids).toHaveBeenCalledTimes(1);
-      expect(repo.findOrCreateDailyChallengeAssignment).toHaveBeenCalledTimes(
-        2,
-      );
+      expect(repo.findOrCreateDailyChallengeForDay).toHaveBeenCalledTimes(1);
     });
 
     it('skips when another worker holds the lock', async () => {
-      const { repo, service } = setup(jest.fn().mockResolvedValue(null));
+      const { repo, service } = build(makeRepo(), {
+        set: jest.fn().mockResolvedValue(null),
+      });
       await service.handleDailyChallengeAssignment();
-      expect(repo.findAllKids).not.toHaveBeenCalled();
-      expect(repo.findOrCreateDailyChallengeAssignment).not.toHaveBeenCalled();
+      expect(repo.findActiveDailyChallengeForDay).not.toHaveBeenCalled();
+      expect(repo.findOrCreateDailyChallengeForDay).not.toHaveBeenCalled();
     });
 
     it('skips when Redis is unreachable', async () => {
-      const { repo, service } = setup(
-        jest.fn().mockRejectedValue(new Error('redis down')),
-      );
+      const { repo, service } = build(makeRepo(), {
+        set: jest.fn().mockRejectedValue(new Error('redis down')),
+      });
+      jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
       await expect(service.handleDailyChallengeAssignment()).resolves.toBe(
         undefined,
       );
-      expect(repo.findAllKids).not.toHaveBeenCalled();
+      expect(repo.findOrCreateDailyChallengeForDay).not.toHaveBeenCalled();
     });
   });
 
-  describe('one bad kid', () => {
-    it('logs the failure and still assigns the remaining kids', async () => {
+  describe('picking the global challenge', () => {
+    it('creates one challenge for the UTC day, worded from the story', async () => {
+      const { repo, service } = build();
+      await service.assignDailyChallengeToAllKids();
+
+      expect(repo.findActiveDailyChallengeForDay).toHaveBeenCalledWith(TODAY);
+      expect(repo.findOrCreateDailyChallengeForDay).toHaveBeenCalledTimes(1);
+      expect(repo.findOrCreateDailyChallengeForDay).toHaveBeenCalledWith(
+        TODAY,
+        {
+          storyId: 's1',
+          wordOfTheDay: 'title-s1',
+          meaning: 'First sentence of s1.',
+        },
+      );
+    });
+
+    it('prefers the story covering the widest age range', async () => {
+      const repo = makeRepo();
+      repo.findDailyChallengeCandidates.mockResolvedValue([
+        story('narrow', 4, 6),
+        story('wide', 1, 12),
+        story('mid', 1, 6),
+      ]);
+      const { service } = build(repo);
+      await service.assignDailyChallengeToAllKids();
+      expect(chosenStoryId(repo)).toBe('wide');
+    });
+
+    it(`skips stories used in the last ${DAILY_CHALLENGE_NO_REPEAT_DAYS} days`, async () => {
+      const repo = makeRepo();
+      repo.findDailyChallengeCandidates.mockResolvedValue([
+        story('recent', 1, 12),
+        story('outside', 1, 9),
+        story('oldest', 4, 6),
+      ]);
+      repo.findDailyChallengeStoryLastUse.mockResolvedValue([
+        {
+          storyId: 'recent',
+          lastUsedAt: daysAgo(DAILY_CHALLENGE_NO_REPEAT_DAYS - 1),
+        },
+        {
+          storyId: 'outside',
+          lastUsedAt: daysAgo(DAILY_CHALLENGE_NO_REPEAT_DAYS),
+        },
+        { storyId: 'oldest', lastUsedAt: daysAgo(90) },
+      ]);
+      const { service } = build(repo);
+      await service.assignDailyChallengeToAllKids();
+      expect(chosenStoryId(repo)).toBe('outside');
+    });
+
+    it('falls back to the least recently used story when every story is in the window', async () => {
+      const repo = makeRepo();
+      repo.findDailyChallengeCandidates.mockResolvedValue([
+        story('yesterday', 1, 12),
+        story('lastWeek', 4, 6),
+      ]);
+      repo.findDailyChallengeStoryLastUse.mockResolvedValue([
+        { storyId: 'yesterday', lastUsedAt: daysAgo(1) },
+        { storyId: 'lastWeek', lastUsedAt: daysAgo(7) },
+      ]);
+      const { service } = build(repo);
+      await service.assignDailyChallengeToAllKids();
+      expect(chosenStoryId(repo)).toBe('lastWeek');
+    });
+
+    it('creates nothing and warns when no published story exists', async () => {
+      const repo = makeRepo();
+      repo.findDailyChallengeCandidates.mockResolvedValue([]);
+      const warn = jest.spyOn(Logger.prototype, 'warn');
+      const { service } = build(repo);
+
+      await expect(service.assignDailyChallengeToAllKids()).resolves.toBe(
+        undefined,
+      );
+
+      expect(repo.findOrCreateDailyChallengeForDay).not.toHaveBeenCalled();
+      expect(repo.findOrCreateDailyChallengeAssignment).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalled();
+    });
+
+    it("reuses today's challenge instead of picking another story", async () => {
+      const repo = makeRepo();
+      repo.findActiveDailyChallengeForDay.mockResolvedValue({
+        id: 'existing',
+        storyId: 's9',
+      });
+      const { service } = build(repo);
+      await service.assignDailyChallengeToAllKids();
+
+      expect(repo.findDailyChallengeCandidates).not.toHaveBeenCalled();
+      expect(repo.findOrCreateDailyChallengeForDay).not.toHaveBeenCalled();
+      expect(repo.findOrCreateDailyChallengeAssignment).toHaveBeenCalledWith(
+        'k1',
+        'existing',
+      );
+    });
+  });
+
+  describe('assigning kids', () => {
+    it('assigns every kid to the same challenge', async () => {
+      const { repo, service } = build();
+      await service.assignDailyChallengeToAllKids();
+      expect(repo.findOrCreateDailyChallengeAssignment.mock.calls).toEqual([
+        ['k1', 'c-s1'],
+        ['k2', 'c-s1'],
+      ]);
+    });
+
+    it('leaves kids that already have an assignment alone', async () => {
+      const repo = makeRepo();
+      repo.findKidIdsAssignedToChallenge.mockResolvedValue(['k1']);
+      const { service } = build(repo);
+      await service.assignDailyChallengeToAllKids();
+      expect(repo.findKidIdsAssignedToChallenge).toHaveBeenCalledWith('c-s1');
+      expect(repo.findOrCreateDailyChallengeAssignment.mock.calls).toEqual([
+        ['k2', 'c-s1'],
+      ]);
+    });
+
+    it('logs one failing kid by masked id and still assigns the rest', async () => {
       const repo = makeRepo();
       repo.findOrCreateDailyChallengeAssignment.mockImplementation(
         (kidId: string, challengeId: string) =>
@@ -106,10 +272,7 @@ describe('daily challenge assignment job', () => {
       const error = jest
         .spyOn(Logger.prototype, 'error')
         .mockImplementation(() => undefined);
-      const service = new DailyChallengeService(
-        repo as never,
-        { set: jest.fn().mockResolvedValue('OK') } as never,
-      );
+      const { service } = build(repo);
 
       await expect(service.assignDailyChallengeToAllKids()).resolves.toBe(
         undefined,
@@ -123,7 +286,39 @@ describe('daily challenge assignment job', () => {
       expect(error).not.toHaveBeenCalledWith(
         expect.stringContaining('name-k1'),
       );
-      error.mockRestore();
+    });
+  });
+
+  describe('reading by UTC day', () => {
+    it("looks up today's assignment between UTC midnights", async () => {
+      const { repo, service } = build();
+      await service.getTodaysDailyChallengeAssignment('k1');
+      expect(repo.findTodaysDailyChallengeAssignment).toHaveBeenCalledWith(
+        'k1',
+        TODAY,
+        new Date('2026-12-25T00:00:00.000Z'),
+      );
+    });
+  });
+
+  describe('setDailyChallenge', () => {
+    it('answers 409 when the day already has a challenge', async () => {
+      const repo = makeRepo();
+      repo.createDailyChallenge.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+          code: 'P2002',
+          clientVersion: 'test',
+        }),
+      );
+      const { service } = build(repo);
+      await expect(
+        service.setDailyChallenge({
+          storyId: 's1',
+          challengeDate: TODAY,
+          wordOfTheDay: 'w',
+          meaning: 'm',
+        }),
+      ).rejects.toBeInstanceOf(ConflictException);
     });
   });
 });

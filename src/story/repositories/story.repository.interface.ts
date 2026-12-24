@@ -53,6 +53,11 @@ export type DailyChallengeWithStory = DailyChallenge & {
   story: Story;
 };
 
+export type DailyChallengeCandidate = Pick<
+  Story,
+  'id' | 'title' | 'description' | 'ageMin' | 'ageMax'
+>;
+
 export type DailyChallengeAssignmentWithChallenge = DailyChallengeAssignment & {
   challenge: DailyChallengeWithStory;
 };
@@ -261,11 +266,20 @@ export interface IStoryRepository {
 
   findDailyChallengeById(id: string): Promise<DailyChallenge | null>;
 
-  findOrCreateDailyChallenge(
-    storyId: string,
-    date: Date,
-    content: { wordOfTheDay: string; meaning: string },
+  findActiveDailyChallengeForDay(day: Date): Promise<DailyChallenge | null>;
+
+  findDailyChallengeCandidates(): Promise<DailyChallengeCandidate[]>;
+
+  findDailyChallengeStoryLastUse(): Promise<
+    { storyId: string; lastUsedAt: Date }[]
+  >;
+
+  findOrCreateDailyChallengeForDay(
+    day: Date,
+    data: { storyId: string; wordOfTheDay: string; meaning: string },
   ): Promise<DailyChallenge>;
+
+  findKidIdsAssignedToChallenge(challengeId: string): Promise<string[]>;
 
   findOrCreateDailyChallengeAssignment(
     kidId: string,
@@ -307,10 +321,6 @@ export interface IStoryRepository {
     weekStart: Date,
     weekEnd: Date,
   ): Promise<DailyChallengeAssignmentWithChallenge[]>;
-
-  findAllDailyChallengeAssignments(): Promise<
-    (DailyChallengeAssignment & { challenge: DailyChallenge })[]
-  >;
 
   // ==================== Story Path Operations ====================
 

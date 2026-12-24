@@ -201,7 +201,7 @@ export class StoryDailyChallengeController {
   ) {
     await this.kidOwnership.getOwnedKidOrThrow(kidId, req.authUserData.userId);
     const weekStartDate = new Date(weekStart);
-    weekStartDate.setHours(0, 0, 0, 0);
+    weekStartDate.setUTCHours(0, 0, 0, 0);
     return this.storyService.getWeeklyDailyChallengeAssignments(
       kidId,
       weekStartDate,
