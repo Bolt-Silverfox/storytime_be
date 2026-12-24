@@ -18,6 +18,7 @@ const mockNotificationService = {
 // Integration injects a raw ioredis client (via NOTIFICATION_REDIS) rather than
 // develop's RedisService wrapper, so the mock exposes `set` directly.
 const mockRedisClient = {
+  status: 'ready',
   set: jest.fn().mockResolvedValue('OK'),
 };
 

@@ -7,6 +7,29 @@ import Redis from 'ioredis';
  * and must stay well below the daily interval so the next scheduled run is free.
  */
 const CRON_LOCK_TTL_SECONDS = 10 * 60;
+export const CRON_LOCK_READY_TIMEOUT_MS = 5_000;
+
+type LockClient = Pick<Redis, 'set' | 'status' | 'connect' | 'once' | 'off'>;
+
+const untilReady = (redis: LockClient): Promise<void> => {
+  if (redis.status === 'ready') return Promise.resolve();
+  if (redis.status === 'wait') redis.connect().catch(() => undefined);
+  return new Promise((resolve, reject) => {
+    const onReady = () => {
+      cleanup();
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('Redis not ready'));
+    }, CRON_LOCK_READY_TIMEOUT_MS);
+    const cleanup = () => {
+      clearTimeout(timer);
+      redis.off('ready', onReady);
+    };
+    redis.once('ready', onReady);
+  });
+};
 
 /**
  * Cluster guard. In PM2 cluster mode every worker instance registers and
@@ -17,7 +40,7 @@ const CRON_LOCK_TTL_SECONDS = 10 * 60;
  * re-running the same tick.
  */
 export async function runExclusive(
-  redis: Pick<Redis, 'set'>,
+  redis: LockClient,
   logger: Logger,
   jobName: string,
   run: () => Promise<void>,
@@ -25,6 +48,7 @@ export async function runExclusive(
   const lockKey = `cron-lock:${jobName}`;
   let acquired: string | null = null;
   try {
+    await untilReady(redis);
     acquired = await redis.set(
       lockKey,
       String(process.pid),
