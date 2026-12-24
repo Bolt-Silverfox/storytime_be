@@ -1,5 +1,8 @@
 import { Job } from 'bullmq';
-import { TtsBatchProcessor } from './tts-batch.processor';
+import {
+  META_WRITE_TIMEOUT_MS,
+  TtsBatchProcessor,
+} from './tts-batch.processor';
 import { TtsBatchJobData, TtsBatchStatus } from './tts-batch-job.interface';
 
 const makeJob = (
@@ -27,6 +30,7 @@ describe('TtsBatchProcessor', () => {
     updateBatchMeta: jest.Mock;
     getBatchStatus: jest.Mock;
     queueRetryBatch: jest.Mock;
+    hasPendingRetry: jest.Mock;
   };
   let ttsService: { generateSingleParagraphTTS: jest.Mock };
   let jobEvents: {
@@ -43,6 +47,7 @@ describe('TtsBatchProcessor', () => {
       // Null snapshot → final status falls back to this run's local counts.
       getBatchStatus: jest.fn().mockResolvedValue(null),
       queueRetryBatch: jest.fn().mockResolvedValue(undefined),
+      hasPendingRetry: jest.fn().mockResolvedValue(false),
     };
     ttsService = { generateSingleParagraphTTS: jest.fn() };
     jobEvents = {
@@ -277,6 +282,37 @@ describe('TtsBatchProcessor', () => {
       );
     });
 
+    it('reports retry-generation progress on the same whole-batch basis as replay', async () => {
+      queueService.getBatchStatus.mockResolvedValue({
+        status: TtsBatchStatus.COMPLETED,
+        completedParagraphs: [
+          { index: 0, audioUrl: 'https://audio/0' },
+          { index: 1, audioUrl: 'https://audio/1' },
+        ],
+        failedParagraphs: [2],
+        totalQueued: 3,
+      });
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/2',
+      });
+
+      await processor.process(
+        makeJob({
+          paragraphs: [{ index: 2, text: 'c', hash: 'h2' }],
+          totalParagraphs: 5,
+          retryGeneration: 1,
+        }),
+      );
+
+      expect(jobEvents.emitVoiceParagraphReady).toHaveBeenCalledWith(
+        'batch-1',
+        'user-1',
+        2,
+        'https://audio/2',
+        60,
+      );
+    });
+
     it('does not record the batch as finalized while a self-heal retry is scheduled', async () => {
       ttsService.generateSingleParagraphTTS.mockRejectedValue({ status: 400 });
 
@@ -377,6 +413,42 @@ describe('TtsBatchProcessor', () => {
       );
 
       expect(metaStoredWhenAnnounced).toBe(true);
+    });
+
+    it('leaves the batch open when an already-scheduled self-heal retry still owns it', async () => {
+      queueService.hasPendingRetry.mockResolvedValue(true);
+
+      await processor.onFailed(
+        failedJob(Date.now()),
+        new Error('out of attempts'),
+      );
+
+      expect(queueService.hasPendingRetry).toHaveBeenCalledWith('batch-1', 0);
+      expect(queueService.updateBatchMeta).not.toHaveBeenCalled();
+      expect(jobEvents.emitFailed).not.toHaveBeenCalled();
+    });
+
+    it('announces the failure anyway when storing it does not finish in time', async () => {
+      jest.useFakeTimers();
+      try {
+        queueService.updateBatchMeta.mockReturnValue(new Promise(() => {}));
+
+        const handled = processor.onFailed(
+          failedJob(Date.now()),
+          new Error('out of attempts'),
+        );
+        await jest.advanceTimersByTimeAsync(META_WRITE_TIMEOUT_MS);
+        await handled;
+
+        expect(jobEvents.emitFailed).toHaveBeenCalledWith(
+          'batch-1',
+          'user-1',
+          'voice',
+          'out of attempts',
+        );
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     it('still ends live streams when storing the failed state throws', async () => {

@@ -8,6 +8,7 @@ import { TtsBatchStatus } from '@/voice/queue/tts-batch-job.interface';
 import { TTS_BATCH_REDIS_PREFIX } from '@/voice/queue/tts-batch-queue.constants';
 import { TtsBatchQueueService } from '@/voice/queue/tts-batch-queue.service';
 import { TtsBatchReplaySource } from '@/voice/queue/tts-batch-replay.source';
+import { VoiceModule } from '@/voice/voice.module';
 import { JobEventsService } from './services/job-events.service';
 import { SseController } from './sse.controller';
 
@@ -100,24 +101,43 @@ describe('SseController replaying a TTS batch to a late subscriber', () => {
         const name = /^event: (.+)$/m.exec(block)?.[1];
         const data = JSON.parse(/^data: (.+)$/m.exec(block)?.[1] ?? '{}') as {
           type: string;
+          jobId: string;
+          jobType: string;
+          progress: number;
           result?: Record<string, unknown>;
         };
-        return { name, type: data.type, result: data.result };
+        return {
+          name,
+          type: data.type,
+          jobId: data.jobId,
+          jobType: data.jobType,
+          progress: data.progress,
+          result: data.result,
+        };
       });
     expect(events).toEqual([
       {
         name: 'progress',
         type: 'progress',
+        jobId: BATCH,
+        jobType: 'voice',
+        progress: 99,
         result: { paragraphIndex: 0, audioUrl: 'https://audio/0' },
       },
       {
         name: 'progress',
         type: 'progress',
+        jobId: BATCH,
+        jobType: 'voice',
+        progress: 99,
         result: { paragraphIndex: 2, audioUrl: 'https://audio/2' },
       },
       {
         name: 'completed',
         type: 'completed',
+        jobId: BATCH,
+        jobType: 'voice',
+        progress: 100,
         result: {
           totalParagraphs: 3,
           completedParagraphs: 2,
@@ -125,5 +145,14 @@ describe('SseController replaying a TTS batch to a late subscriber', () => {
         },
       },
     ]);
+  });
+
+  it('is wired into the voice module so production subscribers get the replay', () => {
+    const providers = Reflect.getMetadata(
+      'providers',
+      VoiceModule,
+    ) as unknown[];
+
+    expect(providers).toContain(TtsBatchReplaySource);
   });
 });

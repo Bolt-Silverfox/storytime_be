@@ -2,7 +2,10 @@ import { JobEventType } from '@/notification/services/job-events.service';
 import { TtsBatchStatus } from './tts-batch-job.interface';
 import { TTS_BATCH_REDIS_PREFIX } from './tts-batch-queue.constants';
 import { TtsBatchQueueService } from './tts-batch-queue.service';
-import { TtsBatchReplaySource } from './tts-batch-replay.source';
+import {
+  MAX_PENDING_SNAPSHOTS,
+  TtsBatchReplaySource,
+} from './tts-batch-replay.source';
 
 const BATCH = 'batch-1';
 const OWNER = 'user-1';
@@ -178,5 +181,44 @@ describe('TtsBatchReplaySource', () => {
         error: '4/4 paragraphs failed',
       }),
     ]);
+  });
+
+  it('returns nothing for a batch with no recorded owner', async () => {
+    seed({
+      meta: { status: TtsBatchStatus.PROCESSING, totalQueued: '4' },
+      completed: { 0: 'https://audio/0' },
+    });
+
+    await expect(source.snapshot(BATCH, OWNER)).resolves.toBeNull();
+  });
+
+  it('measures replay progress against every position in the story, like the live stream', async () => {
+    seed({
+      meta: meta(TtsBatchStatus.PROCESSING, { totalParagraphs: '8' }),
+      completed: { 0: 'https://audio/0', 2: 'https://audio/2' },
+      failed: [1],
+    });
+
+    const events = await source.snapshot(BATCH, OWNER);
+
+    expect(events?.[0].progress).toBe(38);
+  });
+
+  it('skips replay instead of queueing more reads while too many snapshots are pending', async () => {
+    seed({
+      meta: meta(TtsBatchStatus.PROCESSING),
+      completed: { 0: 'https://audio/0' },
+    });
+    const stalled = new Promise<Record<string, string>>(() => {});
+    const realHgetall = redis.hgetall;
+    redis.hgetall = () => stalled;
+    for (let i = 0; i < MAX_PENDING_SNAPSHOTS; i++) {
+      void source.snapshot(BATCH, OWNER);
+    }
+    const reads = jest.fn(realHgetall);
+    redis.hgetall = reads;
+
+    await expect(source.snapshot(BATCH, OWNER)).resolves.toBeNull();
+    expect(reads).not.toHaveBeenCalled();
   });
 });
