@@ -1,3 +1,4 @@
+import { fakeMulti } from '@/shared/testing/redis-multi';
 import { JobEventType } from '@/notification/services/job-events.service';
 import { TtsBatchStatus } from './tts-batch-job.interface';
 import { TTS_BATCH_REDIS_PREFIX } from './tts-batch-queue.constants';
@@ -13,14 +14,19 @@ const OWNER = 'user-1';
 const fakeRedis = () => {
   const hashes = new Map<string, Record<string, string>>();
   const sets = new Map<string, Set<string>>();
-  return {
+  const hgetall = (key: string) =>
+    Promise.resolve({ ...(hashes.get(key) ?? {}) });
+  const smembers = (key: string) => Promise.resolve([...(sets.get(key) ?? [])]);
+  const redis = {
     hashes,
     sets,
-    hgetall: (key: string) => Promise.resolve({ ...(hashes.get(key) ?? {}) }),
+    hgetall,
     hget: (key: string, field: string) =>
       Promise.resolve(hashes.get(key)?.[field] ?? null),
-    smembers: (key: string) => Promise.resolve([...(sets.get(key) ?? [])]),
+    smembers,
+    multi: fakeMulti({ hgetall, smembers }),
   };
+  return redis;
 };
 
 describe('TtsBatchReplaySource', () => {
@@ -202,6 +208,18 @@ describe('TtsBatchReplaySource', () => {
     const events = await source.snapshot(BATCH, OWNER);
 
     expect(events?.[0].progress).toBe(38);
+  });
+
+  it('counts a position once when it shows up as both completed and failed', async () => {
+    seed({
+      meta: meta(TtsBatchStatus.PROCESSING, { totalParagraphs: '4' }),
+      completed: { 0: 'https://audio/0', 1: 'https://audio/1' },
+      failed: [1],
+    });
+
+    const events = await source.snapshot(BATCH, OWNER);
+
+    expect(events?.map((e) => e.progress)).toEqual([50, 50]);
   });
 
   it('skips replay instead of queueing more reads while too many snapshots are pending', async () => {

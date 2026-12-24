@@ -38,10 +38,11 @@ export class TtsBatchReplaySource implements JobReplaySource, OnModuleInit {
     const { status, finalized, totalPositions } = snapshot;
     const completedCount = status.completedParagraphs.length;
     const failedCount = status.failedParagraphs.length;
-    const progress = batchProgress(
-      completedCount + failedCount,
-      totalPositions,
-    );
+    const processed = new Set([
+      ...status.completedParagraphs.map(({ index }) => index),
+      ...status.failedParagraphs,
+    ]);
+    const progress = batchProgress(processed.size, totalPositions);
     const timestamp = new Date();
     const base = { jobId, userId, jobType: 'voice' as const, timestamp };
 

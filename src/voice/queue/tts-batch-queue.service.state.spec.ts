@@ -1,3 +1,4 @@
+import { fakeMulti } from '@/shared/testing/redis-multi';
 import { TtsBatchRedisModel } from '@/shared/testing/tts-batch-redis-model';
 import { TtsBatchStatus } from './tts-batch-job.interface';
 import { TTS_BATCH_REDIS_PREFIX } from './tts-batch-queue.constants';
@@ -45,6 +46,10 @@ const memoryRedis = () => {
       Promise.resolve(hashes.has(key) || sets.has(key) ? 1 : 0),
     ),
     del: jest.fn(() => Promise.resolve(1)),
+    multi: fakeMulti({
+      hgetall: (key) => Promise.resolve({ ...(hashes.get(key) ?? {}) }),
+      smembers: (key) => Promise.resolve([...(sets.get(key) ?? [])]),
+    }),
     pipeline: () => {
       const ops: Array<() => [Error | null, unknown]> = [];
       const p = {
@@ -274,6 +279,38 @@ describe('TtsBatchQueueService batch state', () => {
           finalized: false,
         }),
       );
+    });
+
+    it('sees every processed position when a retry heals one while the snapshot is read', async () => {
+      seedMeta({
+        status: TtsBatchStatus.COMPLETED,
+        totalQueued: '6',
+        totalParagraphs: '6',
+        userId: 'user-1',
+      });
+      redis.hashes.set(COMPLETED, {
+        _placeholder: '',
+        ...Object.fromEntries(
+          [0, 1, 2, 3].map((i) => [i, `https://audio/${i}`]),
+        ),
+      });
+      redis.sets.set(FAILED, new Set(['_placeholder', '4', '5']));
+      const readHash = redis.hgetall.getMockImplementation()!;
+      redis.hgetall.mockImplementation(async (key: string) => {
+        const read = await readHash(key);
+        if (key === COMPLETED) {
+          await service.markParagraphCompleted(BATCH, 4, 'https://audio/4');
+        }
+        return read;
+      });
+
+      const snapshot = await service.getBatchSnapshot(BATCH, 'user-1');
+
+      const positions = new Set([
+        ...snapshot!.status.completedParagraphs.map((p) => p.index),
+        ...snapshot!.status.failedParagraphs,
+      ]);
+      expect([...positions].sort()).toEqual([0, 1, 2, 3, 4, 5]);
     });
 
     it('reports the position total the batch was queued with', async () => {

@@ -527,6 +527,85 @@ describe('TtsBatchProcessor', () => {
       expect(jobEvents.emitFailed).not.toHaveBeenCalled();
     });
 
+    it('does not announce a failure while it cannot tell whether a self-heal retry is queued', async () => {
+      jest.useFakeTimers();
+      try {
+        queueService.hasPendingRetry.mockReturnValue(new Promise(() => {}));
+
+        const handled = processor.onFailed(
+          failedJob(Date.now()),
+          new Error('out of attempts'),
+        );
+        await jest.advanceTimersByTimeAsync(META_WRITE_TIMEOUT_MS * 10);
+        await handled;
+
+        expect(queueService.updateBatchMeta).not.toHaveBeenCalled();
+        expect(jobEvents.emitFailed).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not announce a failure when every retry lookup is refused', async () => {
+      queueService.hasPendingRetry.mockRejectedValue(new Error('redis down'));
+
+      await processor.onFailed(
+        failedJob(Date.now()),
+        new Error('out of attempts'),
+      );
+
+      expect(queueService.updateBatchMeta).not.toHaveBeenCalled();
+      expect(jobEvents.emitFailed).not.toHaveBeenCalled();
+    });
+
+    it('announces the failure once a repeated lookup confirms no retry is queued', async () => {
+      queueService.hasPendingRetry
+        .mockRejectedValueOnce(new Error('connection reset'))
+        .mockResolvedValueOnce(false);
+
+      await processor.onFailed(
+        failedJob(Date.now()),
+        new Error('out of attempts'),
+      );
+
+      expect(jobEvents.emitFailed).toHaveBeenCalledWith(
+        'batch-1',
+        'user-1',
+        'voice',
+        'out of attempts',
+      );
+    });
+
+    it('keeps the stream open after a run queued its retry and then failed for good while the lookup stalls', async () => {
+      jest.useFakeTimers();
+      try {
+        ttsService.generateSingleParagraphTTS.mockRejectedValue(
+          Object.assign(new Error('bad request'), { status: 400 }),
+        );
+        queueService.updateBatchMeta.mockRejectedValue(new Error('OOM'));
+        const job = Object.assign(makeJob({ retryGeneration: 0 }), {
+          attemptsMade: 3,
+          opts: { attempts: 3 },
+          finishedOn: Date.now(),
+        });
+
+        const run = processor.process(job);
+        await jest.advanceTimersByTimeAsync(60_000);
+        await expect(run).rejects.toThrow('OOM');
+        expect(queueService.queueRetryBatch).toHaveBeenCalled();
+
+        queueService.hasPendingRetry.mockReturnValue(new Promise(() => {}));
+        const handled = processor.onFailed(job, new Error('OOM'));
+        await jest.advanceTimersByTimeAsync(META_WRITE_TIMEOUT_MS * 10);
+        await handled;
+
+        expect(jobEvents.emitFailed).not.toHaveBeenCalled();
+        expect(jobEvents.emitVoiceBatchCompleted).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     it('announces the failure anyway when storing it does not finish in time', async () => {
       jest.useFakeTimers();
       try {

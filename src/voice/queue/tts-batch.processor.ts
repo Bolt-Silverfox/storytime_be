@@ -18,6 +18,7 @@ import { QuotaExhaustedError } from '../errors/quota-exhausted.error';
 import { JobEventsService } from '@/notification/services/job-events.service';
 
 export const META_WRITE_TIMEOUT_MS = 3_000;
+const RETRY_LOOKUP_ATTEMPTS = 2;
 
 const MAX_CONCURRENT_PER_JOB = 5;
 
@@ -144,28 +145,37 @@ export class TtsBatchProcessor extends WorkerHost {
     }
   }
 
-  private async persistPermanentFailure(
-    data: TtsBatchJobData,
-    message: string,
-  ): Promise<'superseded' | 'stored'> {
-    if (
-      await this.queueService.hasPendingRetry(
-        data.batchJobId,
-        data.retryGeneration ?? 0,
-      )
-    ) {
-      return 'superseded';
+  private async withDeadline<T>(work: Promise<T>): Promise<T | 'timeout'> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        work,
+        new Promise<'timeout'>((resolve) => {
+          timer = setTimeout(() => resolve('timeout'), META_WRITE_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
     }
-    const stored = await this.queueService.updateBatchMeta(
-      data.batchJobId,
-      data.retryGeneration ?? 0,
-      {
-        status: TtsBatchStatus.FAILED,
-        error: message,
-        finalized: true,
-      },
-    );
-    return stored === 'stale' ? 'superseded' : 'stored';
+  }
+
+  private async retryState(
+    batchJobId: string,
+    generation: number,
+  ): Promise<'pending' | 'none' | 'unknown'> {
+    for (let lookup = 1; lookup <= RETRY_LOOKUP_ATTEMPTS; lookup++) {
+      const answer = await this.withDeadline(
+        this.queueService.hasPendingRetry(batchJobId, generation),
+      ).catch((err: unknown) => {
+        this.logger.warn(
+          `TTS batch ${batchJobId}: retry lookup ${lookup} failed`,
+          err,
+        );
+        return 'timeout' as const;
+      });
+      if (answer !== 'timeout') return answer ? 'pending' : 'none';
+    }
+    return 'unknown';
   }
 
   private async delay(ms: number): Promise<void> {
@@ -492,21 +502,35 @@ export class TtsBatchProcessor extends WorkerHost {
       error.stack,
     );
 
-    let timer: NodeJS.Timeout | undefined;
-    const outcome = await Promise.race([
-      this.persistPermanentFailure(job.data, error.message),
-      new Promise<'timeout'>((resolve) => {
-        timer = setTimeout(() => resolve('timeout'), META_WRITE_TIMEOUT_MS);
+    const generation = job.data.retryGeneration ?? 0;
+    const retry = await this.retryState(batchJobId, generation);
+    if (retry === 'pending') {
+      this.logger.warn(
+        `TTS batch ${batchJobId}: a self-heal retry is already scheduled; leaving the batch open`,
+      );
+      return;
+    }
+    if (retry === 'unknown') {
+      this.logger.error(
+        `TTS batch ${batchJobId}: could not confirm that no self-heal retry is queued; leaving the batch open rather than ending streams a retry may still serve`,
+      );
+      return;
+    }
+
+    const outcome = await this.withDeadline(
+      this.queueService.updateBatchMeta(batchJobId, generation, {
+        status: TtsBatchStatus.FAILED,
+        error: error.message,
+        finalized: true,
       }),
-    ]).catch((err: unknown) => {
+    ).catch((err: unknown) => {
       this.logger.error(`Failed to update batch meta for ${batchJobId}`, err);
       return 'error' as const;
     });
-    clearTimeout(timer);
 
-    if (outcome === 'superseded') {
+    if (outcome === 'stale') {
       this.logger.warn(
-        `TTS batch ${batchJobId}: a self-heal retry is already scheduled; leaving the batch open`,
+        `TTS batch ${batchJobId}: a newer generation already owns the batch state; leaving it open`,
       );
       return;
     }

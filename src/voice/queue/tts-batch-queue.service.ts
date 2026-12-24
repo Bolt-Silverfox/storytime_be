@@ -337,8 +337,15 @@ export class TtsBatchQueueService implements OnModuleDestroy {
     }
     if (opts.storyId && meta.storyId !== opts.storyId) return null;
 
-    const completedMap = await this.redis.hgetall(completedKey);
-    const failedMembers = await this.redis.smembers(failedKey);
+    const results = await this.redis
+      .multi()
+      .hgetall(completedKey)
+      .smembers(failedKey)
+      .exec();
+    if (!results) throw new Error(`TTS batch ${batchJobId}: read aborted`);
+    throwOnCommandError(results);
+    const completedMap = results[0][1] as Record<string, string>;
+    const failedMembers = results[1][1] as string[];
 
     const completedParagraphs: Array<{ index: number; audioUrl: string }> = [];
     for (const [key, value] of Object.entries(completedMap)) {
