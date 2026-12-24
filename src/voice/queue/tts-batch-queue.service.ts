@@ -420,8 +420,10 @@ export class TtsBatchQueueService implements OnModuleDestroy {
     }
     const outcome = await this.redis.eval(
       UPDATE_META_SCRIPT,
-      1,
+      3,
       `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:meta`,
+      `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:completed`,
+      `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:failed`,
       String(generation),
       String(TTS_BATCH_REDIS_TTL),
       ...fields,
