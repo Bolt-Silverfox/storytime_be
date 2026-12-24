@@ -139,12 +139,13 @@ export class DailyChallengeService {
       throw new NotFoundException('Daily challenge not found');
     }
 
-    const assignment =
-      await this.storyRepository.createDailyChallengeAssignment(
+    const result =
+      await this.storyRepository.findOrCreateDailyChallengeAssignment(
         dto.kidId,
         dto.challengeId,
       );
-    return this.toDailyChallengeAssignmentDto(assignment);
+    if (!result) throw new NotFoundException('Daily challenge not found');
+    return this.toDailyChallengeAssignmentDto(result.assignment);
   }
 
   async completeDailyChallenge(
@@ -187,7 +188,7 @@ export class DailyChallengeService {
     const challenge =
       (await this.findVisibleChallengeForDay(today)) ??
       (await this.createChallengeForDay(today));
-    if (!challenge) return;
+    if (!challenge) return { assigned: 0, failed: 0 };
 
     const [kids, assignedKidIds] = await Promise.all([
       this.storyRepository.findAllKids(),
@@ -196,6 +197,8 @@ export class DailyChallengeService {
     const alreadyAssigned = new Set(assignedKidIds);
 
     let totalAssigned = 0;
+    let failed = 0;
+
     for (const kid of kids) {
       if (alreadyAssigned.has(kid.id)) continue;
       try {
@@ -206,6 +209,7 @@ export class DailyChallengeService {
           );
         if (result?.created) totalAssigned++;
       } catch (error) {
+        failed++;
         this.logger.error(
           `Daily challenge assignment failed for kid ${kid.id.substring(0, 8)}: ${
             (error as Error).message
@@ -215,8 +219,9 @@ export class DailyChallengeService {
     }
 
     this.logger.log(
-      `Daily challenge ${challenge.id} (story ${challenge.storyId}) for ${today.toISOString()}: ${totalAssigned} new assignments`,
+      `Daily challenge ${challenge.id} (story ${challenge.storyId}) for ${today.toISOString()}: ${totalAssigned} new assignments, ${failed} failed`,
     );
+    return { assigned: totalAssigned, failed };
   }
 
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT, {
@@ -224,8 +229,13 @@ export class DailyChallengeService {
     timeZone: 'UTC',
   })
   async handleDailyChallengeAssignment() {
-    await runExclusive(this.redis, this.logger, DAILY_CHALLENGE_JOB, () =>
-      this.assignDailyChallengeToAllKids(),
+    await runExclusive(
+      this.redis,
+      this.logger,
+      DAILY_CHALLENGE_JOB,
+      async () => {
+        await this.assignDailyChallengeToAllKids();
+      },
     );
   }
 

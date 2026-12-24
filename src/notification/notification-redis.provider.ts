@@ -1,6 +1,7 @@
 import { Provider } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
+import { CRON_LOCK_READY_TIMEOUT_MS } from './cron-lock';
 
 /**
  * DI token for the notification module's dedicated ioredis client.
@@ -25,8 +26,12 @@ export const NotificationRedisProvider: Provider = {
     const redisUrl =
       config.get<string>('REDIS_URL') || 'redis://localhost:6379';
     return new Redis(redisUrl, {
-      maxRetriesPerRequest: null,
       lazyConnect: true,
+      enableOfflineQueue: false,
+      autoResendUnfulfilledCommands: false,
+      maxRetriesPerRequest: 0,
+      connectTimeout: CRON_LOCK_READY_TIMEOUT_MS,
+      commandTimeout: CRON_LOCK_READY_TIMEOUT_MS,
     });
   },
 };

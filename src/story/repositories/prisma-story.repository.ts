@@ -595,15 +595,6 @@ export class PrismaStoryRepository implements IStoryRepository {
 
   // ==================== Daily Challenge Assignment Operations ====================
 
-  async createDailyChallengeAssignment(
-    kidId: string,
-    challengeId: string,
-  ): Promise<DailyChallengeAssignment> {
-    return this.prisma.dailyChallengeAssignment.create({
-      data: { kidId, challengeId },
-    });
-  }
-
   async findOrCreateDailyChallengeAssignment(
     kidId: string,
     challengeId: string,
@@ -633,12 +624,6 @@ export class PrismaStoryRepository implements IStoryRepository {
       select: { kidId: true },
     });
     return rows.map((row) => row.kidId);
-  }
-
-  async createManyDailyChallengeAssignments(
-    data: { kidId: string; challengeId: string }[],
-  ): Promise<{ count: number }> {
-    return this.prisma.dailyChallengeAssignment.createMany({ data });
   }
 
   async updateDailyChallengeAssignment(

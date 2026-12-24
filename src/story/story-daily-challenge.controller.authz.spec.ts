@@ -134,4 +134,36 @@ describe('StoryDailyChallengeController authorization', () => {
       new Date('2026-12-20T00:00:00.000Z'),
     );
   });
+
+  describe('assign-all outcome', () => {
+    it('answers with the unchanged success body when every kid was assigned', async () => {
+      story.assignDailyChallengeToAllKids.mockResolvedValue({
+        assigned: 2,
+        failed: 0,
+      });
+      const res = await post(
+        '/stories/daily-challenge/assign-all',
+        {},
+        'admin',
+      );
+      expect(res.status).toBe(201);
+      expect(res.body).toEqual({
+        message: 'Daily challenges assigned to all kids.',
+      });
+    });
+
+    it('answers 500 with the counts when any kid failed', async () => {
+      story.assignDailyChallengeToAllKids.mockResolvedValue({
+        assigned: 1,
+        failed: 2,
+      });
+      const res = await post(
+        '/stories/daily-challenge/assign-all',
+        {},
+        'admin',
+      );
+      expect(res.status).toBe(500);
+      expect(JSON.stringify(res.body)).toContain('failed for 2 kids');
+    });
+  });
 });
