@@ -4,6 +4,7 @@ import { BullModule } from '@nestjs/bullmq';
 import { NotificationService } from './notification.service';
 import { NotificationSchedulerService } from './notification-scheduler.service';
 import { NotificationRedisProvider } from './notification-redis.provider';
+import { JobEventsBusProvider } from './job-events-redis.provider';
 import { NotificationEmailService } from './services/notification-email.service';
 import { NotificationDispatchService } from './services/notification-dispatch.service';
 import { NotificationSettingsService } from './services/notification-settings.service';
@@ -74,6 +75,7 @@ import { AccessControlModule } from '@/shared/access/access-control.module';
     // / daily-listening) + its dedicated ioredis client for the cron lock
     NotificationSchedulerService,
     NotificationRedisProvider,
+    JobEventsBusProvider,
     // Focused services backing the NotificationService facade
     NotificationEmailService,
     NotificationDispatchService,
