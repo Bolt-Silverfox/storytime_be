@@ -13,11 +13,7 @@ import {
   CompleteDailyChallengeDto,
   DailyChallengeAssignmentDto,
 } from './dto/story.dto';
-import {
-  DailyChallengeAssignment,
-  DailyChallenge,
-  Prisma,
-} from '@prisma/client';
+import { DailyChallengeAssignment, DailyChallenge } from '@prisma/client';
 import { DailyChallengeCandidate } from './repositories/story.repository.interface';
 import Redis from 'ioredis';
 import { NOTIFICATION_REDIS } from '@/notification/notification-redis.provider';
@@ -84,24 +80,21 @@ export class DailyChallengeService {
     if (!story || !story.isPublished) {
       throw new NotFoundException('Story not found');
     }
-    try {
-      return await this.storyRepository.createDailyChallenge({
-        story: { connect: { id: dto.storyId } },
-        challengeDate: dto.challengeDate,
-        wordOfTheDay: dto.wordOfTheDay,
-        meaning: dto.meaning,
-      });
-    } catch (error) {
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === 'P2002'
-      ) {
-        throw new ConflictException(
-          'A daily challenge already exists for this date',
-        );
-      }
-      throw error;
+    const created =
+      await this.storyRepository.createDailyChallengeForDayIfAbsent(
+        startOfUtcDay(dto.challengeDate),
+        {
+          storyId: dto.storyId,
+          wordOfTheDay: dto.wordOfTheDay,
+          meaning: dto.meaning,
+        },
+      );
+    if (!created) {
+      throw new ConflictException(
+        'A daily challenge already exists for this date',
+      );
     }
+    return created;
   }
 
   async getDailyChallenge(date: string) {

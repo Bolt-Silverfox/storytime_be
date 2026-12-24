@@ -1,5 +1,4 @@
 import { ConflictException, NotFoundException, Logger } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
 import {
   DAILY_CHALLENGE_NO_REPEAT_DAYS,
   DailyChallengeService,
@@ -59,11 +58,16 @@ const makeRepo = () => ({
   findWeeklyDailyChallengeAssignments: jest.fn().mockResolvedValue([]),
   findKidById: jest.fn().mockResolvedValue({ id: 'k1' }),
   findStoryById: jest.fn().mockResolvedValue({ id: 's1', isPublished: true }),
-  createDailyChallenge: jest.fn(),
+  createDailyChallengeForDayIfAbsent: jest
+    .fn()
+    .mockImplementation((day: Date, data: object) =>
+      Promise.resolve({ id: 'c-new', challengeDate: day, ...data }),
+    ),
 });
 
 const lockWon = () => ({
   status: 'ready',
+  eval: jest.fn().mockResolvedValue(0),
   set: jest.fn().mockResolvedValue('OK'),
 });
 
@@ -123,6 +127,7 @@ describe('daily challenge job', () => {
     it('skips when another worker holds the lock', async () => {
       const { repo, service } = build(makeRepo(), {
         status: 'ready',
+        eval: jest.fn().mockResolvedValue(0),
         set: jest.fn().mockResolvedValue(null),
       });
       await service.handleDailyChallengeAssignment();
@@ -133,6 +138,7 @@ describe('daily challenge job', () => {
     it('skips when Redis is unreachable', async () => {
       const { repo, service } = build(makeRepo(), {
         status: 'ready',
+        eval: jest.fn().mockResolvedValue(0),
         set: jest.fn().mockRejectedValue(new Error('redis down')),
       });
       jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
@@ -447,23 +453,34 @@ describe('daily challenge job', () => {
   });
 
   describe('setDailyChallenge', () => {
+    const dto = {
+      storyId: 's1',
+      challengeDate: new Date('2026-12-24T15:30:00.000Z'),
+      wordOfTheDay: 'w',
+      meaning: 'm',
+    };
+
+    it('creates the challenge on its UTC day through the day lock', async () => {
+      const repo = makeRepo();
+      const { service } = build(repo);
+
+      await expect(service.setDailyChallenge(dto)).resolves.toEqual(
+        expect.objectContaining({ id: 'c-new' }),
+      );
+      expect(repo.createDailyChallengeForDayIfAbsent).toHaveBeenCalledWith(
+        TODAY,
+        { storyId: 's1', wordOfTheDay: 'w', meaning: 'm' },
+      );
+    });
+
     it('answers 409 when the day already has a challenge', async () => {
       const repo = makeRepo();
-      repo.createDailyChallenge.mockRejectedValue(
-        new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
-          code: 'P2002',
-          clientVersion: 'test',
-        }),
-      );
+      repo.createDailyChallengeForDayIfAbsent.mockResolvedValue(null);
       const { service } = build(repo);
-      await expect(
-        service.setDailyChallenge({
-          storyId: 's1',
-          challengeDate: TODAY,
-          wordOfTheDay: 'w',
-          meaning: 'm',
-        }),
-      ).rejects.toBeInstanceOf(ConflictException);
+
+      await expect(service.setDailyChallenge(dto)).rejects.toBeInstanceOf(
+        ConflictException,
+      );
     });
   });
 

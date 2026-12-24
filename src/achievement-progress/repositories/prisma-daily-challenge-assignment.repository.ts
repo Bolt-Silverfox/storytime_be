@@ -37,6 +37,7 @@ export class PrismaDailyChallengeAssignmentRepository implements IDailyChallenge
   ): Promise<DailyChallengeAssignment | null> {
     return this.prisma.dailyChallengeAssignment.findFirst({
       where: { kidId, challengeId, isDeleted: false },
+      orderBy: [{ assignedAt: 'asc' }, { id: 'asc' }],
     });
   }
 }

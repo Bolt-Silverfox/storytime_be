@@ -20,7 +20,9 @@ describe('publication boundary on daily challenge, restriction and recommendatio
     const build = (found: unknown) => {
       const repo = {
         findStoryById: jest.fn().mockResolvedValue(found),
-        createDailyChallenge: jest.fn().mockResolvedValue({ id: 'c1' }),
+        createDailyChallengeForDayIfAbsent: jest
+          .fn()
+          .mockResolvedValue({ id: 'c1' }),
       };
       return {
         repo,
@@ -33,7 +35,7 @@ describe('publication boundary on daily challenge, restriction and recommendatio
       await expect(service.setDailyChallenge(dto)).resolves.toEqual({
         id: 'c1',
       });
-      expect(repo.createDailyChallenge).toHaveBeenCalledTimes(1);
+      expect(repo.createDailyChallengeForDayIfAbsent).toHaveBeenCalledTimes(1);
     });
 
     it('rejects an unpublished story with the not-found error', async () => {
@@ -41,7 +43,7 @@ describe('publication boundary on daily challenge, restriction and recommendatio
       await expect(service.setDailyChallenge(dto)).rejects.toThrow(
         new NotFoundException('Story not found'),
       );
-      expect(repo.createDailyChallenge).not.toHaveBeenCalled();
+      expect(repo.createDailyChallengeForDayIfAbsent).not.toHaveBeenCalled();
     });
 
     it('rejects a deleted or missing story', async () => {
@@ -49,7 +51,7 @@ describe('publication boundary on daily challenge, restriction and recommendatio
       await expect(service.setDailyChallenge(dto)).rejects.toThrow(
         new NotFoundException('Story not found'),
       );
-      expect(repo.createDailyChallenge).not.toHaveBeenCalled();
+      expect(repo.createDailyChallengeForDayIfAbsent).not.toHaveBeenCalled();
     });
   });
 

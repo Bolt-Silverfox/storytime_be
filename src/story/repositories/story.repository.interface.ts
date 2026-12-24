@@ -258,17 +258,14 @@ export interface IStoryRepository {
 
   // ==================== Daily Challenge Operations ====================
 
-  createDailyChallenge(
-    data: Prisma.DailyChallengeCreateInput,
-  ): Promise<DailyChallenge>;
-
-  createManyDailyChallenges(
-    data: Prisma.DailyChallengeCreateManyInput[],
-  ): Promise<{ count: number }>;
-
   findDailyChallengesByDate(date: Date): Promise<DailyChallengeWithStory[]>;
 
   findDailyChallengeById(id: string): Promise<DailyChallenge | null>;
+
+  createDailyChallengeForDayIfAbsent(
+    day: Date,
+    data: { storyId: string; wordOfTheDay: string; meaning: string },
+  ): Promise<DailyChallenge | null>;
 
   findActiveDailyChallengeForDay(
     day: Date,

@@ -328,6 +328,68 @@ describeDb('PrismaStoryRepository daily challenge (integration)', () => {
     ).toBe(0);
   });
 
+  describe('a day before the one-per-day index cutoff', () => {
+    let past: Date;
+    const onPastDay = () =>
+      prisma.dailyChallenge.count({
+        where: {
+          challengeDate: {
+            gte: past,
+            lt: new Date(past.getTime() + 86_400_000),
+          },
+          isDeleted: false,
+        },
+      });
+
+    beforeEach(() => {
+      past = new Date(
+        Date.UTC(1900 + randomInt(0, 90), randomInt(0, 12), randomInt(1, 28)),
+      );
+    });
+
+    it('admin create refuses a second active challenge for the day', async () => {
+      const first = await repo.createDailyChallengeForDayIfAbsent(
+        past,
+        content(await createStory()),
+      );
+      const second = await repo.createDailyChallengeForDayIfAbsent(
+        past,
+        content(await createStory()),
+      );
+
+      expect(first).not.toBeNull();
+      expect(second).toBeNull();
+      expect(await onPastDay()).toBe(1);
+    });
+
+    it('concurrent admin creates leave one challenge', async () => {
+      const storyId = await createStory();
+
+      const results = await Promise.all(
+        Array.from({ length: RUNS }, () =>
+          repo.createDailyChallengeForDayIfAbsent(past, content(storyId)),
+        ),
+      );
+
+      expect(results.filter(Boolean)).toHaveLength(1);
+      expect(await onPastDay()).toBe(1);
+    });
+
+    it("today's lookup picks the same row every time on a legacy day with several", async () => {
+      const storyId = await createStory();
+      const [low, high] = [randomUUID(), randomUUID()].sort();
+      for (const id of [high, low]) {
+        await prisma.dailyChallenge.create({
+          data: { id, ...content(storyId), challengeDate: past },
+        });
+      }
+
+      const found = await repo.findActiveDailyChallengeForDay(past);
+
+      expect(found?.id).toBe(low);
+    });
+  });
+
   describe('soft-deleted assignments are invisible to completion and counts', () => {
     let deletedId: string;
     const completedAt = new Date();
