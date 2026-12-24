@@ -1,5 +1,5 @@
 import { Optional } from '@nestjs/common';
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsEmail,
   IsNotEmpty,
@@ -308,6 +308,45 @@ export class LoginResponseDto {
 
   @ApiProperty({ example: 'refreshtoken' })
   refreshToken: string;
+}
+
+export class RegisterV2ResponseDto {
+  @ApiProperty({ type: UserDto })
+  user: UserDto;
+
+  @ApiProperty({ example: true })
+  requiresEmailVerification: true;
+}
+
+export class VerifyEmailV2Dto {
+  @ApiProperty({ example: 'test@gmail.com' })
+  @IsEmail()
+  @IsNotEmpty()
+  @SanitizeEmail()
+  email: string;
+
+  @ApiProperty({
+    example: '123456',
+    description: 'The verification code received via email',
+  })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(64)
+  token: string;
+
+  @ApiPropertyOptional({
+    description:
+      'The password chosen at registration. Without it the account keeps no password and signs in by email.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  password?: string;
+}
+
+export class VerifyEmailV2ResponseDto extends LoginResponseDto {
+  @ApiProperty({ example: 'Email verified successfully' })
+  message: string;
 }
 
 export class RefreshTokenDto {

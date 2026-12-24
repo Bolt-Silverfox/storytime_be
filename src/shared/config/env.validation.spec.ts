@@ -164,3 +164,36 @@ describe('SWAGGER_ENABLED', () => {
     logged.mockRestore();
   });
 });
+
+describe('REGISTER_V2_ENABLED', () => {
+  it.each([undefined, '', '  '])('defaults to off for %p', (value) => {
+    expect(
+      validateEnv({ ...base, REGISTER_V2_ENABLED: value }).REGISTER_V2_ENABLED,
+    ).toBe(false);
+  });
+
+  it('accepts true and false in any case as booleans', () => {
+    expect(
+      validateEnv({ ...base, REGISTER_V2_ENABLED: ' TRUE ' })
+        .REGISTER_V2_ENABLED,
+    ).toBe(true);
+    expect(
+      validateEnv({ ...base, REGISTER_V2_ENABLED: 'false' })
+        .REGISTER_V2_ENABLED,
+    ).toBe(false);
+  });
+
+  it.each(['1', 'yes', 'on'])('refuses to boot on %p', (value) => {
+    const logged = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation(() => undefined);
+
+    expect(() => validateEnv({ ...base, REGISTER_V2_ENABLED: value })).toThrow(
+      'Invalid environment variables',
+    );
+    expect(String(logged.mock.calls[0][1])).toContain(
+      'REGISTER_V2_ENABLED must be',
+    );
+    logged.mockRestore();
+  });
+});

@@ -58,6 +58,16 @@ export interface VerifiedEmailLink {
 
 export type ProviderLinkAuthority = VerifiedEmailLink | { sessionId: string };
 
+export type AccountClaim = 'claimed' | 'already-verified' | 'email-moved';
+
+export interface RegistrationVerification {
+  userId: string;
+  email: string;
+  tokenId: string;
+  replacementPasswordHash: string;
+  provenPasswordHash: string | null;
+}
+
 export interface IAuthRepository {
   // User operations
   findUserByEmail(email: string): Promise<User | null>;
@@ -84,6 +94,7 @@ export interface IAuthRepository {
     googleId?: string | null;
     appleId?: string | null;
     isEmailVerified?: boolean;
+    verifyFirstRegisteredAt?: Date;
     profile?: { create: { country: string } };
   }): Promise<UserWithProfileAndAvatar>;
   updateUser(
@@ -127,6 +138,17 @@ export interface IAuthRepository {
     appleId: string,
     authority: ProviderLinkAuthority,
   ): Promise<{ count: number }>;
+  claimUnverifiedAccount(
+    userId: string,
+    verifiedEmail: string,
+    replacementPasswordHash: string,
+  ): Promise<AccountClaim>;
+  reserveTokenAttempt(
+    tokenId: string,
+    now: Date,
+    maxAttempts: number,
+  ): Promise<boolean>;
+  verifyRegistration(input: RegistrationVerification): Promise<boolean>;
 
   // Session operations
   createSession(data: {
@@ -137,6 +159,10 @@ export interface IAuthRepository {
   createSessionIfPasswordUnchanged(
     data: { userId: string; token: string; expiresAt: Date },
     passwordHash: string,
+  ): Promise<Session | null>;
+  createSessionForVerifiedEmail(
+    data: { userId: string; token: string; expiresAt: Date },
+    verifiedEmail: string,
   ): Promise<Session | null>;
   /**
    * Stamp User.lastLoginAt = now for an active (not suspended / deleted) user.
