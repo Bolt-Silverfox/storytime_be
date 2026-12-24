@@ -274,15 +274,6 @@ export interface IStoryRepository {
 
   // ==================== Daily Challenge Assignment Operations ====================
 
-  createDailyChallengeAssignment(
-    kidId: string,
-    challengeId: string,
-  ): Promise<DailyChallengeAssignment>;
-
-  createManyDailyChallengeAssignments(
-    data: { kidId: string; challengeId: string }[],
-  ): Promise<{ count: number }>;
-
   updateDailyChallengeAssignment(
     id: string,
     data: Partial<{ completed: boolean; completedAt: Date }>,

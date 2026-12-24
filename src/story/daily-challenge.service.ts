@@ -81,8 +81,8 @@ export class DailyChallengeService {
       throw new NotFoundException('Daily challenge not found');
     }
 
-    const assignment =
-      await this.storyRepository.createDailyChallengeAssignment(
+    const { assignment } =
+      await this.storyRepository.findOrCreateDailyChallengeAssignment(
         dto.kidId,
         dto.challengeId,
       );
@@ -138,6 +138,7 @@ export class DailyChallengeService {
     ]);
 
     let totalAssigned = 0;
+    let failed = 0;
 
     for (const kid of kids) {
       try {
@@ -147,6 +148,7 @@ export class DailyChallengeService {
           totalAssigned++;
         }
       } catch (error) {
+        failed++;
         this.logger.error(
           `Daily challenge assignment failed for kid ${kid.id.substring(0, 8)}: ${
             (error as Error).message
@@ -156,16 +158,22 @@ export class DailyChallengeService {
     }
 
     this.logger.log(
-      `Daily challenge assignment complete. Total assignments: ${totalAssigned}`,
+      `Daily challenge assignment complete. Total assignments: ${totalAssigned}, failed: ${failed}`,
     );
+    return { assigned: totalAssigned, failed };
   }
 
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT, {
     name: DAILY_CHALLENGE_JOB,
   })
   async handleDailyChallengeAssignment() {
-    await runExclusive(this.redis, this.logger, DAILY_CHALLENGE_JOB, () =>
-      this.assignDailyChallengeToAllKids(),
+    await runExclusive(
+      this.redis,
+      this.logger,
+      DAILY_CHALLENGE_JOB,
+      async () => {
+        await this.assignDailyChallengeToAllKids();
+      },
     );
   }
 

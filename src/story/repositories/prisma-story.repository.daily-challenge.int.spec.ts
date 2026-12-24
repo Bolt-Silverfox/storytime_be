@@ -20,6 +20,9 @@ describe('PrismaStoryRepository daily challenge find-or-create (integration)', (
   });
 
   beforeEach(async () => {
+    userId = '';
+    kidId = '';
+    storyId = '';
     const user = await prisma.user.create({
       data: { email: `dc-int-${randomUUID()}@example.com`, passwordHash: 'x' },
     });
@@ -44,10 +47,14 @@ describe('PrismaStoryRepository daily challenge find-or-create (integration)', (
   });
 
   afterEach(async () => {
-    await prisma.dailyChallengeAssignment.deleteMany({ where: { kidId } });
-    await prisma.dailyChallenge.deleteMany({ where: { storyId } });
-    await prisma.story.deleteMany({ where: { id: storyId } });
-    await prisma.user.deleteMany({ where: { id: userId } });
+    if (kidId) {
+      await prisma.dailyChallengeAssignment.deleteMany({ where: { kidId } });
+    }
+    if (storyId) {
+      await prisma.dailyChallenge.deleteMany({ where: { storyId } });
+      await prisma.story.deleteMany({ where: { id: storyId } });
+    }
+    if (userId) await prisma.user.deleteMany({ where: { id: userId } });
   });
 
   afterAll(() => prisma.$disconnect());

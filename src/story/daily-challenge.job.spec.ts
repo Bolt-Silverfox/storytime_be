@@ -52,7 +52,7 @@ describe('daily challenge assignment job', () => {
   describe('cluster lock', () => {
     const setup = (set: jest.Mock) => {
       const repo = makeRepo();
-      const redis = { set };
+      const redis = { status: 'ready', set };
       const service = new DailyChallengeService(repo as never, redis as never);
       return { repo, redis, service };
     };
@@ -108,12 +108,13 @@ describe('daily challenge assignment job', () => {
         .mockImplementation(() => undefined);
       const service = new DailyChallengeService(
         repo as never,
-        { set: jest.fn().mockResolvedValue('OK') } as never,
+        { status: 'ready', set: jest.fn().mockResolvedValue('OK') } as never,
       );
 
-      await expect(service.assignDailyChallengeToAllKids()).resolves.toBe(
-        undefined,
-      );
+      await expect(service.assignDailyChallengeToAllKids()).resolves.toEqual({
+        assigned: 1,
+        failed: 1,
+      });
 
       expect(repo.findOrCreateDailyChallengeAssignment).toHaveBeenCalledWith(
         'k2',
@@ -124,6 +125,43 @@ describe('daily challenge assignment job', () => {
         expect.stringContaining('name-k1'),
       );
       error.mockRestore();
+    });
+  });
+
+  describe('admin assign', () => {
+    it('goes through the locked find-or-create and returns the existing row', async () => {
+      const existing = {
+        id: 'a-existing',
+        kidId: 'k1',
+        challengeId: 'c1',
+        completed: false,
+        completedAt: null,
+        assignedAt: new Date('2026-12-24T00:00:00Z'),
+      };
+      const repo = {
+        findKidById: jest.fn().mockResolvedValue(kid('k1')),
+        findDailyChallengeById: jest
+          .fn()
+          .mockResolvedValue({ id: 'c1', storyId: 's1' }),
+        findStoryById: jest
+          .fn()
+          .mockResolvedValue({ id: 's1', isPublished: true }),
+        findOrCreateDailyChallengeAssignment: jest
+          .fn()
+          .mockResolvedValue({ assignment: existing, created: false }),
+      };
+      const service = new DailyChallengeService(repo as never, {} as never);
+
+      const result = await service.assignDailyChallenge({
+        kidId: 'k1',
+        challengeId: 'c1',
+      });
+
+      expect(repo.findOrCreateDailyChallengeAssignment).toHaveBeenCalledWith(
+        'k1',
+        'c1',
+      );
+      expect(result.id).toBe('a-existing');
     });
   });
 });

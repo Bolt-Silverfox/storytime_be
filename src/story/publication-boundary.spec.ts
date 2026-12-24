@@ -63,13 +63,16 @@ describe('publication boundary on daily challenge, restriction and recommendatio
           .fn()
           .mockResolvedValue({ id: 'c1', storyId: 's1' }),
         findStoryById: jest.fn().mockResolvedValue(found),
-        createDailyChallengeAssignment: jest.fn().mockResolvedValue({
-          id: 'a1',
-          kidId: 'k1',
-          challengeId: 'c1',
-          completed: false,
-          completedAt: null,
-          assignedAt: new Date('2026-12-20'),
+        findOrCreateDailyChallengeAssignment: jest.fn().mockResolvedValue({
+          assignment: {
+            id: 'a1',
+            kidId: 'k1',
+            challengeId: 'c1',
+            completed: false,
+            completedAt: null,
+            assignedAt: new Date('2026-12-20'),
+          },
+          created: true,
         }),
       };
       return {
@@ -96,7 +99,9 @@ describe('publication boundary on daily challenge, restriction and recommendatio
         await expect(service.assignDailyChallenge(dto)).rejects.toThrow(
           new NotFoundException('Daily challenge not found'),
         );
-        expect(repo.createDailyChallengeAssignment).not.toHaveBeenCalled();
+        expect(
+          repo.findOrCreateDailyChallengeAssignment,
+        ).not.toHaveBeenCalled();
       },
     );
   });
