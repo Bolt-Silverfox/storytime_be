@@ -30,6 +30,7 @@ import {
   DailyChallengeWithStory,
   DailyChallengeAssignmentWithChallenge,
   DailyChallengeCandidate,
+  DailyChallengeWithStoryVisibility,
   StoryProgressWithStory,
   UserStoryProgressWithStory,
   DownloadedStoryWithStory,
@@ -515,13 +516,28 @@ export class PrismaStoryRepository implements IStoryRepository {
 
   async findActiveDailyChallengeForDay(
     day: Date,
-  ): Promise<DailyChallenge | null> {
+  ): Promise<DailyChallengeWithStoryVisibility | null> {
     return this.prisma.dailyChallenge.findFirst({
       where: {
         challengeDate: { gte: day, lt: new Date(day.getTime() + DAY_MS) },
         isDeleted: false,
       },
+      include: { story: { select: { isPublished: true, isDeleted: true } } },
     });
+  }
+
+  async retireDailyChallenge(challengeId: string): Promise<void> {
+    const deletedAt = new Date();
+    await this.prisma.$transaction([
+      this.prisma.dailyChallenge.update({
+        where: { id: challengeId },
+        data: { isDeleted: true, deletedAt },
+      }),
+      this.prisma.dailyChallengeAssignment.updateMany({
+        where: { challengeId, isDeleted: false },
+        data: { isDeleted: true, deletedAt },
+      }),
+    ]);
   }
 
   async findDailyChallengeCandidates(): Promise<DailyChallengeCandidate[]> {
@@ -624,7 +640,7 @@ export class PrismaStoryRepository implements IStoryRepository {
     data: Partial<{ completed: boolean; completedAt: Date }>,
   ): Promise<DailyChallengeAssignment> {
     return this.prisma.dailyChallengeAssignment.update({
-      where: { id },
+      where: { id, isDeleted: false },
       data,
     });
   }
@@ -632,8 +648,8 @@ export class PrismaStoryRepository implements IStoryRepository {
   async findDailyChallengeAssignmentById(
     id: string,
   ): Promise<DailyChallengeAssignment | null> {
-    return this.prisma.dailyChallengeAssignment.findUnique({
-      where: { id },
+    return this.prisma.dailyChallengeAssignment.findFirst({
+      where: { id, isDeleted: false },
     });
   }
 

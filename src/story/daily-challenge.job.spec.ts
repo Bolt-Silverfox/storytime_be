@@ -35,6 +35,7 @@ const makeRepo = () => ({
   findActiveDailyChallengeForDay: jest.fn().mockResolvedValue(null),
   findDailyChallengeCandidates: jest.fn().mockResolvedValue([story('s1')]),
   findDailyChallengeStoryLastUse: jest.fn().mockResolvedValue([]),
+  retireDailyChallenge: jest.fn().mockResolvedValue(undefined),
   findOrCreateDailyChallengeForDay: jest
     .fn()
     .mockImplementation((day: Date, data: { storyId: string }) =>
@@ -154,12 +155,12 @@ describe('daily challenge job', () => {
       );
     });
 
-    it('prefers the story covering the widest age range', async () => {
+    it('prefers the widest age range within the youngest band', async () => {
       const repo = makeRepo();
       repo.findDailyChallengeCandidates.mockResolvedValue([
         story('narrow', 4, 6),
-        story('wide', 1, 12),
         story('mid', 1, 6),
+        story('wide', 1, 12),
       ]);
       const { service } = build(repo);
       await service.assignDailyChallengeToAllKids();
@@ -224,6 +225,7 @@ describe('daily challenge job', () => {
       repo.findActiveDailyChallengeForDay.mockResolvedValue({
         id: 'existing',
         storyId: 's9',
+        story: { isPublished: true, isDeleted: false },
       });
       const { service } = build(repo);
       await service.assignDailyChallengeToAllKids();
@@ -235,6 +237,60 @@ describe('daily challenge job', () => {
         'existing',
       );
     });
+    describe('with the real three-band catalogue (pending product confirmation, D142)', () => {
+      const catalogue = [
+        story('toddler', 1, 3),
+        story('middle', 4, 6),
+        story('older', 7, 9),
+      ];
+
+      it('picks the youngest band', async () => {
+        jest.spyOn(Math, 'random').mockReturnValue(0.99);
+        const repo = makeRepo();
+        repo.findDailyChallengeCandidates.mockResolvedValue(catalogue);
+        const { service } = build(repo);
+        await service.assignDailyChallengeToAllKids();
+        expect(chosenStoryId(repo)).toBe('toddler');
+      });
+
+      it('moves to the next band only when the younger one is inside the no-repeat window', async () => {
+        jest.spyOn(Math, 'random').mockReturnValue(0.99);
+        const repo = makeRepo();
+        repo.findDailyChallengeCandidates.mockResolvedValue(catalogue);
+        repo.findDailyChallengeStoryLastUse.mockResolvedValue([
+          { storyId: 'toddler', lastUsedAt: daysAgo(1) },
+        ]);
+        const { service } = build(repo);
+        await service.assignDailyChallengeToAllKids();
+        expect(chosenStoryId(repo)).toBe('middle');
+      });
+    });
+
+    it.each([
+      ['unpublished', { isPublished: false, isDeleted: false }],
+      ['deleted', { isPublished: true, isDeleted: true }],
+    ])(
+      "replaces today's challenge when its story is %s",
+      async (_label, visibility) => {
+        const repo = makeRepo();
+        repo.findActiveDailyChallengeForDay.mockResolvedValue({
+          id: 'stale',
+          storyId: 'gone',
+          story: visibility,
+        });
+        const { service } = build(repo);
+
+        await service.assignDailyChallengeToAllKids();
+
+        expect(repo.retireDailyChallenge).toHaveBeenCalledWith('stale');
+        expect(repo.findOrCreateDailyChallengeForDay).toHaveBeenCalledTimes(1);
+        expect(chosenStoryId(repo)).toBe('s1');
+        expect(repo.findOrCreateDailyChallengeAssignment.mock.calls).toEqual([
+          ['k1', 'c-s1'],
+          ['k2', 'c-s1'],
+        ]);
+      },
+    );
   });
 
   describe('assigning kids', () => {

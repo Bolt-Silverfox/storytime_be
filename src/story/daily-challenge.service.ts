@@ -34,9 +34,11 @@ const startOfUtcDay = (date: Date) =>
 
 const ageSpan = (story: DailyChallengeCandidate) => story.ageMax - story.ageMin;
 
-const widest = (stories: DailyChallengeCandidate[]) => {
-  const span = Math.max(...stories.map(ageSpan));
-  return stories.filter((story) => ageSpan(story) === span);
+const youngestThenWidest = (stories: DailyChallengeCandidate[]) => {
+  const youngest = Math.min(...stories.map((story) => story.ageMin));
+  const band = stories.filter((story) => story.ageMin === youngest);
+  const span = Math.max(...band.map(ageSpan));
+  return band.filter((story) => ageSpan(story) === span);
 };
 
 const pickStory = (
@@ -51,7 +53,7 @@ const pickStory = (
   const windowStart = day.getTime() - DAILY_CHALLENGE_NO_REPEAT_DAYS * DAY_MS;
   const fresh = candidates.filter((story) => usedAt(story) <= windowStart);
   const oldestUse = Math.min(...candidates.map(usedAt));
-  const pool = widest(
+  const pool = youngestThenWidest(
     fresh.length > 0
       ? fresh
       : candidates.filter((story) => usedAt(story) === oldestUse),
@@ -179,7 +181,7 @@ export class DailyChallengeService {
   async assignDailyChallengeToAllKids() {
     const today = startOfUtcDay(new Date());
     const challenge =
-      (await this.storyRepository.findActiveDailyChallengeForDay(today)) ??
+      (await this.findVisibleChallengeForDay(today)) ??
       (await this.createChallengeForDay(today));
     if (!challenge) return;
 
@@ -221,6 +223,22 @@ export class DailyChallengeService {
     await runExclusive(this.redis, this.logger, DAILY_CHALLENGE_JOB, () =>
       this.assignDailyChallengeToAllKids(),
     );
+  }
+
+  private async findVisibleChallengeForDay(
+    day: Date,
+  ): Promise<DailyChallenge | null> {
+    const existing =
+      await this.storyRepository.findActiveDailyChallengeForDay(day);
+    if (!existing) return null;
+    if (existing.story.isPublished && !existing.story.isDeleted) {
+      return existing;
+    }
+    this.logger.warn(
+      `Retiring daily challenge ${existing.id}: story ${existing.storyId} is no longer published`,
+    );
+    await this.storyRepository.retireDailyChallenge(existing.id);
+    return null;
   }
 
   private async createChallengeForDay(

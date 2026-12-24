@@ -53,6 +53,10 @@ export type DailyChallengeWithStory = DailyChallenge & {
   story: Story;
 };
 
+export type DailyChallengeWithStoryVisibility = DailyChallenge & {
+  story: Pick<Story, 'isPublished' | 'isDeleted'>;
+};
+
 export type DailyChallengeCandidate = Pick<
   Story,
   'id' | 'title' | 'description' | 'ageMin' | 'ageMax'
@@ -266,7 +270,11 @@ export interface IStoryRepository {
 
   findDailyChallengeById(id: string): Promise<DailyChallenge | null>;
 
-  findActiveDailyChallengeForDay(day: Date): Promise<DailyChallenge | null>;
+  findActiveDailyChallengeForDay(
+    day: Date,
+  ): Promise<DailyChallengeWithStoryVisibility | null>;
+
+  retireDailyChallenge(challengeId: string): Promise<void>;
 
   findDailyChallengeCandidates(): Promise<DailyChallengeCandidate[]>;
 

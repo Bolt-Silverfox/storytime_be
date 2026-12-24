@@ -6,6 +6,8 @@ import {
   untilBlockedByOrSettled,
 } from '@/shared/testing/lock-observer';
 import { PrismaStoryRepository } from './prisma-story.repository';
+import { PrismaDailyChallengeAssignmentRepository as AchievementAssignments } from '@/achievement-progress/repositories/prisma-daily-challenge-assignment.repository';
+import { PrismaDailyChallengeAssignmentRepository as ReportAssignments } from '@/reports/repositories/prisma-daily-challenge-assignment.repository';
 
 const RUNS = 5;
 const describeDb = process.env.DATABASE_URL ? describe : describe.skip;
@@ -208,5 +210,102 @@ describeDb('PrismaStoryRepository daily challenge (integration)', () => {
     expect(ids).toContain(published);
     expect(ids).not.toContain(draft);
     expect(ids).not.toContain(deleted);
+  });
+
+  it("reports today's challenge story visibility", async () => {
+    const draft = await createStory({ isPublished: false });
+    await repo.findOrCreateDailyChallengeForDay(day, content(draft));
+
+    const found = await repo.findActiveDailyChallengeForDay(day);
+
+    expect(found?.story).toEqual({ isPublished: false, isDeleted: false });
+  });
+
+  it('retiring a challenge soft-deletes it and its assignments so the day can be re-picked', async () => {
+    const stale = await repo.findOrCreateDailyChallengeForDay(
+      day,
+      content(await createStory({ isPublished: false })),
+    );
+    await repo.findOrCreateDailyChallengeAssignment(kidId, stale.id);
+
+    await repo.retireDailyChallenge(stale.id);
+    const replacement = await repo.findOrCreateDailyChallengeForDay(
+      day,
+      content(await createStory()),
+    );
+
+    expect(replacement.id).not.toBe(stale.id);
+    expect(await activeOnDay()).toBe(1);
+    expect(
+      await prisma.dailyChallengeAssignment.count({
+        where: { challengeId: stale.id, isDeleted: false },
+      }),
+    ).toBe(0);
+  });
+
+  describe('soft-deleted assignments are invisible to completion and counts', () => {
+    let deletedId: string;
+    const completedAt = new Date();
+
+    beforeEach(async () => {
+      const challenge = await repo.findOrCreateDailyChallengeForDay(
+        day,
+        content(await createStory()),
+      );
+      deletedId = (
+        await prisma.dailyChallengeAssignment.create({
+          data: {
+            kidId,
+            challengeId: challenge.id,
+            completed: true,
+            completedAt,
+            isDeleted: true,
+          },
+        })
+      ).id;
+    });
+
+    it('cannot be fetched or completed by id', async () => {
+      expect(await repo.findDailyChallengeAssignmentById(deletedId)).toBeNull();
+      await expect(
+        repo.updateDailyChallengeAssignment(deletedId, { completed: false }),
+      ).rejects.toThrow();
+      expect(
+        (
+          await prisma.dailyChallengeAssignment.findUnique({
+            where: { id: deletedId },
+          })
+        )?.completed,
+      ).toBe(true);
+    });
+
+    it('is not counted for achievements or reports', async () => {
+      const achievements = new AchievementAssignments(prisma);
+      const reports = new ReportAssignments(prisma);
+      const hourAgo = new Date(completedAt.getTime() - 3_600_000);
+      const hourAhead = new Date(completedAt.getTime() + 3_600_000);
+
+      expect(await achievements.countCompletedForKids([kidId])).toBe(0);
+      expect(
+        await reports.countCompletedInRange(kidId, hourAgo, hourAhead),
+      ).toBe(0);
+      expect(await reports.countCompletedSince(kidId, hourAgo)).toBe(0);
+    });
+
+    it('is neither found nor re-completed by the badge engine path', async () => {
+      const achievements = new AchievementAssignments(prisma);
+      const challengeId = (
+        await prisma.dailyChallengeAssignment.findUniqueOrThrow({
+          where: { id: deletedId },
+        })
+      ).challengeId;
+
+      expect(
+        await achievements.findFirstByKidAndChallenge(kidId, challengeId),
+      ).toBeNull();
+      expect(await achievements.markCompleted(kidId, challengeId)).toEqual({
+        count: 0,
+      });
+    });
   });
 });
