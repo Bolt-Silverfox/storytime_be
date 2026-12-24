@@ -50,7 +50,11 @@ describeDb('daily challenge one-per-day migration (real Postgres)', () => {
       .filter((l) => l.startsWith('-- ROLLBACK: '))
       .map((l) => l.slice('-- ROLLBACK: '.length))
       .join('\n');
-    for (const stmt of statements(qualify(`${body}\n`))) {
+    const indexed = body.replace(
+      /DROP INDEX IF EXISTS "/g,
+      `DROP INDEX IF EXISTS "${schema}"."`,
+    );
+    for (const stmt of statements(qualify(`${indexed}\n`))) {
       await prisma.$executeRawUnsafe(stmt);
     }
   };
@@ -220,7 +224,7 @@ describeDb('daily challenge one-per-day migration (real Postgres)', () => {
         `INSERT INTO ${q('daily_challenges')} ("id","storyId","challengeDate","wordOfTheDay","meaning")
          VALUES ('c6','s-pub2','2026-12-02 15:30:00','w','m')`,
       ),
-    ).rejects.toThrow(/unique/i);
+    ).rejects.toThrow(/23505/);
     await expect(
       prisma.$executeRawUnsafe(
         `INSERT INTO ${q('daily_challenges')} ("id","storyId","challengeDate","wordOfTheDay","meaning","isDeleted")
