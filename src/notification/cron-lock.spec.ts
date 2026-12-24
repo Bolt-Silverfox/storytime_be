@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events';
-import { createServer, Server } from 'net';
+import { createServer, Server, Socket } from 'net';
 import { ConfigService } from '@nestjs/config';
 import { Logger } from '@nestjs/common';
 import Redis from 'ioredis';
@@ -30,17 +30,24 @@ describe('runExclusive on the notification Redis client', () => {
   let silentServer: Server;
   let port: number;
   let client: Redis;
+  const sockets = new Set<Socket>();
 
   beforeAll(async () => {
     jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
-    silentServer = createServer(() => undefined);
+    silentServer = createServer((socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
     await new Promise<void>((resolve) =>
       silentServer.listen(0, '127.0.0.1', resolve),
     );
     port = (silentServer.address() as { port: number }).port;
   });
 
-  afterEach(() => client?.disconnect());
+  afterEach(() => {
+    client?.disconnect();
+    for (const socket of sockets) socket.destroy();
+  });
 
   afterAll(async () => {
     await new Promise((resolve) => silentServer.close(resolve));
