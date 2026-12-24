@@ -6,12 +6,7 @@ const MIGRATION = join(
   __dirname,
   '../prisma/migrations/20261224000001_daily_challenge_one_per_day/migration.sql',
 );
-const TABLES = [
-  'daily_challenge_dedup_backup',
-  'daily_challenge_assignments',
-  'daily_challenges',
-  'stories',
-];
+const INDEX = 'daily_challenges_one_active_per_day_key';
 
 const describeDb = process.env.DATABASE_URL ? describe : describe.skip;
 
@@ -19,74 +14,77 @@ describeDb('daily challenge one-per-day migration (real Postgres)', () => {
   const prisma = new PrismaClient();
   const schema = `mig_dc_${Date.now()}`;
   const q = (table: string) => `"${schema}"."${table}"`;
+  const source = readFileSync(MIGRATION, 'utf8');
 
   const qualify = (sql: string) =>
-    TABLES.reduce(
+    ['daily_challenge_assignments', 'daily_challenges', 'stories'].reduce(
       (out, table) => out.replace(new RegExp(`"${table}"`, 'g'), q(table)),
       sql,
     );
 
-  const statements = (sql: string) =>
-    sql
-      .split(/;\s*\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-  const source = readFileSync(MIGRATION, 'utf8');
-
-  const migrate = async () => {
-    const body = source
-      .split('\n')
-      .filter((l) => !l.trim().startsWith('--'))
-      .join('\n');
-    for (const stmt of statements(qualify(body))) {
-      await prisma.$executeRawUnsafe(stmt);
-    }
-  };
+  const migrate = () =>
+    prisma.$executeRawUnsafe(
+      qualify(
+        source
+          .split('\n')
+          .filter((l) => !l.trim().startsWith('--'))
+          .join('\n'),
+      ),
+    );
 
   const rollback = async () => {
-    const body = source
+    const statements = source
       .split('\n')
-      .filter((l) => l.startsWith('-- ROLLBACK: '))
-      .map((l) => l.slice('-- ROLLBACK: '.length))
-      .join('\n');
-    const indexed = body.replace(
-      /DROP INDEX IF EXISTS "/g,
-      `DROP INDEX IF EXISTS "${schema}"."`,
-    );
-    for (const stmt of statements(qualify(`${indexed}\n`))) {
-      await prisma.$executeRawUnsafe(stmt);
-    }
+      .filter((l) => l.startsWith('-- ROLLBACK SQL: '))
+      .map((l) =>
+        l
+          .slice('-- ROLLBACK SQL: '.length)
+          .replace(`"${INDEX}"`, `"${schema}"."${INDEX}"`),
+      );
+    for (const stmt of statements) await prisma.$executeRawUnsafe(stmt);
   };
 
-  type Assignment = {
-    id: string;
-    kidId: string;
-    challengeId: string;
-    completed: boolean;
-    isDeleted: boolean;
-  };
-  const assignments = () =>
-    prisma.$queryRawUnsafe<Assignment[]>(
-      `SELECT "id","kidId","challengeId","completed","isDeleted"
-       FROM ${q('daily_challenge_assignments')} ORDER BY "id"`,
-    );
-  const challenges = () =>
-    prisma.$queryRawUnsafe<{ id: string; isDeleted: boolean }[]>(
-      `SELECT "id","isDeleted" FROM ${q('daily_challenges')} ORDER BY "id"`,
+  let today: string;
+  let yesterday: string;
+  let tomorrow: string;
+
+  const challenge = (id: string, storyId: string, at: string) =>
+    prisma.$executeRawUnsafe(
+      `INSERT INTO ${q('daily_challenges')} ("id","storyId","challengeDate","wordOfTheDay","meaning")
+       VALUES ('${id}','${storyId}','${at}','w-${storyId}','m')`,
     );
 
-  const day1 = '2026-12-01 00:00:00';
-  const day2 = '2026-12-02 00:00:00';
+  type Row = Record<string, unknown>;
+  const snapshot = async () => [
+    await prisma.$queryRawUnsafe<Row[]>(
+      `SELECT "id","storyId","challengeDate","isDeleted" FROM ${q('daily_challenges')} ORDER BY "id"`,
+    ),
+    await prisma.$queryRawUnsafe<Row[]>(
+      `SELECT "id","kidId","challengeId","completed","isDeleted" FROM ${q('daily_challenge_assignments')} ORDER BY "id"`,
+    ),
+  ];
+
+  const indexExists = async () =>
+    (
+      await prisma.$queryRawUnsafe<{ n: bigint }[]>(
+        `SELECT count(*) AS n FROM pg_indexes WHERE schemaname = '${schema}' AND indexname = '${INDEX}'`,
+      )
+    )[0].n === 1n;
+
+  beforeAll(async () => {
+    const [row] = await prisma.$queryRawUnsafe<
+      { today: string; yesterday: string; tomorrow: string }[]
+    >(
+      `SELECT to_char(d, 'YYYY-MM-DD') AS today,
+              to_char(d - 1, 'YYYY-MM-DD') AS yesterday,
+              to_char(d + 1, 'YYYY-MM-DD') AS tomorrow
+       FROM (SELECT (now() AT TIME ZONE 'UTC')::date AS d) AS t`,
+    );
+    ({ today, yesterday, tomorrow } = row);
+  });
 
   beforeEach(async () => {
     await prisma.$executeRawUnsafe(`CREATE SCHEMA "${schema}"`);
-    await prisma.$executeRawUnsafe(
-      `CREATE TABLE ${q('stories')} (
-         "id" TEXT PRIMARY KEY,
-         "isPublished" BOOLEAN NOT NULL DEFAULT true,
-         "isDeleted" BOOLEAN NOT NULL DEFAULT false)`,
-    );
     await prisma.$executeRawUnsafe(
       `CREATE TABLE ${q('daily_challenges')} (
          "id" TEXT PRIMARY KEY, "storyId" TEXT NOT NULL,
@@ -101,30 +99,17 @@ describeDb('daily challenge one-per-day migration (real Postgres)', () => {
          "assignedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
          "isDeleted" BOOLEAN NOT NULL DEFAULT false, "deletedAt" TIMESTAMP(3))`,
     );
-    await prisma.$executeRawUnsafe(
-      `INSERT INTO ${q('stories')} ("id","isPublished") VALUES
-         ('s-pub', true), ('s-pub2', true), ('s-draft', false)`,
-    );
-    await prisma.$executeRawUnsafe(
-      `INSERT INTO ${q('daily_challenges')}
-         ("id","storyId","challengeDate","wordOfTheDay","meaning","isDeleted") VALUES
-         ('c1','s-pub','${day1}','w','m',false),
-         ('c2','s-pub2','${day1}','w','m',false),
-         ('c3','s-draft','${day1}','w','m',false),
-         ('c4','s-pub','${day2}','w','m',false),
-         ('c5','s-pub2','${day1}','w','m',true)`,
-    );
+    await challenge('past-1', 's-owl', `${yesterday} 00:00:00`);
+    await challenge('past-2', 's-fox', `${yesterday} 00:00:00`);
+    await challenge('today-1', 's-owl', `${today} 00:00:00`);
+    await challenge('today-2', 's-fox', `${today} 00:00:00`);
     await prisma.$executeRawUnsafe(
       `INSERT INTO ${q('daily_challenge_assignments')}
-         ("id","kidId","challengeId","completed","completedAt","assignedAt") VALUES
-         ('a1','kidA','c1',false,NULL,'2026-12-01 00:00:01'),
-         ('a2','kidA','c2',true,'2026-12-01 09:00:00','2026-12-01 00:00:02'),
-         ('a3','kidB','c2',false,NULL,'2026-12-01 00:00:01'),
-         ('a4','kidC','c3',false,NULL,'2026-12-01 00:00:01'),
-         ('a5','kidD','c1',false,NULL,'2026-12-01 00:00:01'),
-         ('a6','kidD','c1',false,NULL,'2026-12-01 00:00:02'),
-         ('a7','kidA','c4',false,NULL,'2026-12-02 00:00:01'),
-         ('a8','kidE','c5',false,NULL,'2026-12-01 00:00:01')`,
+         ("id","kidId","challengeId","completed","completedAt") VALUES
+         ('a-past-1','kidA','past-1',false,NULL),
+         ('a-past-2','kidB','past-2',true,'${yesterday} 09:00:00'),
+         ('a-today-1','kidA','today-1',false,NULL),
+         ('a-today-2','kidB','today-2',true,'${today} 08:00:00')`,
     );
   });
 
@@ -134,109 +119,75 @@ describeDb('daily challenge one-per-day migration (real Postgres)', () => {
 
   afterAll(() => prisma.$disconnect());
 
-  it('keeps one active challenge per day, preferring a published story with the most assignments', async () => {
+  it('leaves past and current days exactly as they were', async () => {
+    const before = await snapshot();
     await migrate();
-
-    expect(await challenges()).toEqual([
-      { id: 'c1', isDeleted: false },
-      { id: 'c2', isDeleted: true },
-      { id: 'c3', isDeleted: true },
-      { id: 'c4', isDeleted: false },
-      { id: 'c5', isDeleted: true },
-    ]);
+    expect(await snapshot()).toEqual(before);
   });
 
-  it('keeps exactly one assignment per kid and day, prefers the completed one, and deletes none', async () => {
+  it('keeps a past completed assignment on the story it was completed on', async () => {
     await migrate();
-
-    expect(await assignments()).toEqual([
-      {
-        id: 'a1',
-        kidId: 'kidA',
-        challengeId: 'c1',
-        completed: false,
-        isDeleted: true,
-      },
-      {
-        id: 'a2',
-        kidId: 'kidA',
-        challengeId: 'c1',
-        completed: true,
-        isDeleted: false,
-      },
-      {
-        id: 'a3',
-        kidId: 'kidB',
-        challengeId: 'c1',
-        completed: false,
-        isDeleted: false,
-      },
-      {
-        id: 'a4',
-        kidId: 'kidC',
-        challengeId: 'c1',
-        completed: false,
-        isDeleted: false,
-      },
-      {
-        id: 'a5',
-        kidId: 'kidD',
-        challengeId: 'c1',
-        completed: false,
-        isDeleted: false,
-      },
-      {
-        id: 'a6',
-        kidId: 'kidD',
-        challengeId: 'c1',
-        completed: false,
-        isDeleted: true,
-      },
-      {
-        id: 'a7',
-        kidId: 'kidA',
-        challengeId: 'c4',
-        completed: false,
-        isDeleted: false,
-      },
-      {
-        id: 'a8',
-        kidId: 'kidE',
-        challengeId: 'c5',
-        completed: false,
-        isDeleted: false,
-      },
-    ]);
+    const [row] = await prisma.$queryRawUnsafe<
+      { storyId: string; completed: boolean; isDeleted: boolean }[]
+    >(
+      `SELECT c."storyId", a."completed", a."isDeleted"
+       FROM ${q('daily_challenge_assignments')} a
+       JOIN ${q('daily_challenges')} c ON c."id" = a."challengeId"
+       WHERE a."id" = 'a-past-2'`,
+    );
+    expect(row).toEqual({
+      storyId: 's-fox',
+      completed: true,
+      isDeleted: false,
+    });
   });
 
-  it('is idempotent', async () => {
-    await migrate();
-    const once = [await challenges(), await assignments()];
-    await migrate();
-    expect([await challenges(), await assignments()]).toEqual(once);
-  });
-
-  it('rejects a second active challenge on the same day but allows a deleted one', async () => {
+  it('allows one active challenge per UTC day from tomorrow on, at any time of day', async () => {
     await migrate();
 
     await expect(
-      prisma.$executeRawUnsafe(
-        `INSERT INTO ${q('daily_challenges')} ("id","storyId","challengeDate","wordOfTheDay","meaning")
-         VALUES ('c6','s-pub2','2026-12-02 15:30:00','w','m')`,
-      ),
+      challenge('tomorrow-1', 's-owl', `${tomorrow} 00:00:00`),
+    ).resolves.toBe(1);
+    await expect(
+      challenge('tomorrow-2', 's-fox', `${tomorrow} 15:30:00`),
     ).rejects.toThrow(/23505/);
     await expect(
       prisma.$executeRawUnsafe(
         `INSERT INTO ${q('daily_challenges')} ("id","storyId","challengeDate","wordOfTheDay","meaning","isDeleted")
-         VALUES ('c7','s-pub2','2026-12-02 15:30:00','w','m',true)`,
+         VALUES ('tomorrow-3','s-fox','${tomorrow} 15:30:00','w','m',true)`,
       ),
     ).resolves.toBe(1);
   });
 
-  it('documented rollback restores every challenge and assignment', async () => {
-    const before = [await challenges(), await assignments()];
+  it('stops without an index when a future day already has two active challenges', async () => {
+    await challenge('tomorrow-1', 's-owl', `${tomorrow} 00:00:00`);
+    await challenge('tomorrow-2', 's-fox', `${tomorrow} 15:30:00`);
+    const before = await snapshot();
+
+    await expect(migrate()).rejects.toThrow(/more than one active challenge/);
+
+    expect(await indexExists()).toBe(false);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('is safe to run twice', async () => {
+    await migrate();
+    await migrate();
+    expect(await indexExists()).toBe(true);
+  });
+
+  it('documented rollback removes the index and nothing else', async () => {
+    const before = await snapshot();
     await migrate();
     await rollback();
-    expect([await challenges(), await assignments()]).toEqual(before);
+
+    expect(await indexExists()).toBe(false);
+    expect(await snapshot()).toEqual(before);
+    await expect(
+      challenge('tomorrow-1', 's-owl', `${tomorrow} 00:00:00`),
+    ).resolves.toBe(1);
+    await expect(
+      challenge('tomorrow-2', 's-fox', `${tomorrow} 00:00:00`),
+    ).resolves.toBe(1);
   });
 });
