@@ -178,6 +178,19 @@ export class TtsBatchProcessor extends WorkerHost {
     return 'unknown';
   }
 
+  private async successorQueued(
+    batchJobId: string,
+    generation: number,
+  ): Promise<boolean> {
+    const retry = await this.retryState(batchJobId, generation);
+    if (retry === 'unknown') {
+      throw new Error(
+        `TTS batch ${batchJobId}: could not confirm that no self-heal retry is queued`,
+      );
+    }
+    return retry === 'pending';
+  }
+
   private async delay(ms: number): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, ms));
   }
@@ -422,6 +435,9 @@ export class TtsBatchProcessor extends WorkerHost {
     // audio is COMPLETED (partial narration is playable per-paragraph); only an
     // all-failed batch is FAILED. An empty error string clears a stale
     // partial-failure note once the batch has fully healed.
+    const successorQueued =
+      retryScheduled || (await this.successorQueued(batchJobId, generation));
+
     const snapshot = await this.queueService.getBatchStatus(batchJobId);
     const aggregateCompleted =
       snapshot?.completedParagraphs.length ?? completedCount;
@@ -440,7 +456,7 @@ export class TtsBatchProcessor extends WorkerHost {
           aggregateFailed > 0
             ? `${aggregateFailed}/${totalQueued} paragraphs failed`
             : '',
-        finalized: !retryScheduled,
+        finalized: !successorQueued,
       },
     );
 
@@ -448,7 +464,7 @@ export class TtsBatchProcessor extends WorkerHost {
     // otherwise the reader would stop listening before the healed paragraphs
     // arrive in the next generation. The final generation always fires this,
     // so a reader is never left waiting forever.
-    if (!retryScheduled && stored !== 'stale') {
+    if (!successorQueued && stored !== 'stale') {
       try {
         if (aggregateCompleted > 0) {
           this.jobEvents.emitVoiceBatchCompleted(batchJobId, userId, {
