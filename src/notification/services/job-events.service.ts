@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { JOB_EVENTS_BUS, JobEventsBus } from '../job-events-redis.provider';
 import { randomUUID } from 'crypto';
+import type Redis from 'ioredis';
 import { Subject, Observable, filter, map } from 'rxjs';
 
 /**
@@ -60,6 +61,14 @@ const JOB_EVENT_TYPES = new Set<JobEventType>(Object.values(JobEventType));
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const closeConnection = async (client: Redis): Promise<void> => {
+  if (client.status === 'ready') {
+    await client.quit().catch(() => client.disconnect());
+  } else {
+    client.disconnect();
+  }
+};
 
 const isTerminal = (event: JobEvent): boolean =>
   event.type === JobEventType.COMPLETED || event.type === JobEventType.FAILED;
@@ -114,11 +123,7 @@ export class JobEventsService implements OnModuleInit, OnModuleDestroy {
   async onModuleDestroy(): Promise<void> {
     if (!this.bus) return;
     const { publisher, subscriber } = this.bus;
-    await Promise.all(
-      [subscriber, publisher].map((client) =>
-        client.quit().catch(() => client.disconnect()),
-      ),
-    );
+    await Promise.all([subscriber, publisher].map(closeConnection));
   }
 
   registerReplaySource(source: JobReplaySource): void {

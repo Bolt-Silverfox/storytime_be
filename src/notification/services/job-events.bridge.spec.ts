@@ -30,6 +30,7 @@ class FakeBroker {
 
 class FakeConnection extends EventEmitter {
   readonly channels = new Set<string>();
+  status = 'ready';
   subscribeCalls = 0;
   quitCalls = 0;
 
@@ -63,7 +64,13 @@ class FakeConnection extends EventEmitter {
   quit(): Promise<string> {
     this.quitCalls++;
     this.broker.connections.delete(this);
+    this.status = 'end';
     return Promise.resolve('OK');
+  }
+
+  disconnect(): void {
+    this.broker.connections.delete(this);
+    this.status = 'end';
   }
 }
 

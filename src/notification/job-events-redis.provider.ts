@@ -20,8 +20,12 @@ export const JobEventsBusProvider: Provider = {
       lazyConnect: true,
       enableOfflineQueue: false,
       maxRetriesPerRequest: 1,
+      disconnectTimeout: 0,
     });
-    const subscriber = new Redis(redisUrl, { lazyConnect: true });
+    const subscriber = new Redis(redisUrl, {
+      lazyConnect: true,
+      disconnectTimeout: 0,
+    });
     return {
       channel: `job-events:${publisher.options.db ?? 0}`,
       publisher,
