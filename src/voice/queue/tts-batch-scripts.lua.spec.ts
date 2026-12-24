@@ -9,7 +9,7 @@ const luajit = spawnSync('luajit', ['-v']).status === 0;
 const d = luajit ? describe : describe.skip;
 
 const SHIM = `
-local hashes, sets = STATE.hashes, STATE.sets
+local hashes, sets, ttls = STATE.hashes, STATE.sets, STATE.ttls
 redis = {}
 function redis.call(cmd, key, ...)
   local a = {...}
@@ -32,6 +32,8 @@ function redis.call(cmd, key, ...)
     sets[key][a[1]] = true
     return 1
   elseif cmd == 'EXPIRE' then
+    if not (hashes[key] or sets[key]) then return 0 end
+    ttls[key] = tonumber(a[1])
     return 1
   end
   error('unsupported command ' .. cmd)
@@ -61,8 +63,11 @@ const runLua = (
         `[ ${luaString(key)} ]={${members.map((m) => `[ ${luaString(m)} ]=true`).join(',')}}`,
     )
     .join(',');
+  const ttls = Object.entries(state.ttls ?? {})
+    .map(([key, ttl]) => `[ ${luaString(key)} ]=${ttl}`)
+    .join(',');
   const program = `
-STATE = { hashes = {${hashes}}, sets = {${sets}} }
+STATE = { hashes = {${hashes}}, sets = {${sets}}, ttls = {${ttls}} }
 ${SHIM}
 KEYS = ${luaList(keys)}
 ARGV = ${luaList(argv)}
@@ -76,16 +81,18 @@ end
 for key, set in pairs(STATE.sets) do
   for member in pairs(set) do print('S', key, member) end
 end
+for key, ttl in pairs(STATE.ttls) do print('T', key, ttl) end
 `;
   const out = spawnSync('luajit', ['-'], { input: program, encoding: 'utf8' });
   if (out.status !== 0) throw new Error(out.stderr);
-  const result: RedisModelState = { hashes: {}, sets: {} };
+  const result: RedisModelState = { hashes: {}, sets: {}, ttls: {} };
   let returned = NaN;
   for (const line of out.stdout.trim().split('\n')) {
     const [tag, key, field, value] = line.split('\t');
     if (line.startsWith('RESULT ')) returned = Number(line.slice(7));
     else if (tag === 'H') (result.hashes[key] ??= {})[field] = value;
     else if (tag === 'S') (result.sets[key] ??= []).push(field);
+    else if (tag === 'T') result.ttls![key] = Number(field);
   }
   for (const key of Object.keys(result.sets)) result.sets[key].sort();
   return { returned, state: result };
@@ -107,7 +114,7 @@ const scenarios: Array<{
     name: 'a first write records the writing generation',
     script: UPDATE_META_SCRIPT,
     state: { hashes: { [META]: { status: 'processing' } }, sets: {} },
-    keys: [META],
+    keys: [META, COMPLETED, FAILED],
     argv: ['0', '1800', 'status', 'completed', 'finalized', '1'],
     returned: 1,
   },
@@ -120,7 +127,7 @@ const scenarios: Array<{
       },
       sets: {},
     },
-    keys: [META],
+    keys: [META, COMPLETED, FAILED],
     argv: ['1', '1800', 'status', 'completed', 'finalized', '1'],
     returned: 1,
   },
@@ -133,7 +140,7 @@ const scenarios: Array<{
       },
       sets: {},
     },
-    keys: [META],
+    keys: [META, COMPLETED, FAILED],
     argv: ['0', '1800', 'status', 'failed', 'finalized', '0'],
     returned: -1,
   },
@@ -141,9 +148,39 @@ const scenarios: Array<{
     name: 'an expired batch is not recreated',
     script: UPDATE_META_SCRIPT,
     state: { hashes: {}, sets: {} },
-    keys: [META],
+    keys: [META, COMPLETED, FAILED],
     argv: ['0', '1800', 'status', 'failed', 'finalized', '1'],
     returned: 0,
+  },
+  {
+    name: 'a finalized write keeps the paragraph data alive as long as the metadata',
+    script: UPDATE_META_SCRIPT,
+    state: {
+      hashes: {
+        [META]: { status: 'processing', writtenGeneration: '0' },
+        [COMPLETED]: { _placeholder: '', '0': 'https://audio/0' },
+      },
+      sets: { [FAILED]: ['_placeholder', '1'] },
+      ttls: { [META]: 40, [COMPLETED]: 40, [FAILED]: 40 },
+    },
+    keys: [META, COMPLETED, FAILED],
+    argv: ['1', '1800', 'status', 'completed', 'finalized', '1'],
+    returned: 1,
+  },
+  {
+    name: 'a stale write refreshes nothing',
+    script: UPDATE_META_SCRIPT,
+    state: {
+      hashes: {
+        [META]: { status: 'completed', writtenGeneration: '1' },
+        [COMPLETED]: { _placeholder: '' },
+      },
+      sets: {},
+      ttls: { [META]: 40, [COMPLETED]: 40 },
+    },
+    keys: [META, COMPLETED, FAILED],
+    argv: ['0', '1800', 'status', 'failed', 'finalized', '1'],
+    returned: -1,
   },
   {
     name: 'a failure is recorded for a paragraph that has not completed',
@@ -178,5 +215,8 @@ d('TTS batch Lua scripts, executed by LuaJIT against the test model', () => {
     expect(lua.returned).toBe(returned);
     expect(modelReturned).toBe(returned);
     expect(lua.state).toEqual(model.state());
+    expect(lua.state).toEqual(
+      expect.objectContaining({ ttls: expect.any(Object) }),
+    );
   });
 });

@@ -1,7 +1,10 @@
 import { fakeMulti } from '@/shared/testing/redis-multi';
 import { TtsBatchRedisModel } from '@/shared/testing/tts-batch-redis-model';
 import { TtsBatchStatus } from './tts-batch-job.interface';
-import { TTS_BATCH_REDIS_PREFIX } from './tts-batch-queue.constants';
+import {
+  TTS_BATCH_REDIS_PREFIX,
+  TTS_BATCH_REDIS_TTL,
+} from './tts-batch-queue.constants';
 import { TtsBatchQueueService } from './tts-batch-queue.service';
 
 const BATCH = 'batch-1';
@@ -17,12 +20,24 @@ const memoryRedis = () => {
     failNextWrite = false;
     return new Error('OOM command not allowed');
   };
+  const concurrentWrites = new Map<string, () => Promise<void>>();
+  const afterReading = async (keys: string[]) => {
+    for (const key of keys) {
+      const write = concurrentWrites.get(key);
+      concurrentWrites.delete(key);
+      if (write) await write();
+    }
+  };
   const hset = (key: string, fields: Record<string, string>) => {
     hashes.set(key, { ...(hashes.get(key) ?? {}), ...fields });
   };
   const redis = {
     hashes,
     sets,
+    ttls: model.ttls,
+    whenRead: (key: string, write: () => Promise<void>) => {
+      concurrentWrites.set(key, write);
+    },
     failNextWrite: () => {
       failNextWrite = true;
     },
@@ -33,23 +48,30 @@ const memoryRedis = () => {
             model.run(script, args.slice(0, numKeys), args.slice(numKeys)),
           ),
     ),
-    hgetall: jest.fn((key: string) =>
-      Promise.resolve({ ...(hashes.get(key) ?? {}) }),
-    ),
+    hgetall: jest.fn(async (key: string) => {
+      const read = { ...(hashes.get(key) ?? {}) };
+      await afterReading([key]);
+      return read;
+    }),
     hget: jest.fn((key: string, field: string) =>
       Promise.resolve(hashes.get(key)?.[field] ?? null),
     ),
-    smembers: jest.fn((key: string) =>
-      Promise.resolve([...(sets.get(key) ?? [])]),
-    ),
+    smembers: jest.fn(async (key: string) => {
+      const read = [...(sets.get(key) ?? [])];
+      await afterReading([key]);
+      return read;
+    }),
     exists: jest.fn((key: string) =>
       Promise.resolve(hashes.has(key) || sets.has(key) ? 1 : 0),
     ),
     del: jest.fn(() => Promise.resolve(1)),
-    multi: fakeMulti({
-      hgetall: (key) => Promise.resolve({ ...(hashes.get(key) ?? {}) }),
-      smembers: (key) => Promise.resolve([...(sets.get(key) ?? [])]),
-    }),
+    multi: fakeMulti(
+      {
+        hgetall: (key) => Promise.resolve({ ...(hashes.get(key) ?? {}) }),
+        smembers: (key) => Promise.resolve([...(sets.get(key) ?? [])]),
+      },
+      afterReading,
+    ),
     pipeline: () => {
       const ops: Array<() => [Error | null, unknown]> = [];
       const p = {
@@ -181,6 +203,22 @@ describe('TtsBatchQueueService batch state', () => {
   });
 
   describe('generation fencing', () => {
+    it('keeps the paragraphs alive as long as the finalized metadata', async () => {
+      seedMeta({ status: TtsBatchStatus.PROCESSING, userId: 'u' });
+      redis.sets.set(FAILED, new Set(['_placeholder', '1']));
+      redis.ttls.set(COMPLETED, 40);
+      redis.ttls.set(FAILED, 40);
+
+      await service.updateBatchMeta(BATCH, 1, {
+        status: TtsBatchStatus.COMPLETED,
+        finalized: true,
+      });
+
+      expect(redis.ttls.get(META)).toBe(TTS_BATCH_REDIS_TTL);
+      expect(redis.ttls.get(COMPLETED)).toBe(TTS_BATCH_REDIS_TTL);
+      expect(redis.ttls.get(FAILED)).toBe(TTS_BATCH_REDIS_TTL);
+    });
+
     it("keeps a newer generation's finalized state when a stalled older generation writes late", async () => {
       seedMeta({
         status: TtsBatchStatus.COMPLETED,
@@ -295,14 +333,9 @@ describe('TtsBatchQueueService batch state', () => {
         ),
       });
       redis.sets.set(FAILED, new Set(['_placeholder', '4', '5']));
-      const readHash = redis.hgetall.getMockImplementation()!;
-      redis.hgetall.mockImplementation(async (key: string) => {
-        const read = await readHash(key);
-        if (key === COMPLETED) {
-          await service.markParagraphCompleted(BATCH, 4, 'https://audio/4');
-        }
-        return read;
-      });
+      redis.whenRead(COMPLETED, () =>
+        service.markParagraphCompleted(BATCH, 4, 'https://audio/4'),
+      );
 
       const snapshot = await service.getBatchSnapshot(BATCH, 'user-1');
 
@@ -310,6 +343,8 @@ describe('TtsBatchQueueService batch state', () => {
         ...snapshot!.status.completedParagraphs.map((p) => p.index),
         ...snapshot!.status.failedParagraphs,
       ]);
+      expect(redis.hashes.get(COMPLETED)?.[4]).toBe('https://audio/4');
+      expect(redis.sets.get(FAILED)?.has('4')).toBe(false);
       expect([...positions].sort()).toEqual([0, 1, 2, 3, 4, 5]);
     });
 
