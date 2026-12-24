@@ -96,6 +96,24 @@ describe('JobEventsService.subscribeToJobEvents replay', () => {
     expect(summary()).toEqual(['p0', 'p1', 'p2']);
   });
 
+  it('never lets a subscriber see progress fall below a value it already received', async () => {
+    service.registerReplaySource({
+      snapshot: jest
+        .fn()
+        .mockResolvedValue([{ ...paragraph(0), progress: 99 }]),
+    });
+
+    const { received } = collect(service);
+    await flush();
+    service.emit({ ...paragraph(4), progress: 83 });
+    service.emit({ ...paragraph(5), progress: 100 });
+
+    const progress = received.map(
+      (event) => (JSON.parse(event.data) as { progress?: number }).progress,
+    );
+    expect(progress).toEqual([99, 99, 100]);
+  });
+
   it('keeps replayed events in the same SSE shape as live ones', async () => {
     service.registerReplaySource({
       snapshot: jest.fn().mockResolvedValue([paragraph(0)]),

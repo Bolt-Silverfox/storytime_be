@@ -130,25 +130,17 @@ export class TtsBatchProcessor extends WorkerHost {
     ];
   }
 
-  private async positionsProcessedBefore(
+  private async positionsAlreadyProcessed(
     batchJobId: string,
-    paragraphs: TtsBatchJobData['paragraphs'],
-  ): Promise<number> {
+  ): Promise<Set<number>> {
     try {
       const aggregate = await this.queueService.getBatchStatus(batchJobId);
-      if (!aggregate) return 0;
-      const retriedPositions = paragraphs.reduce(
-        (sum, p) => sum + 1 + (p.duplicateIndices?.length ?? 0),
-        0,
-      );
-      return Math.max(
-        0,
-        aggregate.completedParagraphs.length +
-          aggregate.failedParagraphs.length -
-          retriedPositions,
-      );
+      return new Set([
+        ...(aggregate?.completedParagraphs.map((p) => p.index) ?? []),
+        ...(aggregate?.failedParagraphs ?? []),
+      ]);
     } catch {
-      return 0;
+      return new Set();
     }
   }
 
@@ -164,12 +156,16 @@ export class TtsBatchProcessor extends WorkerHost {
     ) {
       return 'superseded';
     }
-    await this.queueService.updateBatchMeta(data.batchJobId, {
-      status: TtsBatchStatus.FAILED,
-      error: message,
-      finalized: true,
-    });
-    return 'stored';
+    const stored = await this.queueService.updateBatchMeta(
+      data.batchJobId,
+      data.retryGeneration ?? 0,
+      {
+        status: TtsBatchStatus.FAILED,
+        error: message,
+        finalized: true,
+      },
+    );
+    return stored === 'stale' ? 'superseded' : 'stored';
   }
 
   private async delay(ms: number): Promise<void> {
@@ -196,10 +192,7 @@ export class TtsBatchProcessor extends WorkerHost {
       `Processing TTS batch ${batchJobId} (generation ${generation}): ${paragraphs.length} paragraphs for story ${storyId} with ${provider}`,
     );
 
-    const processedBefore =
-      generation > 0
-        ? await this.positionsProcessedBefore(batchJobId, paragraphs)
-        : 0;
+    const processedPositions = await this.positionsAlreadyProcessed(batchJobId);
     let completedCount = 0;
     let failedCount = 0;
     // Paragraphs that exhausted the whole provider chain this run — candidates
@@ -331,8 +324,9 @@ export class TtsBatchProcessor extends WorkerHost {
             // still advances the batch, so excluding it would stall the bar on
             // a high-failure run. Cap at 99 so the bar never reads 100 before
             // the terminal `completed` event fires.
+            allIndices.forEach((idx) => processedPositions.add(idx));
             const progress = batchProgress(
-              processedBefore + completedCount + failedCount,
+              processedPositions.size,
               totalParagraphs,
             );
             for (const idx of allIndices) {
@@ -375,6 +369,7 @@ export class TtsBatchProcessor extends WorkerHost {
           // mirroring the completed path so the counters stay consistent with
           // the failed set in Redis.
           failedCount += allIndices.length;
+          allIndices.forEach((idx) => processedPositions.add(idx));
           this.metrics.recordParagraph('failed');
           failedThisRun.push(chunk[j]);
         }
@@ -426,20 +421,24 @@ export class TtsBatchProcessor extends WorkerHost {
     const status =
       aggregateCompleted > 0 ? TtsBatchStatus.COMPLETED : TtsBatchStatus.FAILED;
 
-    await this.queueService.updateBatchMeta(batchJobId, {
-      status,
-      error:
-        aggregateFailed > 0
-          ? `${aggregateFailed}/${totalQueued} paragraphs failed`
-          : '',
-      finalized: !retryScheduled,
-    });
+    const stored = await this.queueService.updateBatchMeta(
+      batchJobId,
+      generation,
+      {
+        status,
+        error:
+          aggregateFailed > 0
+            ? `${aggregateFailed}/${totalQueued} paragraphs failed`
+            : '',
+        finalized: !retryScheduled,
+      },
+    );
 
     // Terminal SSE, emitted ONLY when no self-heal retry is still pending —
     // otherwise the reader would stop listening before the healed paragraphs
     // arrive in the next generation. The final generation always fires this,
     // so a reader is never left waiting forever.
-    if (!retryScheduled) {
+    if (!retryScheduled && stored !== 'stale') {
       try {
         if (aggregateCompleted > 0) {
           this.jobEvents.emitVoiceBatchCompleted(batchJobId, userId, {
