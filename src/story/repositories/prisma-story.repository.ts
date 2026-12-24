@@ -534,7 +534,7 @@ export class PrismaStoryRepository implements IStoryRepository {
         data: { isDeleted: true, deletedAt },
       }),
       this.prisma.dailyChallengeAssignment.updateMany({
-        where: { challengeId, isDeleted: false },
+        where: { challengeId, isDeleted: false, completed: false },
         data: { isDeleted: true, deletedAt },
       }),
     ]);
@@ -607,8 +607,14 @@ export class PrismaStoryRepository implements IStoryRepository {
   async findOrCreateDailyChallengeAssignment(
     kidId: string,
     challengeId: string,
-  ): Promise<{ assignment: DailyChallengeAssignment; created: boolean }> {
+  ): Promise<{
+    assignment: DailyChallengeAssignment;
+    created: boolean;
+  } | null> {
     return this.prisma.$transaction(async (tx) => {
+      const [challenge] = await tx.$queryRaw<{ isDeleted: boolean }[]>`
+        SELECT "isDeleted" FROM "daily_challenges" WHERE "id" = ${challengeId} FOR SHARE`;
+      if (!challenge || challenge.isDeleted) return null;
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`daily-challenge-assignment:${kidId}:${challengeId}`}))`;
       const existing = await tx.dailyChallengeAssignment.findFirst({
         where: { kidId, challengeId, isDeleted: false },

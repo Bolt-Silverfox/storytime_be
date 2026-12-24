@@ -292,7 +292,7 @@ export interface IStoryRepository {
   findOrCreateDailyChallengeAssignment(
     kidId: string,
     challengeId: string,
-  ): Promise<{ assignment: DailyChallengeAssignment; created: boolean }>;
+  ): Promise<{ assignment: DailyChallengeAssignment; created: boolean } | null>;
 
   // ==================== Daily Challenge Assignment Operations ====================
 

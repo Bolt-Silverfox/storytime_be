@@ -1,4 +1,5 @@
 import { randomInt, randomUUID } from 'crypto';
+import type { DailyChallengeAssignment } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import {
   clientWithConnections,
@@ -67,7 +68,11 @@ describeDb('PrismaStoryRepository daily challenge (integration)', () => {
   });
 
   afterEach(async () => {
-    await prisma.dailyChallengeAssignment.deleteMany({ where: { kidId } });
+    await prisma.dailyChallengeAssignment.deleteMany({
+      where: {
+        OR: [{ kidId }, { challenge: { storyId: { in: storyIds } } }],
+      },
+    });
     await prisma.dailyChallenge.deleteMany({
       where: { storyId: { in: storyIds } },
     });
@@ -166,7 +171,7 @@ describeDb('PrismaStoryRepository daily challenge (integration)', () => {
       ),
     );
 
-    expect(results.filter((r) => r.created)).toHaveLength(1);
+    expect(results.filter((r) => r?.created)).toHaveLength(1);
     expect(
       await prisma.dailyChallengeAssignment.count({
         where: { kidId, challengeId: challenge.id, isDeleted: false },
@@ -182,8 +187,9 @@ describeDb('PrismaStoryRepository daily challenge (integration)', () => {
     const removed = await prisma.dailyChallengeAssignment.create({
       data: { kidId, challengeId: challenge.id, isDeleted: true },
     });
-    const { assignment: kept } =
-      await repo.findOrCreateDailyChallengeAssignment(kidId, challenge.id);
+    const kept = (
+      await repo.findOrCreateDailyChallengeAssignment(kidId, challenge.id)
+    )?.assignment as DailyChallengeAssignment;
     const tomorrow = new Date(day.getTime() + 86_400_000);
 
     expect(kept.id).not.toBe(removed.id);
@@ -239,6 +245,80 @@ describeDb('PrismaStoryRepository daily challenge (integration)', () => {
     expect(
       await prisma.dailyChallengeAssignment.count({
         where: { challengeId: stale.id, isDeleted: false },
+      }),
+    ).toBe(0);
+  });
+
+  it("retiring keeps a kid's completed assignment in history and counts", async () => {
+    const stale = await repo.findOrCreateDailyChallengeForDay(
+      day,
+      content(await createStory({ isPublished: false })),
+    );
+    const otherKid = (
+      await prisma.kid.create({ data: { parentId: userId, name: 'K2' } })
+    ).id;
+    const done = await prisma.dailyChallengeAssignment.create({
+      data: {
+        kidId,
+        challengeId: stale.id,
+        completed: true,
+        completedAt: new Date(),
+      },
+    });
+    const open = await prisma.dailyChallengeAssignment.create({
+      data: { kidId: otherKid, challengeId: stale.id },
+    });
+
+    await repo.retireDailyChallenge(stale.id);
+
+    expect(
+      await new AchievementAssignments(prisma).countCompletedForKids([kidId]),
+    ).toBe(1);
+    expect(
+      (await repo.findDailyChallengeAssignmentsForKid(kidId)).map((a) => a.id),
+    ).toEqual([done.id]);
+    expect(await repo.findDailyChallengeAssignmentById(done.id)).not.toBeNull();
+    expect(await repo.findDailyChallengeAssignmentById(open.id)).toBeNull();
+  });
+
+  it('does not assign a kid to a retired challenge', async () => {
+    const stale = await repo.findOrCreateDailyChallengeForDay(
+      day,
+      content(await createStory()),
+    );
+    await repo.retireDailyChallenge(stale.id);
+
+    await expect(
+      repo.findOrCreateDailyChallengeAssignment(kidId, stale.id),
+    ).resolves.toBeNull();
+    expect(
+      await prisma.dailyChallengeAssignment.count({ where: { kidId } }),
+    ).toBe(0);
+  });
+
+  it('does not assign a kid to a challenge retired while the assignment was in flight', async () => {
+    const stale = await repo.findOrCreateDailyChallengeForDay(
+      day,
+      content(await createStory()),
+    );
+    let racing: Promise<unknown> | undefined;
+
+    await raw.$transaction(async (tx) => {
+      await tx.dailyChallenge.update({
+        where: { id: stale.id },
+        data: { isDeleted: true, deletedAt: new Date() },
+      });
+      const [{ pid }] = await tx.$queryRaw<
+        { pid: number }[]
+      >`SELECT pg_backend_pid() AS pid`;
+      racing = repo.findOrCreateDailyChallengeAssignment(kidId, stale.id);
+      await untilBlockedByOrSettled(observer, pid, racing, 5_000);
+    });
+
+    await expect(racing).resolves.toBeNull();
+    expect(
+      await prisma.dailyChallengeAssignment.count({
+        where: { kidId, isDeleted: false },
       }),
     ).toBe(0);
   });

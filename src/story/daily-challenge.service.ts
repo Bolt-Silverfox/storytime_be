@@ -34,11 +34,14 @@ const startOfUtcDay = (date: Date) =>
 
 const ageSpan = (story: DailyChallengeCandidate) => story.ageMax - story.ageMin;
 
-const youngestThenWidest = (stories: DailyChallengeCandidate[]) => {
+const youngestBand = (stories: DailyChallengeCandidate[]) => {
   const youngest = Math.min(...stories.map((story) => story.ageMin));
-  const band = stories.filter((story) => story.ageMin === youngest);
-  const span = Math.max(...band.map(ageSpan));
-  return band.filter((story) => ageSpan(story) === span);
+  return stories.filter((story) => story.ageMin === youngest);
+};
+
+const widest = (stories: DailyChallengeCandidate[]) => {
+  const span = Math.max(...stories.map(ageSpan));
+  return stories.filter((story) => ageSpan(story) === span);
 };
 
 const pickStory = (
@@ -52,11 +55,12 @@ const pickStory = (
     lastUsedAt.get(story.id)?.getTime() ?? 0;
   const windowStart = day.getTime() - DAILY_CHALLENGE_NO_REPEAT_DAYS * DAY_MS;
   const fresh = candidates.filter((story) => usedAt(story) <= windowStart);
-  const oldestUse = Math.min(...candidates.map(usedAt));
-  const pool = youngestThenWidest(
+  const band = youngestBand(fresh.length > 0 ? fresh : candidates);
+  const oldestUse = Math.min(...band.map(usedAt));
+  const pool = widest(
     fresh.length > 0
-      ? fresh
-      : candidates.filter((story) => usedAt(story) === oldestUse),
+      ? band
+      : band.filter((story) => usedAt(story) === oldestUse),
   );
   return pool[Math.floor(Math.random() * pool.length)];
 };
@@ -195,12 +199,12 @@ export class DailyChallengeService {
     for (const kid of kids) {
       if (alreadyAssigned.has(kid.id)) continue;
       try {
-        const { created } =
+        const result =
           await this.storyRepository.findOrCreateDailyChallengeAssignment(
             kid.id,
             challenge.id,
           );
-        if (created) totalAssigned++;
+        if (result?.created) totalAssigned++;
       } catch (error) {
         this.logger.error(
           `Daily challenge assignment failed for kid ${kid.id.substring(0, 8)}: ${

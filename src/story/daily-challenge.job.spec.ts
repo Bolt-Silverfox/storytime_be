@@ -190,19 +190,55 @@ describe('daily challenge job', () => {
       expect(chosenStoryId(repo)).toBe('outside');
     });
 
-    it('falls back to the least recently used story when every story is in the window', async () => {
+    it('falls back to the least recently used story of the youngest band when every story is in the window', async () => {
+      jest.spyOn(Math, 'random').mockReturnValue(0.99);
       const repo = makeRepo();
       repo.findDailyChallengeCandidates.mockResolvedValue([
-        story('yesterday', 1, 12),
-        story('lastWeek', 4, 6),
+        story('toddlerLastWeek', 1, 3),
+        story('toddlerYesterday', 1, 3),
+        story('olderLongAgo', 7, 9),
       ]);
       repo.findDailyChallengeStoryLastUse.mockResolvedValue([
-        { storyId: 'yesterday', lastUsedAt: daysAgo(1) },
-        { storyId: 'lastWeek', lastUsedAt: daysAgo(7) },
+        { storyId: 'toddlerYesterday', lastUsedAt: daysAgo(1) },
+        { storyId: 'toddlerLastWeek', lastUsedAt: daysAgo(7) },
+        { storyId: 'olderLongAgo', lastUsedAt: daysAgo(20) },
       ]);
       const { service } = build(repo);
       await service.assignDailyChallengeToAllKids();
-      expect(chosenStoryId(repo)).toBe('lastWeek');
+      expect(chosenStoryId(repo)).toBe('toddlerLastWeek');
+    });
+
+    it('keeps the youngest band when legacy per-kid challenges put every story inside the window', async () => {
+      jest.spyOn(Math, 'random').mockReturnValue(0.99);
+      const repo = makeRepo();
+      repo.findDailyChallengeCandidates.mockResolvedValue([
+        story('toddler', 1, 3),
+        story('middle', 4, 6),
+        story('older', 7, 9),
+      ]);
+      repo.findDailyChallengeStoryLastUse.mockResolvedValue([
+        { storyId: 'toddler', lastUsedAt: daysAgo(0) },
+        { storyId: 'middle', lastUsedAt: daysAgo(1) },
+        { storyId: 'older', lastUsedAt: daysAgo(2) },
+      ]);
+      const { service } = build(repo);
+      await service.assignDailyChallengeToAllKids();
+      expect(chosenStoryId(repo)).toBe('toddler');
+    });
+
+    it('counts a kid skipped when the challenge was retired mid-run', async () => {
+      const repo = makeRepo();
+      repo.findOrCreateDailyChallengeAssignment.mockResolvedValueOnce(null);
+      const log = jest.spyOn(Logger.prototype, 'log');
+      const error = jest.spyOn(Logger.prototype, 'error');
+      const { service } = build(repo);
+
+      await service.assignDailyChallengeToAllKids();
+
+      expect(error).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledWith(
+        expect.stringMatching(/: 1 new assignments$/),
+      );
     });
 
     it('creates nothing and warns when no published story exists', async () => {
