@@ -51,6 +51,44 @@ describeDb('PrismaVoiceRepository voice deletion (real Postgres)', () => {
   const isDeleted = async () =>
     (await raw.voice.findUniqueOrThrow({ where: { id: voiceId } })).isDeleted;
 
+  it('stores a reserved upload while the reservation is live', async () => {
+    const reservation = await raw.voice.create({
+      data: { userId, name: 'Mum', type: 'uploaded' },
+    });
+
+    const stored = await repo.completeReservedVoice(reservation.id, {
+      url: 'https://cdn/m.mp3',
+      elevenLabsVoiceId: `${tag}_el`,
+    });
+
+    expect(stored).toMatchObject({
+      id: reservation.id,
+      url: 'https://cdn/m.mp3',
+    });
+  });
+
+  it('does not store a reserved upload whose reservation was retired', async () => {
+    const reservation = await raw.voice.create({
+      data: {
+        userId,
+        name: 'Mum',
+        type: 'uploaded',
+        isDeleted: true,
+        deletedAt: new Date(),
+      },
+    });
+
+    const stored = await repo.completeReservedVoice(reservation.id, {
+      url: 'https://cdn/m.mp3',
+      elevenLabsVoiceId: `${tag}_el`,
+    });
+
+    expect(stored).toBeNull();
+    expect(
+      await raw.voice.findUniqueOrThrow({ where: { id: reservation.id } }),
+    ).toMatchObject({ url: null, elevenLabsVoiceId: null });
+  });
+
   it('stores the public id of an uploaded sample', async () => {
     const voice = await raw.voice.findUniqueOrThrow({ where: { id: voiceId } });
     expect(voice.publicId).toMatch(new RegExp(`^${tag}/v`));

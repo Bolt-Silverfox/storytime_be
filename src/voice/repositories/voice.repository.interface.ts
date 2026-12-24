@@ -21,10 +21,10 @@ export interface IVoiceRepository {
 
   isSessionLive(caller: LiveSessionRef): Promise<boolean>;
 
-  updateVoice(
+  completeReservedVoice(
     id: string,
     data: Prisma.VoiceUncheckedUpdateInput,
-  ): Promise<Voice>;
+  ): Promise<Voice | null>;
 
   // Permanently remove a voice row (used to release a failed reservation)
   hardDeleteVoice(id: string): Promise<void>;
