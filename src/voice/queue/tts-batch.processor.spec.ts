@@ -386,6 +386,60 @@ describe('TtsBatchProcessor', () => {
       );
     });
 
+    it('leaves the batch open when a rerun succeeds while the retry an earlier attempt queued is still waiting', async () => {
+      jest.useFakeTimers();
+      try {
+        ttsService.generateSingleParagraphTTS.mockRejectedValueOnce(
+          Object.assign(new Error('bad request'), { status: 400 }),
+        );
+        queueService.getBatchStatus.mockRejectedValue(new Error('timeout'));
+        const firstAttempt = processor
+          .process(makeJob({ retryGeneration: 0 }))
+          .catch((err: unknown) => err);
+        await jest.advanceTimersByTimeAsync(60_000);
+        await expect(firstAttempt).resolves.toEqual(new Error('timeout'));
+        expect(queueService.queueRetryBatch).toHaveBeenCalled();
+
+        queueService.getBatchStatus.mockResolvedValue({
+          status: TtsBatchStatus.COMPLETED,
+          completedParagraphs: [{ index: 0, audioUrl: 'https://audio/0' }],
+          failedParagraphs: [],
+          totalQueued: 1,
+        });
+        queueService.hasPendingRetry.mockResolvedValue(true);
+        ttsService.generateSingleParagraphTTS.mockResolvedValue({
+          audioUrl: 'https://audio/0',
+        });
+        await processor.process(makeJob({ retryGeneration: 0 }));
+
+        expect(queueService.hasPendingRetry).toHaveBeenCalledWith('batch-1', 0);
+        expect(queueService.updateBatchMeta).toHaveBeenLastCalledWith(
+          'batch-1',
+          0,
+          expect.objectContaining({ finalized: false }),
+        );
+        expect(jobEvents.emitVoiceBatchCompleted).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('fails the attempt instead of finalizing when it cannot tell whether a retry is queued', async () => {
+      queueService.hasPendingRetry.mockRejectedValue(new Error('redis down'));
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/0',
+      });
+
+      await expect(processor.process(makeJob())).rejects.toThrow();
+
+      expect(queueService.updateBatchMeta).not.toHaveBeenCalledWith(
+        'batch-1',
+        0,
+        expect.objectContaining({ finalized: true }),
+      );
+      expect(jobEvents.emitVoiceBatchCompleted).not.toHaveBeenCalled();
+    });
+
     it('records the writing generation with the final state', async () => {
       ttsService.generateSingleParagraphTTS.mockResolvedValue({
         audioUrl: 'https://audio/0',
