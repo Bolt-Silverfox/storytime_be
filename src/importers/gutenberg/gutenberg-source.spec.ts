@@ -54,22 +54,145 @@ describe('FilesystemGutenbergSource', () => {
     ).rejects.toThrow(/abort/i);
   });
 
-  it('reads without blocking the event loop', async () => {
+  const wrapReads = (
+    onRead: (result: fs.promises.FileReadResult<Buffer>) => void,
+    maxBytes = Infinity,
+  ) => {
+    const realOpen = fs.promises.open.bind(fs.promises);
+    return jest
+      .spyOn(fs.promises, 'open')
+      .mockImplementation(async (...args: Parameters<typeof realOpen>) => {
+        const handle = await realOpen(...args);
+        const realRead = handle.read.bind(handle);
+        handle.read = (async (
+          buffer: Buffer,
+          offset: number,
+          length: number,
+          position: number | null,
+        ) => {
+          const result: fs.promises.FileReadResult<Buffer> = await realRead(
+            buffer,
+            offset,
+            Math.min(length, maxBytes),
+            position,
+          );
+          onRead(result);
+          return result;
+        }) as typeof handle.read;
+        return handle;
+      });
+  };
+
+  it('lets the event loop run while the work is being read', async () => {
     fs.writeFileSync(path.join(dir, '123-0.txt'), 'story');
     let ticked = false;
-    setImmediate(() => {
-      ticked = true;
-    });
-    await new FilesystemGutenbergSource(dir).fetch('123', signal);
-    expect(ticked).toBe(true);
+    let scheduled = false;
+    const realOpen = fs.promises.open.bind(fs.promises);
+    const open = jest
+      .spyOn(fs.promises, 'open')
+      .mockImplementation(async (...args: Parameters<typeof realOpen>) => {
+        const handle = await realOpen(...args);
+        const realRead = handle.read.bind(handle);
+        handle.read = ((...readArgs: Parameters<typeof realRead>) => {
+          if (!scheduled) {
+            scheduled = true;
+            setImmediate(() => {
+              ticked = true;
+            });
+          }
+          return realRead(...readArgs);
+        }) as typeof handle.read;
+        return handle;
+      });
+    try {
+      const r = await new FilesystemGutenbergSource(dir).fetch('123', signal);
+      expect(r).toMatchObject({ status: 200, text: 'story' });
+      expect(ticked).toBe(true);
+    } finally {
+      open.mockRestore();
+    }
   });
 
-  it('rejects when the signal aborts while the work is being read', async () => {
+  it('starts no further read once the signal aborts during a read', async () => {
     fs.writeFileSync(path.join(dir, '123-0.txt'), 'story');
     const ac = new AbortController();
-    const pending = new FilesystemGutenbergSource(dir).fetch('123', ac.signal);
-    ac.abort();
-    await expect(pending).rejects.toThrow(/abort/i);
+    let reads = 0;
+    const open = wrapReads(() => {
+      reads += 1;
+      ac.abort();
+    }, 2);
+    try {
+      await expect(
+        new FilesystemGutenbergSource(dir).fetch('123', ac.signal),
+      ).rejects.toThrow(/abort/i);
+      expect(reads).toBe(1);
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  it('rejects when the signal aborts during the read that reaches end of file', async () => {
+    fs.writeFileSync(path.join(dir, '123-0.txt'), 'story');
+    const ac = new AbortController();
+    const open = wrapReads(({ bytesRead }) => {
+      if (bytesRead === 0) ac.abort();
+    });
+    try {
+      await expect(
+        new FilesystemGutenbergSource(dir).fetch('123', ac.signal),
+      ).rejects.toThrow(/abort/i);
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  const countRealpaths = (onCall: (n: number) => void) => {
+    const realRealpath = fs.promises.realpath.bind(fs.promises);
+    let calls = 0;
+    const spy = jest
+      .spyOn(fs.promises, 'realpath')
+      .mockImplementation((...args: Parameters<typeof realRealpath>) => {
+        calls += 1;
+        onCall(calls);
+        return realRealpath(...args);
+      });
+    return { spy, calls: () => calls };
+  };
+
+  it('looks at no further candidate once the signal aborts', async () => {
+    const ac = new AbortController();
+    const { spy, calls } = countRealpaths(() => ac.abort());
+    try {
+      await expect(
+        new FilesystemGutenbergSource(dir).fetch('123', ac.signal),
+      ).rejects.toThrow(/abort/i);
+      expect(calls()).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('rejects rather than reporting 404 when the signal aborts on the last candidate', async () => {
+    const source = new FilesystemGutenbergSource(dir);
+    const counted = countRealpaths(() => undefined);
+    let total: number;
+    try {
+      await expect(source.fetch('123', signal)).resolves.toEqual({
+        status: 404,
+      });
+      total = counted.calls();
+    } finally {
+      counted.spy.mockRestore();
+    }
+    const ac = new AbortController();
+    const { spy } = countRealpaths((n) => {
+      if (n === total) ac.abort();
+    });
+    try {
+      await expect(source.fetch('123', ac.signal)).rejects.toThrow(/abort/i);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('reports an unreadable work as an error, not as missing', async () => {
@@ -109,6 +232,38 @@ describe('FilesystemGutenbergSource', () => {
     }
   });
 
+  it('does not follow a symlink that points outside the root', async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'gout-'));
+    try {
+      fs.writeFileSync(path.join(outside, 'secret.txt'), 'outside');
+      fs.symlinkSync(
+        path.join(outside, 'secret.txt'),
+        path.join(dir, '123-0.txt'),
+      );
+      const r = await new FilesystemGutenbergSource(dir).fetch('123', signal);
+      expect(r).toEqual({ status: 404 });
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a file larger than the cap without reading it', async () => {
+    fs.writeFileSync(path.join(dir, '7-0.txt'), '');
+    fs.truncateSync(path.join(dir, '7-0.txt'), MAX_WORK_BYTES + 1);
+    let reads = 0;
+    const open = wrapReads(() => {
+      reads += 1;
+    });
+    try {
+      await expect(
+        new FilesystemGutenbergSource(dir).fetch('7', signal),
+      ).rejects.toThrow(/exceeds/);
+      expect(reads).toBe(0);
+    } finally {
+      open.mockRestore();
+    }
+  });
+
   it('refuses a missing or non-directory root', () => {
     expect(() => new FilesystemGutenbergSource('/definitely/not/here')).toThrow(
       /directory/i,
@@ -142,14 +297,6 @@ describe('FilesystemGutenbergSource', () => {
       out: r.stdout.trim(),
     }).toEqual({ signal: null, status: 0, out: '{"status":404}' });
   }, 15000);
-
-  it('refuses a file larger than the cap', async () => {
-    fs.writeFileSync(path.join(dir, '7-0.txt'), '');
-    fs.truncateSync(path.join(dir, '7-0.txt'), MAX_WORK_BYTES + 1);
-    await expect(
-      new FilesystemGutenbergSource(dir).fetch('7', signal),
-    ).rejects.toThrow(/exceeds/);
-  });
 
   it('refuses a file that grew past the cap after it was measured', async () => {
     const file = path.join(dir, '8-0.txt');
