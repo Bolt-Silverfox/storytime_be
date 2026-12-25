@@ -19,8 +19,11 @@
 -- IF THE GUARD FAILS: npx prisma migrate resolve --rolled-back 20261224000001_daily_challenge_one_per_day
 --
 -- Rollback after it applied, in order. `migrate resolve --rolled-back` refuses an applied migration (P3012), so the
--- history row is deleted instead; a later `migrate deploy` then re-creates the index.
+-- history row is deleted instead; a later `migrate deploy` then re-creates the index from its own next UTC day, so
+-- days the old app wrote while rolled back stay outside it. The older app ignores soft-deleted assignments, so the
+-- open assignments a retire revoked are deleted; completed ones were never revoked and stay.
 -- ROLLBACK SQL: DROP INDEX IF EXISTS "daily_challenges_one_active_per_day_key";
+-- ROLLBACK SQL: DELETE FROM "daily_challenge_assignments" a USING "daily_challenges" c WHERE a."challengeId" = c."id" AND c."isDeleted" = true AND a."isDeleted" = true AND a."completed" = false AND a."deletedAt" = c."deletedAt";
 -- ROLLBACK HISTORY SQL: DELETE FROM "_prisma_migrations" WHERE "migration_name" = '20261224000001_daily_challenge_one_per_day';
 DO $$
 DECLARE
