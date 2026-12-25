@@ -89,6 +89,7 @@ describe('SseController replaying a TTS batch to a late subscriber', () => {
       storyId: 'story-1',
       error: '1/3 paragraphs failed',
       finalized: '1',
+      finalizedStatus: TtsBatchStatus.COMPLETED,
     });
     hashes.set(`${TTS_BATCH_REDIS_PREFIX}:${BATCH}:completed`, {
       _placeholder: '',
