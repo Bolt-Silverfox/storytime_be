@@ -24,6 +24,7 @@ import {
   AuthSessionGuard,
   AuthenticatedRequest,
 } from '@/shared/guards/auth.guard';
+import { AdminGuard } from '@/shared/guards/admin.guard';
 
 import {
   AssignDailyChallengeDto,
@@ -47,6 +48,7 @@ export class StoryDailyChallengeController {
   ) {}
 
   // --- Daily Challenge ---
+  @UseGuards(AdminGuard)
   @Post('daily-challenge')
   @ApiOperation({ summary: 'Set daily challenge' })
   @ApiBody({ type: DailyChallengeDto })
@@ -62,6 +64,7 @@ export class StoryDailyChallengeController {
   }
 
   // --- Daily Challenge Assignment ---
+  @UseGuards(AdminGuard)
   @Post('daily-challenge/assign')
   @ApiOperation({ summary: 'Assign a daily challenge to a kid' })
   @ApiBody({ type: AssignDailyChallengeDto })
@@ -129,6 +132,7 @@ export class StoryDailyChallengeController {
     return assignment;
   }
 
+  @UseGuards(AdminGuard)
   @Post('daily-challenge/assign-all')
   @ApiOperation({
     summary: 'Assign daily challenge to all kids (admin/manual trigger)',
