@@ -16,6 +16,7 @@ import {
 import { DailyChallengeAssignment, DailyChallenge } from '@prisma/client';
 import {
   DailyChallengeCandidate,
+  DailyChallengeDay,
   DailyChallengeWithStoryVisibility,
 } from './repositories/story.repository.interface';
 import Redis from 'ioredis';
@@ -86,14 +87,15 @@ export class DailyChallengeService {
     if (!story || !story.isPublished) {
       throw new NotFoundException('Story not found');
     }
-    const day = startOfUtcDay(dto.challengeDate);
-    const created = await this.storyRepository.withDayRunLock(day, () =>
-      this.storyRepository.createDailyChallengeForDayIfAbsent(day, {
-        storyId: dto.storyId,
-        wordOfTheDay: dto.wordOfTheDay,
-        meaning: dto.meaning,
-      }),
-    );
+    const created =
+      await this.storyRepository.createDailyChallengeForDayIfAbsent(
+        startOfUtcDay(dto.challengeDate),
+        {
+          storyId: dto.storyId,
+          wordOfTheDay: dto.wordOfTheDay,
+          meaning: dto.meaning,
+        },
+      );
     if (!created) {
       throw new ConflictException(
         'A daily challenge already exists for this date',
@@ -185,16 +187,10 @@ export class DailyChallengeService {
 
   async assignDailyChallengeToAllKids() {
     const today = startOfUtcDay(new Date());
-    return this.storyRepository.withDayRunLock(today, () =>
-      this.assignDayToAllKids(today),
+    const challenge = await this.storyRepository.inDailyChallengeDay(
+      today,
+      (dayRepo) => this.resolveChallengeForDay(dayRepo, today),
     );
-  }
-
-  private async assignDayToAllKids(today: Date) {
-    const challenge =
-      (await this.findVisibleChallengeForDay(today)) ??
-      (await this.createChallengeForDay(today));
-    await this.storyRepository.revokeOpenAssignmentsOnRetiredChallenges();
     const kids = await this.storyRepository.findAllKids();
     if (!challenge) {
       if (kids.length > 0) {
@@ -254,43 +250,42 @@ export class DailyChallengeService {
       this.logger,
       DAILY_CHALLENGE_JOB,
       async () => {
-        await this.assignDailyChallengeToAllKids();
+        try {
+          await this.assignDailyChallengeToAllKids();
+        } catch (error) {
+          this.logger.error(
+            `Daily challenge run failed, retrying once: ${(error as Error).message}`,
+          );
+          await this.assignDailyChallengeToAllKids();
+        }
       },
       CRON_LOCK_DEADLINE_MS,
       'run',
     );
   }
 
-  private async findVisibleChallengeForDay(
+  private async resolveChallengeForDay(
+    dayRepo: DailyChallengeDay,
     day: Date,
   ): Promise<DailyChallenge | null> {
-    const active =
-      await this.storyRepository.findActiveDailyChallengesForDay(day);
     let visible: DailyChallenge | null = null;
-    for (const challenge of active) {
+    for (const challenge of await dayRepo.findActiveDailyChallengesForDay(
+      day,
+    )) {
       if (isVisible(challenge)) {
         visible ??= challenge;
       } else {
-        await this.retire(challenge);
+        this.logger.warn(
+          `Retiring daily challenge ${challenge.id}: story ${challenge.storyId} is no longer published`,
+        );
+        await dayRepo.retireDailyChallenge(challenge.id);
       }
     }
-    return visible;
-  }
+    await dayRepo.revokeOpenAssignmentsOnRetiredChallenges(day);
+    if (visible) return visible;
 
-  private async retire(challenge: DailyChallengeWithStoryVisibility) {
-    this.logger.warn(
-      `Retiring daily challenge ${challenge.id}: story ${challenge.storyId} is no longer published`,
-    );
-    await this.storyRepository.retireDailyChallenge(challenge.id);
-  }
-
-  private async createChallengeForDay(
-    day: Date,
-  ): Promise<DailyChallenge | null> {
-    const [candidates, lastUse] = await Promise.all([
-      this.storyRepository.findDailyChallengeCandidates(),
-      this.storyRepository.findDailyChallengeStoryLastUse(day),
-    ]);
+    const candidates = await dayRepo.findDailyChallengeCandidates();
+    const lastUse = await dayRepo.findDailyChallengeStoryLastUse(day);
     const story = pickStory(candidates, lastUse, day);
     if (!story) {
       this.logger.warn(
@@ -300,17 +295,13 @@ export class DailyChallengeService {
     }
 
     const description = story.description ?? '';
-    const challenge =
-      await this.storyRepository.findOrCreateDailyChallengeForDay(day, {
-        storyId: story.id,
-        wordOfTheDay: story.title,
-        meaning: description
-          ? description.split('. ')[0] + (description.includes('.') ? '.' : '')
-          : '',
-      });
-    if (isVisible(challenge)) return challenge;
-    await this.retire(challenge);
-    return null;
+    return dayRepo.createDailyChallenge(day, {
+      storyId: story.id,
+      wordOfTheDay: story.title,
+      meaning: description
+        ? description.split('. ')[0] + (description.includes('.') ? '.' : '')
+        : '',
+    });
   }
 
   // =====================

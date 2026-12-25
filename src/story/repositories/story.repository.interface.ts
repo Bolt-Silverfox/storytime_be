@@ -57,6 +57,22 @@ export type DailyChallengeWithStoryVisibility = DailyChallenge & {
   story: Pick<Story, 'isPublished' | 'isDeleted'>;
 };
 
+export interface DailyChallengeDay {
+  findActiveDailyChallengesForDay(
+    day: Date,
+  ): Promise<DailyChallengeWithStoryVisibility[]>;
+  retireDailyChallenge(challengeId: string): Promise<boolean>;
+  revokeOpenAssignmentsOnRetiredChallenges(day: Date): Promise<number>;
+  findDailyChallengeCandidates(): Promise<DailyChallengeCandidate[]>;
+  findDailyChallengeStoryLastUse(
+    day: Date,
+  ): Promise<{ storyId: string; lastUsedAt: Date }[]>;
+  createDailyChallenge(
+    day: Date,
+    data: { storyId: string; wordOfTheDay: string; meaning: string },
+  ): Promise<DailyChallengeWithStoryVisibility>;
+}
+
 export type DailyChallengeCandidate = Pick<
   Story,
   'id' | 'title' | 'description' | 'ageMin' | 'ageMax'
@@ -267,30 +283,10 @@ export interface IStoryRepository {
     data: { storyId: string; wordOfTheDay: string; meaning: string },
   ): Promise<DailyChallenge | null>;
 
-  findActiveDailyChallengeForDay(
+  inDailyChallengeDay<T>(
     day: Date,
-  ): Promise<DailyChallengeWithStoryVisibility | null>;
-
-  findActiveDailyChallengesForDay(
-    day: Date,
-  ): Promise<DailyChallengeWithStoryVisibility[]>;
-
-  withDayRunLock<T>(day: Date, run: () => Promise<T>): Promise<T>;
-
-  retireDailyChallenge(challengeId: string): Promise<boolean>;
-
-  revokeOpenAssignmentsOnRetiredChallenges(): Promise<number>;
-
-  findDailyChallengeCandidates(): Promise<DailyChallengeCandidate[]>;
-
-  findDailyChallengeStoryLastUse(
-    day: Date,
-  ): Promise<{ storyId: string; lastUsedAt: Date }[]>;
-
-  findOrCreateDailyChallengeForDay(
-    day: Date,
-    data: { storyId: string; wordOfTheDay: string; meaning: string },
-  ): Promise<DailyChallengeWithStoryVisibility>;
+    work: (dayRepo: DailyChallengeDay) => Promise<T>,
+  ): Promise<T>;
 
   findKidIdsAssignedToChallenge(challengeId: string): Promise<string[]>;
 

@@ -6,7 +6,10 @@ import {
   createLockObserver,
   untilBlockedByOrSettled,
 } from '@/shared/testing/lock-observer';
+import { ConflictException } from '@nestjs/common';
 import { PrismaStoryRepository } from './prisma-story.repository';
+import type { DailyChallengeDay } from './story.repository.interface';
+import { DailyChallengeService } from '../daily-challenge.service';
 import { PrismaDailyChallengeAssignmentRepository as AchievementAssignments } from '@/achievement-progress/repositories/prisma-daily-challenge-assignment.repository';
 import { PrismaDailyChallengeAssignmentRepository as ReportAssignments } from '@/reports/repositories/prisma-daily-challenge-assignment.repository';
 
@@ -227,7 +230,7 @@ describeDb('PrismaStoryRepository daily challenge (integration)', () => {
     const draft = await createStory({ isPublished: false });
     await repo.findOrCreateDailyChallengeForDay(day, content(draft));
 
-    const found = await repo.findActiveDailyChallengeForDay(day);
+    const [found] = await repo.findActiveDailyChallengesForDay(day);
 
     expect(found?.story).toEqual({ isPublished: false, isDeleted: false });
   });
@@ -384,7 +387,7 @@ describeDb('PrismaStoryRepository daily challenge (integration)', () => {
         });
       }
 
-      const found = await repo.findActiveDailyChallengeForDay(past);
+      const [found] = await repo.findActiveDailyChallengesForDay(past);
 
       expect(found?.id).toBe(low);
     });
@@ -491,33 +494,136 @@ describeDb('PrismaStoryRepository daily challenge (integration)', () => {
     expect(revoked?.deletedAt).toEqual(retired?.deletedAt);
   });
 
-  it('lets one run of a day in at a time', async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    let entered!: () => void;
-    const inFirst = new Promise<void>((resolve) => (entered = resolve));
-    const order: string[] = [];
+  describe('whole runs on a real database', () => {
+    const NOON = 12 * 3_600_000;
+    let otherKid: string;
 
-    const first = repo.withDayRunLock(day, async () => {
-      entered();
-      await gate;
-      order.push('first');
-    });
-    await inFirst;
-    const [holder] = await observer.$queryRaw<{ pid: number }[]>`
-      SELECT pid FROM pg_locks
-      WHERE locktype = 'advisory' AND granted AND objsubid = 1
-        AND objid = (hashtext(${`daily-challenge-run:${day.toISOString()}`})::bigint & 4294967295)::oid`;
-    const second = repo.withDayRunLock(day, () => {
-      order.push('second');
-      return Promise.resolve();
-    });
-    await untilBlockedByOrSettled(observer, holder.pid, second, 5_000);
+    const scopedService = (
+      only: { stories: string[] },
+      assign?: PrismaStoryRepository['findOrCreateDailyChallengeAssignment'],
+    ) => {
+      const scoped = Object.create(repo) as PrismaStoryRepository;
+      Object.assign(scoped, {
+        findAllKids: () =>
+          prisma.kid.findMany({ where: { id: { in: [kidId, otherKid] } } }),
+        inDailyChallengeDay: <T>(
+          d: Date,
+          work: (dayRepo: DailyChallengeDay) => Promise<T>,
+        ) =>
+          repo.inDailyChallengeDay(d, (dayRepo) =>
+            work({
+              ...dayRepo,
+              findDailyChallengeCandidates: async () =>
+                (await dayRepo.findDailyChallengeCandidates()).filter((s) =>
+                  only.stories.includes(s.id),
+                ),
+            }),
+          ),
+        ...(assign ? { findOrCreateDailyChallengeAssignment: assign } : {}),
+      });
+      return new DailyChallengeService(scoped, {} as never);
+    };
 
-    expect(order).toEqual([]);
-    release();
-    await Promise.all([first, second]);
-    expect(order).toEqual(['first', 'second']);
+    beforeEach(async () => {
+      otherKid = (
+        await prisma.kid.create({ data: { parentId: userId, name: 'K2' } })
+      ).id;
+      jest.useFakeTimers({
+        now: new Date(day.getTime() + 3 * 3_600_000),
+        advanceTimers: true,
+        doNotFake: [
+          'hrtime',
+          'nextTick',
+          'performance',
+          'queueMicrotask',
+          'setImmediate',
+          'clearImmediate',
+          'setInterval',
+          'clearInterval',
+          'setTimeout',
+          'clearTimeout',
+        ],
+      });
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    const activeAssignments = () =>
+      prisma.dailyChallengeAssignment.findMany({
+        where: { kidId: { in: [kidId, otherKid] }, isDeleted: false },
+      });
+
+    it('two overlapping runs leave one challenge and one assignment per kid', async () => {
+      const shown = await createStory();
+      const service = scopedService({ stories: [shown] });
+
+      const results = await Promise.all([
+        service.assignDailyChallengeToAllKids(),
+        service.assignDailyChallengeToAllKids(),
+      ]);
+
+      expect(results.map((r) => r.failed)).toEqual([0, 0]);
+      expect(results[0].assigned + results[1].assigned).toBe(2);
+      expect(await activeOnDay()).toBe(1);
+      const assignments = await activeAssignments();
+      expect(assignments.map((a) => a.kidId).sort()).toEqual(
+        [kidId, otherKid].sort(),
+      );
+      expect(new Set(assignments.map((a) => a.challengeId)).size).toBe(1);
+    });
+
+    it('an admin create for the day answers while a run is still assigning', async () => {
+      const shown = await createStory();
+      const adminStory = await createStory();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let reached!: () => void;
+      const atGate = new Promise<void>((resolve) => (reached = resolve));
+      const service = scopedService({ stories: [shown] }, async (k, c) => {
+        reached();
+        await gate;
+        return repo.findOrCreateDailyChallengeAssignment(k, c);
+      });
+
+      const run = service.assignDailyChallengeToAllKids();
+      await atGate;
+      await expect(
+        service.setDailyChallenge({
+          storyId: adminStory,
+          challengeDate: new Date(day.getTime() + NOON),
+          wordOfTheDay: 'w',
+          meaning: 'm',
+        }),
+      ).rejects.toThrow(ConflictException);
+      release();
+
+      await expect(run).resolves.toEqual({ assigned: 2, failed: 0 });
+      expect(await activeOnDay()).toBe(1);
+    });
+  });
+
+  it('the sweep leaves open assignments of challenges deleted on other days alone', async () => {
+    const earlier = await prisma.dailyChallenge.create({
+      data: {
+        ...content(await createStory()),
+        challengeDate: new Date(day.getTime() - 86_400_000),
+        isDeleted: true,
+        deletedAt: new Date('2025-01-01T00:00:00.000Z'),
+      },
+    });
+    const kept = await prisma.dailyChallengeAssignment.create({
+      data: { kidId, challengeId: earlier.id },
+    });
+
+    await repo.revokeOpenAssignmentsOnRetiredChallenges(day);
+
+    expect(
+      await prisma.dailyChallengeAssignment.findUnique({
+        where: { id: kept.id },
+      }),
+    ).toMatchObject({ isDeleted: false, deletedAt: null });
   });
 
   it('admin create replaces a hidden challenge on its day and revokes its open work', async () => {
@@ -595,7 +701,7 @@ describeDb('PrismaStoryRepository daily challenge (integration)', () => {
         count: 0,
       });
 
-      await repo.revokeOpenAssignmentsOnRetiredChallenges();
+      await repo.revokeOpenAssignmentsOnRetiredChallenges(day);
 
       const [row, retired] = await Promise.all([
         prisma.dailyChallengeAssignment.findUnique({
@@ -610,7 +716,7 @@ describeDb('PrismaStoryRepository daily challenge (integration)', () => {
     it('stays in history when completed', async () => {
       const { legacy } = await retiredWithLegacyRow(true);
 
-      await repo.revokeOpenAssignmentsOnRetiredChallenges();
+      await repo.revokeOpenAssignmentsOnRetiredChallenges(day);
 
       expect(
         (await repo.findDailyChallengeAssignmentsForKid(kidId)).map(

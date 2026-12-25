@@ -228,6 +228,27 @@ describe('runExclusive on the notification Redis client', () => {
     expect(runs[1]).toHaveBeenCalled();
   });
 
+  it('releases a stalled lock request once the client reconnects when the first release is refused', async () => {
+    const fake = Object.assign(new EventEmitter(), {
+      status: 'ready',
+      connect: jest.fn(),
+      set: jest.fn(() => new Promise<never>(() => undefined)),
+      eval: jest
+        .fn()
+        .mockRejectedValueOnce(new Error("Stream isn't writeable"))
+        .mockResolvedValue(1),
+    });
+    const run = jest.fn().mockResolvedValue(undefined);
+
+    await runExclusive(fake as never, logger, 'job', run, 50);
+    await new Promise((resolve) => setImmediate(resolve));
+    fake.emit('ready');
+
+    expect(run).not.toHaveBeenCalled();
+    expect(fake.eval).toHaveBeenCalledTimes(2);
+    expect(fake.eval.mock.calls[1]).toEqual(fake.eval.mock.calls[0]);
+  });
+
   describe('against a Redis that stalls after the connection is ready', () => {
     let fake: FakeRedis;
 

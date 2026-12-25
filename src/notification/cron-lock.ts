@@ -31,6 +31,26 @@ const beforeDeadline = <T>(promise: Promise<T>, deadline: number) => {
   return Promise.race([promise, expiry]).finally(() => clearTimeout(timer));
 };
 
+const releaseWhenPossible = (
+  redis: LockClient,
+  lockKey: string,
+  token: string,
+) => {
+  const release = () => redis.eval(RELEASE_IF_OWNER, 1, lockKey, token);
+  release().catch(() => {
+    const retry = () => {
+      clearTimeout(expiry);
+      release().catch(() => undefined);
+    };
+    const expiry = setTimeout(
+      () => redis.off('ready', retry),
+      CRON_LOCK_TTL_SECONDS * 1000,
+    );
+    expiry.unref();
+    redis.once('ready', retry);
+  });
+};
+
 const untilReady = (redis: LockClient, deadline: number): Promise<void> => {
   if (redis.status === 'ready') return Promise.resolve();
   if (redis.status === 'wait') redis.connect().catch(() => undefined);
@@ -84,7 +104,7 @@ export async function runExclusive(
       acquired = await beforeDeadline(request, deadline);
     } catch (err) {
       request.catch(() => undefined);
-      redis.eval(RELEASE_IF_OWNER, 1, lockKey, token).catch(() => undefined);
+      releaseWhenPossible(redis, lockKey, token);
       throw err;
     }
   } catch (err) {
