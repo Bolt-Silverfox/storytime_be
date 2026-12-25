@@ -275,7 +275,11 @@ export interface IStoryRepository {
     day: Date,
   ): Promise<DailyChallengeWithStoryVisibility[]>;
 
+  withDayRunLock<T>(day: Date, run: () => Promise<T>): Promise<T>;
+
   retireDailyChallenge(challengeId: string): Promise<boolean>;
+
+  revokeOpenAssignmentsOnRetiredChallenges(): Promise<number>;
 
   findDailyChallengeCandidates(): Promise<DailyChallengeCandidate[]>;
 

@@ -170,6 +170,17 @@ describe('runExclusive on the notification Redis client', () => {
     ).toBe(0);
   }, 10_000);
 
+  it('runs a job that tolerates an unavailable Redis when Redis never answers', async () => {
+    client = factory({
+      get: () => `redis://127.0.0.1:${port}`,
+    } as unknown as ConfigService);
+    const run = jest.fn().mockResolvedValue(undefined);
+
+    await runExclusive(client, logger, 'job', run, 500, 'run');
+
+    expect(run).toHaveBeenCalledTimes(1);
+  }, 10_000);
+
   it('rejects a command sent before the connection is ready instead of queueing it', async () => {
     client = factory({
       get: () => `redis://127.0.0.1:${port}`,
@@ -262,6 +273,28 @@ describe('runExclusive on the notification Redis client', () => {
       fake.resume();
       await client.ping();
 
+      expect(fake.store.get('cron-lock:job')).toBe('other-worker');
+    });
+
+    it('runs a job that tolerates an unavailable Redis after a stalled lock request, and leaves no lock behind', async () => {
+      fake.paused = true;
+      const run = jest.fn().mockResolvedValue(undefined);
+
+      await runExclusive(client, logger, 'job', run, 500, 'run');
+      fake.resume();
+      await client.ping();
+
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(fake.store.has('cron-lock:job')).toBe(false);
+    });
+
+    it('still skips a job that tolerates an unavailable Redis when another worker holds the lock', async () => {
+      fake.store.set('cron-lock:job', 'other-worker');
+      const run = jest.fn().mockResolvedValue(undefined);
+
+      await runExclusive(client, logger, 'job', run, 2_000, 'run');
+
+      expect(run).not.toHaveBeenCalled();
       expect(fake.store.get('cron-lock:job')).toBe('other-worker');
     });
 

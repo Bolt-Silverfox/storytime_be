@@ -20,6 +20,9 @@ describe('publication boundary on daily challenge, restriction and recommendatio
     const build = (found: unknown) => {
       const repo = {
         findStoryById: jest.fn().mockResolvedValue(found),
+        withDayRunLock: jest.fn((_day: Date, run: () => Promise<unknown>) =>
+          run(),
+        ),
         createDailyChallengeForDayIfAbsent: jest
           .fn()
           .mockResolvedValue({ id: 'c1' }),

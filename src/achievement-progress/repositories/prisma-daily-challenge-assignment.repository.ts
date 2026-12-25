@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
 import type { IDailyChallengeAssignmentRepository } from './daily-challenge-assignment.repository.interface';
 import type { DailyChallengeAssignment } from '@prisma/client';
+import { liveDailyChallengeAssignment } from '@/story/repositories/live-daily-challenge-assignment';
 
 @Injectable()
 export class PrismaDailyChallengeAssignmentRepository implements IDailyChallengeAssignmentRepository {
@@ -23,7 +24,12 @@ export class PrismaDailyChallengeAssignmentRepository implements IDailyChallenge
   ): Promise<{ count: number }> {
     // Use updateMany since there's no unique constraint
     return this.prisma.dailyChallengeAssignment.updateMany({
-      where: { kidId, challengeId, isDeleted: false },
+      where: {
+        kidId,
+        challengeId,
+        isDeleted: false,
+        challenge: { isDeleted: false },
+      },
       data: {
         completed: true,
         completedAt: new Date(),
@@ -36,7 +42,7 @@ export class PrismaDailyChallengeAssignmentRepository implements IDailyChallenge
     challengeId: string,
   ): Promise<DailyChallengeAssignment | null> {
     return this.prisma.dailyChallengeAssignment.findFirst({
-      where: { kidId, challengeId, isDeleted: false },
+      where: { kidId, challengeId, ...liveDailyChallengeAssignment },
       orderBy: [{ assignedAt: 'asc' }, { id: 'asc' }],
     });
   }

@@ -20,7 +20,7 @@ import {
 } from './repositories/story.repository.interface';
 import Redis from 'ioredis';
 import { NOTIFICATION_REDIS } from '@/notification/notification-redis.provider';
-import { runExclusive } from '@/notification/cron-lock';
+import { CRON_LOCK_DEADLINE_MS, runExclusive } from '@/notification/cron-lock';
 
 const DAILY_CHALLENGE_JOB = 'dailyChallengeAssignment';
 export const DAILY_CHALLENGE_NO_REPEAT_DAYS = 30;
@@ -86,15 +86,14 @@ export class DailyChallengeService {
     if (!story || !story.isPublished) {
       throw new NotFoundException('Story not found');
     }
-    const created =
-      await this.storyRepository.createDailyChallengeForDayIfAbsent(
-        startOfUtcDay(dto.challengeDate),
-        {
-          storyId: dto.storyId,
-          wordOfTheDay: dto.wordOfTheDay,
-          meaning: dto.meaning,
-        },
-      );
+    const day = startOfUtcDay(dto.challengeDate);
+    const created = await this.storyRepository.withDayRunLock(day, () =>
+      this.storyRepository.createDailyChallengeForDayIfAbsent(day, {
+        storyId: dto.storyId,
+        wordOfTheDay: dto.wordOfTheDay,
+        meaning: dto.meaning,
+      }),
+    );
     if (!created) {
       throw new ConflictException(
         'A daily challenge already exists for this date',
@@ -186,15 +185,28 @@ export class DailyChallengeService {
 
   async assignDailyChallengeToAllKids() {
     const today = startOfUtcDay(new Date());
+    return this.storyRepository.withDayRunLock(today, () =>
+      this.assignDayToAllKids(today),
+    );
+  }
+
+  private async assignDayToAllKids(today: Date) {
     const challenge =
       (await this.findVisibleChallengeForDay(today)) ??
       (await this.createChallengeForDay(today));
-    if (!challenge) return { assigned: 0, failed: 0 };
+    await this.storyRepository.revokeOpenAssignmentsOnRetiredChallenges();
+    const kids = await this.storyRepository.findAllKids();
+    if (!challenge) {
+      if (kids.length > 0) {
+        this.logger.error(
+          `No daily challenge for ${today.toISOString()}: ${kids.length} kids not assigned`,
+        );
+      }
+      return { assigned: 0, failed: kids.length };
+    }
 
-    const [kids, assignedKidIds] = await Promise.all([
-      this.storyRepository.findAllKids(),
-      this.storyRepository.findKidIdsAssignedToChallenge(challenge.id),
-    ]);
+    const assignedKidIds =
+      await this.storyRepository.findKidIdsAssignedToChallenge(challenge.id);
     const alreadyAssigned = new Set(assignedKidIds);
 
     let totalAssigned = 0;
@@ -208,7 +220,14 @@ export class DailyChallengeService {
             kid.id,
             challenge.id,
           );
-        if (result?.created) totalAssigned++;
+        if (!result) {
+          failed++;
+          this.logger.warn(
+            `Daily challenge ${challenge.id} was retired before kid ${kid.id.substring(0, 8)} was assigned`,
+          );
+        } else if (result.created) {
+          totalAssigned++;
+        }
       } catch (error) {
         failed++;
         this.logger.error(
@@ -237,6 +256,8 @@ export class DailyChallengeService {
       async () => {
         await this.assignDailyChallengeToAllKids();
       },
+      CRON_LOCK_DEADLINE_MS,
+      'run',
     );
   }
 

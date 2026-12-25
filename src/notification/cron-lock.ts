@@ -65,6 +65,7 @@ export async function runExclusive(
   jobName: string,
   run: () => Promise<void>,
   deadlineMs = CRON_LOCK_DEADLINE_MS,
+  whenUnavailable: 'skip' | 'run' = 'skip',
 ): Promise<void> {
   const lockKey = `cron-lock:${jobName}`;
   const token = `${process.pid}:${randomUUID()}`;
@@ -88,10 +89,11 @@ export async function runExclusive(
     }
   } catch (err) {
     logger.error(
-      `${jobName}: failed to acquire cron lock, skipping run: ${
-        (err as Error).message
-      }`,
+      `${jobName}: failed to acquire cron lock, ${
+        whenUnavailable === 'run' ? 'running without it' : 'skipping run'
+      }: ${(err as Error).message}`,
     );
+    if (whenUnavailable === 'run') await run();
     return;
   }
 

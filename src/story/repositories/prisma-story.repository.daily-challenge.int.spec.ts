@@ -457,6 +457,172 @@ describeDb('PrismaStoryRepository daily challenge (integration)', () => {
     expect(await activeOnDay()).toBe(1);
   });
 
+  it("a second retire of the same challenge changes nothing, so its assignments keep the challenge's deletion time", async () => {
+    const storyId = await createStory({ isPublished: false });
+    const challenge = await repo.findOrCreateDailyChallengeForDay(
+      day,
+      content(storyId),
+    );
+    await prisma.dailyChallengeAssignment.create({
+      data: { kidId, challengeId: challenge.id },
+    });
+    let racing: Promise<boolean[]> | undefined;
+
+    await raw.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "daily_challenges" WHERE "id" = ${challenge.id} FOR UPDATE`;
+      const [{ pid }] = await tx.$queryRaw<
+        { pid: number }[]
+      >`SELECT pg_backend_pid() AS pid`;
+      const first = repo.retireDailyChallenge(challenge.id);
+      await untilBlockedByOrSettled(observer, pid, first, 5_000);
+      const second = repo.retireDailyChallenge(challenge.id);
+      await untilBlockedByOrSettled(observer, pid, second, 5_000);
+      racing = Promise.all([first, second]);
+    });
+
+    expect((await racing)?.filter(Boolean)).toHaveLength(1);
+    const retired = await prisma.dailyChallenge.findUnique({
+      where: { id: challenge.id },
+    });
+    const revoked = await prisma.dailyChallengeAssignment.findFirst({
+      where: { kidId },
+    });
+    expect(revoked?.isDeleted).toBe(true);
+    expect(revoked?.deletedAt).toEqual(retired?.deletedAt);
+  });
+
+  it('lets one run of a day in at a time', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let entered!: () => void;
+    const inFirst = new Promise<void>((resolve) => (entered = resolve));
+    const order: string[] = [];
+
+    const first = repo.withDayRunLock(day, async () => {
+      entered();
+      await gate;
+      order.push('first');
+    });
+    await inFirst;
+    const [holder] = await observer.$queryRaw<{ pid: number }[]>`
+      SELECT pid FROM pg_locks
+      WHERE locktype = 'advisory' AND granted AND objsubid = 1
+        AND objid = (hashtext(${`daily-challenge-run:${day.toISOString()}`})::bigint & 4294967295)::oid`;
+    const second = repo.withDayRunLock(day, () => {
+      order.push('second');
+      return Promise.resolve();
+    });
+    await untilBlockedByOrSettled(observer, holder.pid, second, 5_000);
+
+    expect(order).toEqual([]);
+    release();
+    await Promise.all([first, second]);
+    expect(order).toEqual(['first', 'second']);
+  });
+
+  it('admin create replaces a hidden challenge on its day and revokes its open work', async () => {
+    const hidden = await createStory({ isPublished: false });
+    const replacement = await createStory();
+    const old = await repo.findOrCreateDailyChallengeForDay(
+      day,
+      content(hidden),
+    );
+    await prisma.dailyChallengeAssignment.create({
+      data: { kidId, challengeId: old.id },
+    });
+
+    const created = await repo.createDailyChallengeForDayIfAbsent(
+      day,
+      content(replacement),
+    );
+
+    expect(created?.storyId).toBe(replacement);
+    expect(await activeOnDay()).toBe(1);
+    expect(
+      await prisma.dailyChallengeAssignment.count({
+        where: { kidId, isDeleted: false },
+      }),
+    ).toBe(0);
+  });
+
+  it('admin create still refuses a day whose challenge is visible', async () => {
+    const shown = await createStory();
+    await repo.findOrCreateDailyChallengeForDay(day, content(shown));
+
+    await expect(
+      repo.createDailyChallengeForDayIfAbsent(
+        day,
+        content(await createStory()),
+      ),
+    ).resolves.toBeNull();
+    expect(await activeOnDay()).toBe(1);
+  });
+
+  describe('an assignment written the old way on a retired challenge', () => {
+    const retiredWithLegacyRow = async (completed: boolean) => {
+      const challenge = await repo.findOrCreateDailyChallengeForDay(
+        day,
+        content(await createStory({ isPublished: false })),
+      );
+      await repo.retireDailyChallenge(challenge.id);
+      const legacy = await prisma.dailyChallengeAssignment.create({
+        data: {
+          kidId,
+          challengeId: challenge.id,
+          completed,
+          completedAt: completed ? new Date() : null,
+        },
+      });
+      return { challenge, legacy };
+    };
+
+    it('is revoked when open: hidden from history, by-id reads and completion, then swept with the challenge deletion time', async () => {
+      const { challenge, legacy } = await retiredWithLegacyRow(false);
+      const achievements = new AchievementAssignments(prisma);
+
+      expect(await repo.findDailyChallengeAssignmentsForKid(kidId)).toEqual([]);
+      expect(await repo.findDailyChallengeAssignmentById(legacy.id)).toBeNull();
+      await expect(
+        repo.updateDailyChallengeAssignment(legacy.id, {
+          completed: true,
+          completedAt: new Date(),
+        }),
+      ).rejects.toThrow();
+      expect(
+        await achievements.findFirstByKidAndChallenge(kidId, challenge.id),
+      ).toBeNull();
+      expect(await achievements.markCompleted(kidId, challenge.id)).toEqual({
+        count: 0,
+      });
+
+      await repo.revokeOpenAssignmentsOnRetiredChallenges();
+
+      const [row, retired] = await Promise.all([
+        prisma.dailyChallengeAssignment.findUnique({
+          where: { id: legacy.id },
+        }),
+        prisma.dailyChallenge.findUnique({ where: { id: challenge.id } }),
+      ]);
+      expect(row?.isDeleted).toBe(true);
+      expect(row?.deletedAt).toEqual(retired?.deletedAt);
+    });
+
+    it('stays in history when completed', async () => {
+      const { legacy } = await retiredWithLegacyRow(true);
+
+      await repo.revokeOpenAssignmentsOnRetiredChallenges();
+
+      expect(
+        (await repo.findDailyChallengeAssignmentsForKid(kidId)).map(
+          (a) => a.id,
+        ),
+      ).toEqual([legacy.id]);
+      expect(
+        await repo.findDailyChallengeAssignmentById(legacy.id),
+      ).not.toBeNull();
+    });
+  });
+
   it('finds a challenge by its UTC day whatever time it was stored at', async () => {
     const storyId = await createStory();
     await prisma.dailyChallenge.create({

@@ -60,6 +60,10 @@ const makeRepo = () => ({
   findWeeklyDailyChallengeAssignments: jest.fn().mockResolvedValue([]),
   findKidById: jest.fn().mockResolvedValue({ id: 'k1' }),
   findStoryById: jest.fn().mockResolvedValue({ id: 's1', isPublished: true }),
+  withDayRunLock: jest
+    .fn()
+    .mockImplementation((_day: Date, run: () => Promise<unknown>) => run()),
+  revokeOpenAssignmentsOnRetiredChallenges: jest.fn().mockResolvedValue(0),
   createDailyChallengeForDayIfAbsent: jest
     .fn()
     .mockImplementation((day: Date, data: object) =>
@@ -137,17 +141,23 @@ describe('daily challenge job', () => {
       expect(repo.findOrCreateDailyChallengeForDay).not.toHaveBeenCalled();
     });
 
-    it('skips when Redis is unreachable', async () => {
+    it('runs under the database lock when Redis is unreachable', async () => {
       const { repo, service } = build(makeRepo(), {
         status: 'ready',
         eval: jest.fn().mockResolvedValue(0),
         set: jest.fn().mockRejectedValue(new Error('redis down')),
       });
       jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
-      await expect(service.handleDailyChallengeAssignment()).resolves.toBe(
-        undefined,
+
+      await service.handleDailyChallengeAssignment();
+
+      expect(repo.withDayRunLock).toHaveBeenCalledWith(
+        TODAY,
+        expect.any(Function),
       );
-      expect(repo.findOrCreateDailyChallengeForDay).not.toHaveBeenCalled();
+      expect(repo.findOrCreateDailyChallengeAssignment).toHaveBeenCalledTimes(
+        2,
+      );
     });
   });
 
@@ -239,18 +249,18 @@ describe('daily challenge job', () => {
       expect(chosenStoryId(repo)).toBe('toddler');
     });
 
-    it('counts a kid skipped when the challenge was retired mid-run', async () => {
+    it('counts a kid the retired challenge refused as not assigned', async () => {
       const repo = makeRepo();
       repo.findOrCreateDailyChallengeAssignment.mockResolvedValueOnce(null);
       const log = jest.spyOn(Logger.prototype, 'log');
-      const error = jest.spyOn(Logger.prototype, 'error');
       const { service } = build(repo);
 
-      await service.assignDailyChallengeToAllKids();
-
-      expect(error).not.toHaveBeenCalled();
+      await expect(service.assignDailyChallengeToAllKids()).resolves.toEqual({
+        assigned: 1,
+        failed: 1,
+      });
       expect(log).toHaveBeenCalledWith(
-        expect.stringMatching(/: 1 new assignments, 0 failed$/),
+        expect.stringMatching(/: 1 new assignments, 1 failed$/),
       );
     });
 
@@ -262,7 +272,7 @@ describe('daily challenge job', () => {
 
       await expect(service.assignDailyChallengeToAllKids()).resolves.toEqual({
         assigned: 0,
-        failed: 0,
+        failed: 2,
       });
 
       expect(repo.findOrCreateDailyChallengeForDay).not.toHaveBeenCalled();
@@ -438,9 +448,112 @@ describe('daily challenge job', () => {
 
       await expect(service.assignDailyChallengeToAllKids()).resolves.toEqual({
         assigned: 0,
-        failed: 0,
+        failed: 2,
       });
       expect(repo.findOrCreateDailyChallengeAssignment).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('one run at a time per UTC day', () => {
+    const callsOutsideTheLock = (repo: ReturnType<typeof makeRepo>) => {
+      let held = false;
+      const outside: string[] = [];
+      for (const [name, fn] of Object.entries(repo)) {
+        if (name === 'withDayRunLock') continue;
+        const impl = fn.getMockImplementation();
+        fn.mockImplementation((...args: unknown[]) => {
+          if (!held) outside.push(name);
+          return impl?.(...args);
+        });
+      }
+      repo.withDayRunLock.mockImplementation(
+        async (_day: Date, run: () => Promise<unknown>) => {
+          held = true;
+          try {
+            return await run();
+          } finally {
+            held = false;
+          }
+        },
+      );
+      return outside;
+    };
+
+    it('picks, retires, assigns and cleans up under the lock of the day', async () => {
+      const repo = makeRepo();
+      repo.findActiveDailyChallengesForDay.mockResolvedValue([
+        {
+          id: 'stale',
+          storyId: 'gone',
+          story: { isPublished: false, isDeleted: false },
+        },
+      ]);
+      const outside = callsOutsideTheLock(repo);
+      const { service } = build(repo);
+
+      await service.assignDailyChallengeToAllKids();
+
+      expect(repo.withDayRunLock).toHaveBeenCalledWith(
+        TODAY,
+        expect.any(Function),
+      );
+      expect(repo.retireDailyChallenge).toHaveBeenCalledWith('stale');
+      expect(repo.revokeOpenAssignmentsOnRetiredChallenges).toHaveBeenCalled();
+      expect(outside).toEqual([]);
+    });
+
+    it('creates an admin challenge under the lock of its day', async () => {
+      const repo = makeRepo();
+      const outside = callsOutsideTheLock(repo);
+      const { service } = build(repo);
+
+      await service.setDailyChallenge({
+        storyId: 's1',
+        challengeDate: new Date('2026-12-31T15:30:00.000Z'),
+        wordOfTheDay: 'w',
+        meaning: 'm',
+      });
+
+      expect(repo.withDayRunLock).toHaveBeenCalledWith(
+        new Date('2026-12-31T00:00:00.000Z'),
+        expect.any(Function),
+      );
+      expect(outside).not.toContain('createDailyChallengeForDayIfAbsent');
+    });
+
+    it('starts an overlapping run only after the first one finished', async () => {
+      const repo = makeRepo();
+      let queue = Promise.resolve();
+      repo.withDayRunLock.mockImplementation(
+        (_day: Date, run: () => Promise<unknown>) => {
+          const result = queue.then(run);
+          queue = result.then(
+            () => undefined,
+            () => undefined,
+          );
+          return result;
+        },
+      );
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const defaultAssign =
+        repo.findOrCreateDailyChallengeAssignment.getMockImplementation()!;
+      repo.findOrCreateDailyChallengeAssignment.mockImplementationOnce(
+        async (kidId: string, challengeId: string) => {
+          await gate;
+          return defaultAssign(kidId, challengeId);
+        },
+      );
+      const { service } = build(repo);
+
+      const first = service.assignDailyChallengeToAllKids();
+      const second = service.assignDailyChallengeToAllKids();
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(repo.findActiveDailyChallengesForDay).toHaveBeenCalledTimes(1);
+      release();
+      await Promise.all([first, second]);
+      expect(repo.findActiveDailyChallengesForDay).toHaveBeenCalledTimes(2);
     });
   });
 
