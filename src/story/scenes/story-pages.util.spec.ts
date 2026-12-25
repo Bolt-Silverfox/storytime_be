@@ -71,12 +71,9 @@ describe('story-pages.util', () => {
       ['not covering last page', [{ startPage: 0, endPage: 3 }], 5],
       ['story with no pages', [{ startPage: 0, endPage: 0 }], 0],
     ])('rejects %s', (_name, ranges, pageCount) => {
-      expect(
-        validateSceneRanges(
-          ranges as { startPage: number; endPage: number }[],
-          pageCount,
-        ),
-      ).toEqual(expect.any(String));
+      expect(validateSceneRanges(ranges, pageCount)).toEqual(
+        expect.any(String),
+      );
     });
   });
 });

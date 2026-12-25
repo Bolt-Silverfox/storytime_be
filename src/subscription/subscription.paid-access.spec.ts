@@ -48,7 +48,7 @@ describe('hasPaidAccess', () => {
     ],
     ['null', null, false],
   ])('%s -> %s', (_n, sub, expected) => {
-    expect(hasPaidAccess(sub as never)).toBe(expected);
+    expect(hasPaidAccess(sub)).toBe(expected);
   });
 });
 
