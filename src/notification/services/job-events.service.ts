@@ -45,6 +45,15 @@ export interface SseMessageEvent {
   retry?: number;
 }
 
+export const REPLAY_SNAPSHOT_TIMEOUT_MS = 5_000;
+
+const isTerminal = (event: JobEvent): boolean =>
+  event.type === JobEventType.COMPLETED || event.type === JobEventType.FAILED;
+
+export interface JobReplaySource {
+  snapshot(jobId: string, userId: string): Promise<JobEvent[] | null>;
+}
+
 /**
  * Job Events Service
  * Manages SSE connections and broadcasts job events to connected clients
@@ -53,6 +62,12 @@ export interface SseMessageEvent {
 export class JobEventsService {
   private readonly logger = new Logger(JobEventsService.name);
   private readonly eventSubject = new Subject<JobEvent>();
+
+  private replaySource?: JobReplaySource;
+
+  registerReplaySource(source: JobReplaySource): void {
+    this.replaySource = source;
+  }
 
   /**
    * Emit a job event to all subscribers
@@ -217,10 +232,89 @@ export class JobEventsService {
   ): Observable<SseMessageEvent> {
     this.logger.log(`User ${userId} subscribed to job ${jobId} events via SSE`);
 
-    return this.eventSubject.asObservable().pipe(
-      filter((event) => event.jobId === jobId && event.userId === userId),
-      map((event) => this.formatSseMessage(event)),
-    );
+    const live$ = this.eventSubject
+      .asObservable()
+      .pipe(
+        filter((event) => event.jobId === jobId && event.userId === userId),
+      );
+
+    return new Observable<JobEvent>((subscriber) => {
+      const deliveredParagraphs = new Set<number>();
+      let terminalDelivered = false;
+      let highestProgress = 0;
+      const deliver = (event: JobEvent): void => {
+        if (isTerminal(event)) {
+          if (terminalDelivered) return;
+          terminalDelivered = true;
+        } else {
+          const index = event.result?.paragraphIndex;
+          if (typeof index === 'number') {
+            if (deliveredParagraphs.has(index)) return;
+            deliveredParagraphs.add(index);
+          }
+          const { progress } = event;
+          if (typeof progress === 'number') {
+            if (progress < highestProgress) {
+              event = { ...event, progress: highestProgress };
+            } else {
+              highestProgress = progress;
+            }
+          }
+        }
+        subscriber.next(event);
+      };
+
+      let buffered: JobEvent[] | null = [];
+      const liveSubscription = live$.subscribe((event) => {
+        if (buffered) buffered.push(event);
+        else deliver(event);
+      });
+
+      void this.loadSnapshot(jobId, userId).then((snapshot) => {
+        if (subscriber.closed || !buffered) return;
+        const pending = buffered;
+        buffered = null;
+        const replayedTerminal = snapshot.find(isTerminal);
+        snapshot.filter((event) => !isTerminal(event)).forEach(deliver);
+        if (replayedTerminal) {
+          pending.filter((event) => !isTerminal(event)).forEach(deliver);
+          deliver(replayedTerminal);
+        } else {
+          pending.forEach(deliver);
+        }
+      });
+
+      return () => liveSubscription.unsubscribe();
+    }).pipe(map((event) => this.formatSseMessage(event)));
+  }
+
+  private async loadSnapshot(
+    jobId: string,
+    userId: string,
+  ): Promise<JobEvent[]> {
+    if (!this.replaySource) return [];
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error('snapshot timed out')),
+        REPLAY_SNAPSHOT_TIMEOUT_MS,
+      );
+    });
+    try {
+      return (
+        (await Promise.race([
+          this.replaySource.snapshot(jobId, userId),
+          timedOut,
+        ])) ?? []
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Could not replay state for job ${jobId}: ${(error as Error).message}`,
+      );
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**

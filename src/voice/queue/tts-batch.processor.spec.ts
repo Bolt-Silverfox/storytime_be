@@ -1,6 +1,10 @@
 import { Job } from 'bullmq';
-import { TtsBatchProcessor } from './tts-batch.processor';
+import {
+  META_WRITE_TIMEOUT_MS,
+  TtsBatchProcessor,
+} from './tts-batch.processor';
 import { TtsBatchJobData, TtsBatchStatus } from './tts-batch-job.interface';
+import { MAX_RETRY_GENERATIONS } from './tts-batch-queue.constants';
 
 const makeJob = (
   overrides: Partial<TtsBatchJobData> = {},
@@ -27,6 +31,7 @@ describe('TtsBatchProcessor', () => {
     updateBatchMeta: jest.Mock;
     getBatchStatus: jest.Mock;
     queueRetryBatch: jest.Mock;
+    hasPendingRetry: jest.Mock;
   };
   let ttsService: { generateSingleParagraphTTS: jest.Mock };
   let jobEvents: {
@@ -43,6 +48,7 @@ describe('TtsBatchProcessor', () => {
       // Null snapshot → final status falls back to this run's local counts.
       getBatchStatus: jest.fn().mockResolvedValue(null),
       queueRetryBatch: jest.fn().mockResolvedValue(undefined),
+      hasPendingRetry: jest.fn().mockResolvedValue(false),
     };
     ttsService = { generateSingleParagraphTTS: jest.fn() };
     jobEvents = {
@@ -258,6 +264,251 @@ describe('TtsBatchProcessor', () => {
       expect(jobEvents.emitVoiceBatchCompleted).not.toHaveBeenCalled();
       expect(jobEvents.emitFailed).not.toHaveBeenCalled();
     });
+
+    it('records the batch as finalized when the terminal event is sent', async () => {
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/0',
+      });
+
+      await processor.process(makeJob());
+
+      expect(queueService.updateBatchMeta).toHaveBeenCalledWith(
+        'batch-1',
+        0,
+        expect.objectContaining({ finalized: true }),
+      );
+      expect(
+        queueService.updateBatchMeta.mock.invocationCallOrder[0],
+      ).toBeLessThan(
+        jobEvents.emitVoiceBatchCompleted.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('reports retry-generation progress on the same whole-batch basis as replay', async () => {
+      queueService.getBatchStatus.mockResolvedValue({
+        status: TtsBatchStatus.COMPLETED,
+        completedParagraphs: [
+          { index: 0, audioUrl: 'https://audio/0' },
+          { index: 1, audioUrl: 'https://audio/1' },
+        ],
+        failedParagraphs: [2],
+        totalQueued: 3,
+      });
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/2',
+      });
+
+      await processor.process(
+        makeJob({
+          paragraphs: [{ index: 2, text: 'c', hash: 'h2' }],
+          totalParagraphs: 5,
+          retryGeneration: 1,
+        }),
+      );
+
+      expect(jobEvents.emitVoiceParagraphReady).toHaveBeenCalledWith(
+        'batch-1',
+        'user-1',
+        2,
+        'https://audio/2',
+        60,
+      );
+    });
+
+    it('does not record the batch as finalized while a self-heal retry is scheduled', async () => {
+      ttsService.generateSingleParagraphTTS.mockRejectedValue({ status: 400 });
+
+      await processor.process(makeJob({ retryGeneration: 0 }));
+
+      expect(queueService.updateBatchMeta).toHaveBeenCalledWith(
+        'batch-1',
+        0,
+        expect.objectContaining({ finalized: false }),
+      );
+    });
+
+    it('never reports less progress than replay while a retry generation heals still-failed paragraphs', async () => {
+      queueService.getBatchStatus.mockResolvedValue({
+        status: TtsBatchStatus.COMPLETED,
+        completedParagraphs: [0, 1, 2, 3].map((index) => ({
+          index,
+          audioUrl: `https://audio/${index}`,
+        })),
+        failedParagraphs: [4, 5],
+        totalQueued: 6,
+      });
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/healed',
+      });
+
+      await processor.process(
+        makeJob({
+          paragraphs: [
+            { index: 4, text: 'e', hash: 'h4' },
+            { index: 5, text: 'f', hash: 'h5' },
+          ],
+          totalParagraphs: 6,
+          retryGeneration: 1,
+        }),
+      );
+
+      const progress = jobEvents.emitVoiceParagraphReady.mock.calls.map(
+        (call) => call[4] as number,
+      );
+      expect(progress).toEqual([99, 99]);
+    });
+
+    it('counts a paragraph that failed earlier in the same run toward later progress', async () => {
+      ttsService.generateSingleParagraphTTS.mockImplementation(
+        (_storyId: string, text: string) =>
+          text === 'a'
+            ? Promise.reject(
+                Object.assign(new Error('bad request'), { status: 400 }),
+              )
+            : Promise.resolve({ audioUrl: 'https://audio/1' }),
+      );
+
+      await processor.process(
+        makeJob({
+          paragraphs: [
+            { index: 0, text: 'a', hash: 'h0' },
+            { index: 1, text: 'b', hash: 'h1' },
+          ],
+          totalParagraphs: 2,
+        }),
+      );
+
+      expect(jobEvents.emitVoiceParagraphReady).toHaveBeenCalledWith(
+        'batch-1',
+        'user-1',
+        1,
+        'https://audio/1',
+        99,
+      );
+    });
+
+    it('leaves the batch open when a rerun succeeds while the retry an earlier attempt queued is still waiting', async () => {
+      jest.useFakeTimers();
+      try {
+        ttsService.generateSingleParagraphTTS.mockRejectedValueOnce(
+          Object.assign(new Error('bad request'), { status: 400 }),
+        );
+        queueService.getBatchStatus.mockRejectedValue(new Error('timeout'));
+        const firstAttempt = processor
+          .process(makeJob({ retryGeneration: 0 }))
+          .catch((err: unknown) => err);
+        await jest.advanceTimersByTimeAsync(60_000);
+        await expect(firstAttempt).resolves.toEqual(new Error('timeout'));
+        expect(queueService.queueRetryBatch).toHaveBeenCalled();
+
+        queueService.getBatchStatus.mockResolvedValue({
+          status: TtsBatchStatus.COMPLETED,
+          completedParagraphs: [{ index: 0, audioUrl: 'https://audio/0' }],
+          failedParagraphs: [],
+          totalQueued: 1,
+        });
+        queueService.hasPendingRetry.mockResolvedValue(true);
+        ttsService.generateSingleParagraphTTS.mockResolvedValue({
+          audioUrl: 'https://audio/0',
+        });
+        await processor.process(
+          Object.assign(makeJob({ retryGeneration: 0 }), {
+            attemptsStarted: 2,
+          }),
+        );
+
+        expect(queueService.hasPendingRetry).toHaveBeenCalledWith('batch-1', 0);
+        expect(queueService.updateBatchMeta).toHaveBeenLastCalledWith(
+          'batch-1',
+          0,
+          expect.objectContaining({ finalized: false }),
+        );
+        expect(jobEvents.emitVoiceBatchCompleted).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('fails the attempt instead of finalizing when it cannot tell whether a retry is queued', async () => {
+      queueService.hasPendingRetry.mockRejectedValue(new Error('redis down'));
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/0',
+      });
+
+      await expect(
+        processor.process(Object.assign(makeJob(), { attemptsStarted: 2 })),
+      ).rejects.toThrow();
+
+      expect(queueService.updateBatchMeta).not.toHaveBeenCalledWith(
+        'batch-1',
+        0,
+        expect.objectContaining({ finalized: true }),
+      );
+      expect(jobEvents.emitVoiceBatchCompleted).not.toHaveBeenCalled();
+    });
+
+    it('finalizes a first run without asking about a retry no earlier run could have queued', async () => {
+      queueService.hasPendingRetry.mockRejectedValue(new Error('redis down'));
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/0',
+      });
+
+      await processor.process(Object.assign(makeJob(), { attemptsStarted: 1 }));
+
+      expect(queueService.hasPendingRetry).not.toHaveBeenCalled();
+      expect(queueService.updateBatchMeta).toHaveBeenCalledWith(
+        'batch-1',
+        0,
+        expect.objectContaining({ finalized: true }),
+      );
+      expect(jobEvents.emitVoiceBatchCompleted).toHaveBeenCalled();
+    });
+
+    it('finalizes a rerun of the last generation, which can never have a successor, when the retry lookup fails', async () => {
+      queueService.hasPendingRetry.mockRejectedValue(new Error('redis down'));
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/0',
+      });
+
+      await processor.process(
+        Object.assign(makeJob({ retryGeneration: MAX_RETRY_GENERATIONS }), {
+          attemptsStarted: 3,
+        }),
+      );
+
+      expect(queueService.updateBatchMeta).toHaveBeenCalledWith(
+        'batch-1',
+        MAX_RETRY_GENERATIONS,
+        expect.objectContaining({ finalized: true }),
+      );
+      expect(jobEvents.emitVoiceBatchCompleted).toHaveBeenCalled();
+    });
+
+    it('records the writing generation with the final state', async () => {
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/0',
+      });
+
+      await processor.process(makeJob({ retryGeneration: 2 }));
+
+      expect(queueService.updateBatchMeta).toHaveBeenCalledWith(
+        'batch-1',
+        2,
+        expect.objectContaining({ finalized: true }),
+      );
+    });
+
+    it('sends no terminal event when a newer generation already owns the batch', async () => {
+      queueService.updateBatchMeta.mockResolvedValue('stale');
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/0',
+      });
+
+      await processor.process(makeJob());
+
+      expect(jobEvents.emitVoiceBatchCompleted).not.toHaveBeenCalled();
+      expect(jobEvents.emitFailed).not.toHaveBeenCalled();
+    });
   });
 
   describe('transient-only retry', () => {
@@ -302,15 +553,76 @@ describe('TtsBatchProcessor', () => {
         finishedOn,
       });
 
-    it('stays silent when BullMQ will retry the job', () => {
-      processor.onFailed(failedJob(undefined), new Error('attempt failed'));
+    it('finalizes and announces a permanent failure of the last generation even when the retry lookup fails', async () => {
+      queueService.hasPendingRetry.mockRejectedValue(new Error('redis down'));
+      const job = Object.assign(
+        makeJob({ retryGeneration: MAX_RETRY_GENERATIONS }),
+        { attemptsMade: 3, opts: { attempts: 3 }, finishedOn: Date.now() },
+      );
+
+      await processor.onFailed(job, new Error('out of attempts'));
+
+      expect(queueService.updateBatchMeta).toHaveBeenCalledWith(
+        'batch-1',
+        MAX_RETRY_GENERATIONS,
+        expect.objectContaining({
+          status: TtsBatchStatus.FAILED,
+          finalized: true,
+        }),
+      );
+      expect(jobEvents.emitFailed).toHaveBeenCalledWith(
+        'batch-1',
+        'user-1',
+        'voice',
+        'out of attempts',
+      );
+    });
+
+    it('records a batch that already saved playable audio as completed, not failed', async () => {
+      queueService.getBatchStatus.mockResolvedValue({
+        status: TtsBatchStatus.PROCESSING,
+        completedParagraphs: [{ index: 0, audioUrl: 'https://audio/0' }],
+        failedParagraphs: [1],
+        totalQueued: 2,
+      });
+
+      await processor.onFailed(
+        failedJob(Date.now()),
+        new Error('out of attempts'),
+      );
+
+      expect(queueService.updateBatchMeta).toHaveBeenCalledWith('batch-1', 0, {
+        status: TtsBatchStatus.COMPLETED,
+        error: '1/2 paragraphs failed',
+        finalized: true,
+      });
+      expect(jobEvents.emitVoiceBatchCompleted).toHaveBeenCalledWith(
+        'batch-1',
+        'user-1',
+        {
+          totalParagraphs: 2,
+          completedParagraphs: 1,
+          failedParagraphs: 1,
+        },
+      );
+      expect(jobEvents.emitFailed).not.toHaveBeenCalled();
+    });
+
+    it('stays silent when BullMQ will retry the job', async () => {
+      await processor.onFailed(
+        failedJob(undefined),
+        new Error('attempt failed'),
+      );
 
       expect(jobEvents.emitFailed).not.toHaveBeenCalled();
       expect(queueService.updateBatchMeta).not.toHaveBeenCalled();
     });
 
-    it('marks the batch failed and ends live streams once no attempt remains', () => {
-      processor.onFailed(failedJob(Date.now()), new Error('out of attempts'));
+    it('marks the batch failed and finalized, then ends live streams, once no attempt remains', async () => {
+      await processor.onFailed(
+        failedJob(Date.now()),
+        new Error('out of attempts'),
+      );
 
       expect(jobEvents.emitFailed).toHaveBeenCalledWith(
         'batch-1',
@@ -318,10 +630,167 @@ describe('TtsBatchProcessor', () => {
         'voice',
         'out of attempts',
       );
-      expect(queueService.updateBatchMeta).toHaveBeenCalledWith('batch-1', {
+      expect(queueService.updateBatchMeta).toHaveBeenCalledWith('batch-1', 0, {
         status: TtsBatchStatus.FAILED,
         error: 'out of attempts',
+        finalized: true,
       });
+    });
+
+    it('sends no failure when a newer generation already wrote the batch state', async () => {
+      queueService.updateBatchMeta.mockResolvedValue('stale');
+
+      await processor.onFailed(
+        failedJob(Date.now()),
+        new Error('out of attempts'),
+      );
+
+      expect(jobEvents.emitFailed).not.toHaveBeenCalled();
+    });
+
+    it('stores the failed state before announcing it so a late subscriber can replay it', async () => {
+      let metaStored = false;
+      let metaStoredWhenAnnounced: boolean | undefined;
+      queueService.updateBatchMeta.mockImplementation(async () => {
+        await Promise.resolve();
+        metaStored = true;
+      });
+      jobEvents.emitFailed.mockImplementation(() => {
+        metaStoredWhenAnnounced = metaStored;
+      });
+
+      await processor.onFailed(
+        failedJob(Date.now()),
+        new Error('out of attempts'),
+      );
+
+      expect(metaStoredWhenAnnounced).toBe(true);
+    });
+
+    it('leaves the batch open when an already-scheduled self-heal retry still owns it', async () => {
+      queueService.hasPendingRetry.mockResolvedValue(true);
+
+      await processor.onFailed(
+        failedJob(Date.now()),
+        new Error('out of attempts'),
+      );
+
+      expect(queueService.hasPendingRetry).toHaveBeenCalledWith('batch-1', 0);
+      expect(queueService.updateBatchMeta).not.toHaveBeenCalled();
+      expect(jobEvents.emitFailed).not.toHaveBeenCalled();
+    });
+
+    it('does not announce a failure while it cannot tell whether a self-heal retry is queued', async () => {
+      jest.useFakeTimers();
+      try {
+        queueService.hasPendingRetry.mockReturnValue(new Promise(() => {}));
+
+        const handled = processor.onFailed(
+          failedJob(Date.now()),
+          new Error('out of attempts'),
+        );
+        await jest.advanceTimersByTimeAsync(META_WRITE_TIMEOUT_MS * 10);
+        await handled;
+
+        expect(queueService.updateBatchMeta).not.toHaveBeenCalled();
+        expect(jobEvents.emitFailed).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not announce a failure when every retry lookup is refused', async () => {
+      queueService.hasPendingRetry.mockRejectedValue(new Error('redis down'));
+
+      await processor.onFailed(
+        failedJob(Date.now()),
+        new Error('out of attempts'),
+      );
+
+      expect(queueService.updateBatchMeta).not.toHaveBeenCalled();
+      expect(jobEvents.emitFailed).not.toHaveBeenCalled();
+    });
+
+    it('announces the failure once a repeated lookup confirms no retry is queued', async () => {
+      queueService.hasPendingRetry
+        .mockRejectedValueOnce(new Error('connection reset'))
+        .mockResolvedValueOnce(false);
+
+      await processor.onFailed(
+        failedJob(Date.now()),
+        new Error('out of attempts'),
+      );
+
+      expect(jobEvents.emitFailed).toHaveBeenCalledWith(
+        'batch-1',
+        'user-1',
+        'voice',
+        'out of attempts',
+      );
+    });
+
+    it('keeps the stream open after a run queued its retry and then failed for good while the lookup stalls', async () => {
+      jest.useFakeTimers();
+      try {
+        ttsService.generateSingleParagraphTTS.mockRejectedValue(
+          Object.assign(new Error('bad request'), { status: 400 }),
+        );
+        queueService.updateBatchMeta.mockRejectedValue(new Error('OOM'));
+        const job = Object.assign(makeJob({ retryGeneration: 0 }), {
+          attemptsMade: 3,
+          opts: { attempts: 3 },
+          finishedOn: Date.now(),
+        });
+
+        const rejected = expect(processor.process(job)).rejects.toThrow('OOM');
+        await jest.advanceTimersByTimeAsync(60_000);
+        await rejected;
+        expect(queueService.queueRetryBatch).toHaveBeenCalled();
+
+        queueService.hasPendingRetry.mockReturnValue(new Promise(() => {}));
+        const handled = processor.onFailed(job, new Error('OOM'));
+        await jest.advanceTimersByTimeAsync(META_WRITE_TIMEOUT_MS * 10);
+        await handled;
+
+        expect(jobEvents.emitFailed).not.toHaveBeenCalled();
+        expect(jobEvents.emitVoiceBatchCompleted).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('announces the failure anyway when storing it does not finish in time', async () => {
+      jest.useFakeTimers();
+      try {
+        queueService.updateBatchMeta.mockReturnValue(new Promise(() => {}));
+
+        const handled = processor.onFailed(
+          failedJob(Date.now()),
+          new Error('out of attempts'),
+        );
+        await jest.advanceTimersByTimeAsync(META_WRITE_TIMEOUT_MS);
+        await handled;
+
+        expect(jobEvents.emitFailed).toHaveBeenCalledWith(
+          'batch-1',
+          'user-1',
+          'voice',
+          'out of attempts',
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('still ends live streams when storing the failed state throws', async () => {
+      queueService.updateBatchMeta.mockRejectedValue(new Error('redis down'));
+
+      await processor.onFailed(
+        failedJob(Date.now()),
+        new Error('out of attempts'),
+      );
+
+      expect(jobEvents.emitFailed).toHaveBeenCalled();
     });
   });
 });
