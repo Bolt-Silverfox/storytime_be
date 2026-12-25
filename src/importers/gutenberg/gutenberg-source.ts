@@ -46,11 +46,22 @@ const DECLARED: Record<string, 'utf8' | 'latin1' | 'ascii'> = {
   ascii: 'ascii',
   'us-ascii': 'ascii',
 };
-const DECLARATION = /^character set encoding:[ \t]*([^\r\n]*?)[ \t]*$/im;
+const DECLARATION = /^character set encoding:/im;
+const MAX_DECLARATION_CHARS = 32;
 const START_MARKER = /^\*\*\*[ \t]*START OF/im;
 const NON_ASCII_BYTE = /[\x80-\xff]/;
 const C1_CONTROL = /[\x80-\x9f]/;
 const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function declaredEncoding(head: string): string | undefined {
+  const m = DECLARATION.exec(head);
+  if (!m) return undefined;
+  const from = m.index + m[0].length;
+  const window = head.slice(from, from + MAX_DECLARATION_CHARS + 1);
+  const lineEnd = window.search(/[\r\n]/);
+  const value = lineEnd === -1 ? window : window.slice(0, lineEnd);
+  return value.length > MAX_DECLARATION_CHARS ? '' : value.trim().toLowerCase();
+}
 
 function decodeStrict(
   bytes: Buffer,
@@ -60,7 +71,7 @@ function decodeStrict(
   if (!NON_ASCII_BYTE.test(bytewise)) return bytewise;
   const start = bytewise.search(START_MARKER);
   const head = start === -1 ? bytewise : bytewise.slice(0, start);
-  const declared = DECLARATION.exec(head)?.[1].toLowerCase();
+  const declared = declaredEncoding(head);
   if (declared !== undefined && DECLARED[declared] !== encoding) return null;
   if (encoding === 'latin1') {
     return C1_CONTROL.test(bytewise) || isUtf8(bytes) ? null : bytewise;

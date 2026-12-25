@@ -117,6 +117,47 @@ describe('FilesystemGutenbergSource', () => {
     expect(r.status === 200 && r.text.endsWith(`***\r\n${ending}`)).toBe(true);
   });
 
+  it('refuses a declaration padded with 200,000 spaces without stalling', async () => {
+    fs.writeFileSync(
+      path.join(dir, '5-0.txt'),
+      work(`Character set encoding: X${' '.repeat(200_000)}Y\r\n`, CAFE_UTF8),
+    );
+    const started = performance.now();
+    const r = await new FilesystemGutenbergSource(dir).fetch('5', signal);
+    expect(r).toEqual({ status: 404 });
+    expect(performance.now() - started).toBeLessThan(1000);
+  }, 120_000);
+
+  it('reads a declaration with trailing spaces and tabs', async () => {
+    fs.writeFileSync(
+      path.join(dir, '5-0.txt'),
+      work(header('UTF-8 \t '), CAFE_UTF8),
+    );
+    const r = await new FilesystemGutenbergSource(dir).fetch('5', signal);
+    expect(r).toMatchObject({ status: 200 });
+  });
+
+  it('reads a declaration followed by another header line', async () => {
+    fs.writeFileSync(
+      path.join(dir, '5-0.txt'),
+      work(
+        'Character set encoding: UTF-8\r\nLanguage: English\r\n\r\n*** START OF THE EBOOK T ***\r\n',
+        CAFE_UTF8,
+      ),
+    );
+    const r = await new FilesystemGutenbergSource(dir).fetch('5', signal);
+    expect(r).toMatchObject({ status: 200 });
+  });
+
+  it('refuses a declaration line longer than any encoding name', async () => {
+    fs.writeFileSync(
+      path.join(dir, '5-0.txt'),
+      work(header(`UTF-8${' '.repeat(100)}`), CAFE_UTF8),
+    );
+    const r = await new FilesystemGutenbergSource(dir).fetch('5', signal);
+    expect(r).toEqual({ status: 404 });
+  });
+
   it('ignores an encoding line that appears after the start marker', async () => {
     fs.writeFileSync(
       path.join(dir, '5-0.txt'),
