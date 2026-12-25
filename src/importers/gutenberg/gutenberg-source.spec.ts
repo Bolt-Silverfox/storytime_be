@@ -35,6 +35,109 @@ describe('FilesystemGutenbergSource', () => {
     expect(r).toMatchObject({ status: 200, text: 'cé' });
   });
 
+  const header = (encoding: string) =>
+    Buffer.from(
+      `Title: T\r\nCharacter set encoding: ${encoding}\r\n\r\n*** START OF THE EBOOK T ***\r\n`,
+      'latin1',
+    );
+  const work = (...parts: (Buffer | number[] | string)[]) =>
+    Buffer.concat(
+      parts.map((p) =>
+        Buffer.isBuffer(p)
+          ? p
+          : Array.isArray(p)
+            ? Buffer.from(p)
+            : Buffer.from(p, 'latin1'),
+      ),
+    );
+  const CAFE_UTF8 = [0x63, 0x61, 0x66, 0xc3, 0xa9];
+  const CAFE_LATIN1 = [0x63, 0x61, 0x66, 0xe9];
+
+  it.each([
+    ['UTF-8 bytes in a -8 (Latin-1) file', '5-8.txt', work(CAFE_UTF8)],
+    ['invalid UTF-8 in a -0 file', '5-0.txt', work(CAFE_LATIN1)],
+    ['invalid UTF-8 in a plain .txt file', '5.txt', work(CAFE_LATIN1)],
+    ['invalid UTF-8 in a pg .txt file', 'pg5.txt', work(CAFE_LATIN1)],
+    [
+      'a Windows-1252 quote in a -8 file',
+      '5-8.txt',
+      work([0x93, 0x68, 0x69, 0x94]),
+    ],
+    [
+      'Latin-1 bytes in a -8 file that declares UTF-8',
+      '5-8.txt',
+      work(header('UTF-8'), CAFE_LATIN1),
+    ],
+    [
+      'UTF-8 text in a -0 file that declares ASCII',
+      '5-0.txt',
+      work(header('ASCII'), CAFE_UTF8),
+    ],
+    [
+      'non-ASCII text in a file that declares an unsupported encoding',
+      '5-8.txt',
+      work(header('ISO-8859-15'), CAFE_LATIN1),
+    ],
+  ])('reports 404, not garbled text, for %s', async (_n, file, bytes) => {
+    fs.writeFileSync(path.join(dir, file), bytes);
+    const r = await new FilesystemGutenbergSource(dir).fetch('5', signal);
+    expect(r).toEqual({ status: 404 });
+  });
+
+  it('skips a candidate that does not decode and reads the next one', async () => {
+    fs.writeFileSync(path.join(dir, '5-0.txt'), work(CAFE_LATIN1));
+    fs.writeFileSync(path.join(dir, '5-8.txt'), work(CAFE_LATIN1));
+    const r = await new FilesystemGutenbergSource(dir).fetch('5', signal);
+    expect(r).toMatchObject({ status: 200, text: 'café' });
+  });
+
+  it.each([
+    [
+      'a -8 file that declares ISO-8859-1',
+      '5-8.txt',
+      work(header('ISO-8859-1'), CAFE_LATIN1),
+      'café',
+    ],
+    [
+      'a -0 file that declares UTF-8',
+      '5-0.txt',
+      work(header('UTF-8'), CAFE_UTF8),
+      'café',
+    ],
+    [
+      'an ASCII-only -8 file that declares ASCII',
+      '5-8.txt',
+      work(header('ASCII'), 'cafe'),
+      'cafe',
+    ],
+  ])('reads %s', async (_n, file, bytes, ending) => {
+    fs.writeFileSync(path.join(dir, file), bytes);
+    const r = await new FilesystemGutenbergSource(dir).fetch('5', signal);
+    expect(r).toMatchObject({ status: 200 });
+    expect(r.status === 200 && r.text.endsWith(`***\r\n${ending}`)).toBe(true);
+  });
+
+  it('ignores an encoding line that appears after the start marker', async () => {
+    fs.writeFileSync(
+      path.join(dir, '5-0.txt'),
+      work(
+        '*** START OF THE EBOOK T ***\r\nCharacter set encoding: ASCII\r\n',
+        CAFE_UTF8,
+      ),
+    );
+    const r = await new FilesystemGutenbergSource(dir).fetch('5', signal);
+    expect(r).toMatchObject({ status: 200 });
+  });
+
+  it('keeps a UTF-8 byte order mark for the text cleaner to strip', async () => {
+    fs.writeFileSync(
+      path.join(dir, '5-0.txt'),
+      work([0xef, 0xbb, 0xbf], CAFE_UTF8),
+    );
+    const r = await new FilesystemGutenbergSource(dir).fetch('5', signal);
+    expect(r).toMatchObject({ status: 200, text: '\ufeffcafé' });
+  });
+
   it('returns 404 when the work is not in the directory', async () => {
     const r = await new FilesystemGutenbergSource(dir).fetch('999', signal);
     expect(r.status).toBe(404);

@@ -1,3 +1,4 @@
+import { isUtf8 } from 'buffer';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -35,6 +36,42 @@ const throwIfAborted = (signal: AbortSignal) => {
   if (signal.aborted) throw new Error('Fetch aborted');
 };
 
+const DECLARED: Record<string, 'utf8' | 'latin1' | 'ascii'> = {
+  'utf-8': 'utf8',
+  utf8: 'utf8',
+  'iso-8859-1': 'latin1',
+  'iso-latin-1': 'latin1',
+  'latin-1': 'latin1',
+  latin1: 'latin1',
+  ascii: 'ascii',
+  'us-ascii': 'ascii',
+};
+const DECLARATION = /^character set encoding:[ \t]*([^\r\n]*?)[ \t]*$/im;
+const START_MARKER = /^\*\*\*[ \t]*START OF/im;
+const NON_ASCII_BYTE = /[\x80-\xff]/;
+const C1_CONTROL = /[\x80-\x9f]/;
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function decodeStrict(
+  bytes: Buffer,
+  encoding: 'utf8' | 'latin1',
+): string | null {
+  const bytewise = bytes.toString('latin1');
+  if (!NON_ASCII_BYTE.test(bytewise)) return bytewise;
+  const start = bytewise.search(START_MARKER);
+  const head = start === -1 ? bytewise : bytewise.slice(0, start);
+  const declared = DECLARATION.exec(head)?.[1].toLowerCase();
+  if (declared !== undefined && DECLARED[declared] !== encoding) return null;
+  if (encoding === 'latin1') {
+    return C1_CONTROL.test(bytewise) || isUtf8(bytes) ? null : bytewise;
+  }
+  try {
+    return UTF8.decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
 export function isInsideRoot(root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate);
   return (
@@ -59,7 +96,9 @@ export class FilesystemGutenbergSource implements GutenbergSource {
     this.root = real;
   }
 
-  private candidates(id: string): { file: string; latin1: boolean }[] {
+  private candidates(
+    id: string,
+  ): { file: string; encoding: 'utf8' | 'latin1' }[] {
     const nested =
       id.length === 1 ? ['0', id] : [...id.slice(0, -1).split(''), id];
     const dirs = [
@@ -68,14 +107,14 @@ export class FilesystemGutenbergSource implements GutenbergSource {
       path.join(this.root, ...nested),
       path.join(this.root, 'cache', 'epub', id),
     ];
-    const names: [string, boolean][] = [
-      [`${id}-0.txt`, false],
-      [`${id}.txt`, false],
-      [`pg${id}.txt`, false],
-      [`${id}-8.txt`, true],
+    const names: [string, 'utf8' | 'latin1'][] = [
+      [`${id}-0.txt`, 'utf8'],
+      [`${id}.txt`, 'utf8'],
+      [`pg${id}.txt`, 'utf8'],
+      [`${id}-8.txt`, 'latin1'],
     ];
     return dirs.flatMap((d) =>
-      names.map(([n, latin1]) => ({ file: path.join(d, n), latin1 })),
+      names.map(([n, encoding]) => ({ file: path.join(d, n), encoding })),
     );
   }
 
@@ -113,9 +152,11 @@ export class FilesystemGutenbergSource implements GutenbergSource {
         }
         if (len > MAX_WORK_BYTES) throw tooBig(id);
         throwIfAborted(signal);
+        const text = decodeStrict(buf.subarray(0, len), c.encoding);
+        if (text === null) continue;
         return {
           status: 200,
-          text: buf.toString(c.latin1 ? 'latin1' : 'utf8', 0, len),
+          text,
           sourceUrl: null,
           lastModified: st.mtime.toISOString(),
         };
