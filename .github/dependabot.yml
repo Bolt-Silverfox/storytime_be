@@ -2,19 +2,67 @@ version: 2
 updates:
   - package-ecosystem: 'npm'
     directory: '/'
+    target-branch: 'develop-v1.7.0'
     schedule:
       interval: 'weekly'
     open-pull-requests-limit: 10
     labels:
       - 'dependencies'
     groups:
+      sentry:
+        patterns:
+          - '@sentry/*'
+      otel:
+        patterns:
+          - '@opentelemetry/*'
       minor-and-patch:
         update-types:
           - 'minor'
           - 'patch'
+        exclude-patterns:
+          - '@opentelemetry/*'
+          - '@sentry/*'
+    ignore:
+      - dependency-name: '@opentelemetry/*'
+        update-types:
+          - 'version-update:semver-major'
+      - dependency-name: '@opentelemetry/auto-instrumentations-node'
+        update-types:
+          - 'version-update:semver-minor'
+      - dependency-name: '@opentelemetry/exporter-logs-otlp-http'
+        update-types:
+          - 'version-update:semver-minor'
+      - dependency-name: '@opentelemetry/exporter-metrics-otlp-http'
+        update-types:
+          - 'version-update:semver-minor'
+      - dependency-name: '@opentelemetry/exporter-prometheus'
+        update-types:
+          - 'version-update:semver-minor'
+      - dependency-name: '@opentelemetry/exporter-trace-otlp-http'
+        update-types:
+          - 'version-update:semver-minor'
+      - dependency-name: '@opentelemetry/instrumentation-express'
+        update-types:
+          - 'version-update:semver-minor'
+      - dependency-name: '@opentelemetry/instrumentation-http'
+        update-types:
+          - 'version-update:semver-minor'
+      - dependency-name: '@opentelemetry/sdk-logs'
+        update-types:
+          - 'version-update:semver-minor'
+      - dependency-name: '@opentelemetry/sdk-node'
+        update-types:
+          - 'version-update:semver-minor'
+      - dependency-name: '@opentelemetry/winston-transport'
+        update-types:
+          - 'version-update:semver-minor'
+      - dependency-name: '@sentry/*'
+        update-types:
+          - 'version-update:semver-major'
 
   - package-ecosystem: 'github-actions'
     directory: '/'
+    target-branch: 'develop-v1.7.0'
     schedule:
       interval: 'weekly'
     labels:
