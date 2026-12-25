@@ -198,7 +198,7 @@ describeDb('daily challenge one-per-day migration (real Postgres)', () => {
       `INSERT INTO ${q('daily_challenge_assignments')}
          ("id","kidId","challengeId","completed","completedAt","isDeleted","deletedAt") VALUES
          ('a-today-1-done','kidB','today-1',true,'${today} 07:00:00',false,NULL),
-         ('a-past-1-gone','kidC','past-1',false,NULL,true,'${yesterday} 10:00:00')`,
+         ('a-today-1-earlier','kidC','today-1',false,NULL,true,'${yesterday} 10:00:00')`,
     );
     await prisma.$executeRawUnsafe(
       `UPDATE ${q('daily_challenges')} SET "isDeleted" = true, "deletedAt" = '${today} 01:00:00' WHERE "id" = 'today-1'`,
@@ -214,9 +214,9 @@ describeDb('daily challenge one-per-day migration (real Postgres)', () => {
     );
     expect(ids.map((row) => row.id)).toEqual([
       'a-past-1',
-      'a-past-1-gone',
       'a-past-2',
       'a-today-1-done',
+      'a-today-1-earlier',
       'a-today-2',
     ]);
   });
