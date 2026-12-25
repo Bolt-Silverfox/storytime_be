@@ -1,4 +1,14 @@
-import { Injectable, Logger } from '@nestjs/common';
+import {
+  Inject,
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+  Optional,
+} from '@nestjs/common';
+import { JOB_EVENTS_BUS, JobEventsBus } from '../job-events-redis.provider';
+import { randomUUID } from 'crypto';
+import type Redis from 'ioredis';
 import { Subject, Observable, filter, map } from 'rxjs';
 
 /**
@@ -47,6 +57,19 @@ export interface SseMessageEvent {
 
 export const REPLAY_SNAPSHOT_TIMEOUT_MS = 5_000;
 
+const JOB_EVENT_TYPES = new Set<JobEventType>(Object.values(JobEventType));
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const closeConnection = async (client: Redis): Promise<void> => {
+  if (client.status === 'ready') {
+    await client.quit().catch(() => client.disconnect());
+  } else {
+    client.disconnect();
+  }
+};
+
 const isTerminal = (event: JobEvent): boolean =>
   event.type === JobEventType.COMPLETED || event.type === JobEventType.FAILED;
 
@@ -59,11 +82,49 @@ export interface JobReplaySource {
  * Manages SSE connections and broadcasts job events to connected clients
  */
 @Injectable()
-export class JobEventsService {
+export class JobEventsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(JobEventsService.name);
   private readonly eventSubject = new Subject<JobEvent>();
 
+  constructor(
+    @Optional() @Inject(JOB_EVENTS_BUS) private readonly bus?: JobEventsBus,
+  ) {}
+
+  private readonly instanceId = randomUUID();
+  private relayWarned = false;
   private replaySource?: JobReplaySource;
+
+  private readonly warnRelayDown = (error: unknown): void => {
+    if (this.relayWarned) return;
+    this.relayWarned = true;
+    this.logger.warn(
+      `Job event relay unavailable, events stay on this instance: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  };
+
+  private readonly onRelayMessage = (channel: string, message: string) => {
+    if (channel !== this.bus?.channel) return;
+    const event = this.parseRelayed(message);
+    if (event) this.eventSubject.next(event);
+  };
+
+  onModuleInit(): void {
+    if (!this.bus) return;
+    const { publisher, subscriber, channel } = this.bus;
+    publisher.on('error', this.warnRelayDown);
+    subscriber.on('error', this.warnRelayDown);
+    subscriber.on('message', this.onRelayMessage);
+    publisher.connect().catch(this.warnRelayDown);
+    subscriber.subscribe(channel).catch(this.warnRelayDown);
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    if (!this.bus) return;
+    const { publisher, subscriber } = this.bus;
+    await Promise.all([subscriber, publisher].map(closeConnection));
+  }
 
   registerReplaySource(source: JobReplaySource): void {
     this.replaySource = source;
@@ -77,6 +138,59 @@ export class JobEventsService {
       `Emitting job event: ${event.type} for job ${event.jobId}`,
     );
     this.eventSubject.next(event);
+    this.relay(event);
+  }
+
+  private relay(event: JobEvent): void {
+    if (!this.bus) return;
+    this.bus.publisher
+      .publish(
+        this.bus.channel,
+        JSON.stringify({ origin: this.instanceId, event }),
+      )
+      .then(() => {
+        this.relayWarned = false;
+      }, this.warnRelayDown);
+  }
+
+  private parseRelayed(message: string): JobEvent | null {
+    let envelope: unknown;
+    try {
+      envelope = JSON.parse(message);
+    } catch {
+      return null;
+    }
+    if (!isRecord(envelope) || envelope.origin === this.instanceId) {
+      return null;
+    }
+    const event = envelope.event;
+    if (
+      !isRecord(event) ||
+      typeof event.jobId !== 'string' ||
+      typeof event.userId !== 'string' ||
+      !JOB_EVENT_TYPES.has(event.type as JobEventType) ||
+      (event.jobType !== 'story' && event.jobType !== 'voice')
+    ) {
+      return null;
+    }
+    const timestamp = new Date(
+      typeof event.timestamp === 'string' ? event.timestamp : NaN,
+    );
+    return {
+      type: event.type as JobEventType,
+      jobId: event.jobId,
+      userId: event.userId,
+      jobType: event.jobType,
+      ...(typeof event.progress === 'number'
+        ? { progress: event.progress }
+        : {}),
+      ...(typeof event.progressMessage === 'string'
+        ? { progressMessage: event.progressMessage }
+        : {}),
+      ...(isRecord(event.result) ? { result: event.result } : {}),
+      ...(typeof event.error === 'string' ? { error: event.error } : {}),
+      timestamp: Number.isNaN(timestamp.getTime()) ? new Date() : timestamp,
+    };
   }
 
   /**
