@@ -291,7 +291,10 @@ export class TtsBatchQueueService implements OnModuleDestroy {
     const totalPositions = Number(batch.meta.totalParagraphs);
     return {
       status: batch.status,
-      finalized: batch.meta.finalized === '1',
+      finalized:
+        batch.meta.finalized === '1' &&
+        batch.meta.finalizedStatus === batch.meta.status &&
+        batch.paragraphDataPresent,
       totalPositions:
         Number.isInteger(totalPositions) && totalPositions > 0
           ? totalPositions
@@ -321,12 +324,24 @@ export class TtsBatchQueueService implements OnModuleDestroy {
   ): Promise<{
     status: TtsBatchStatusResponse;
     meta: Record<string, string>;
+    paragraphDataPresent: boolean;
   } | null> {
     const metaKey = `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:meta`;
     const completedKey = `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:completed`;
     const failedKey = `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:failed`;
 
-    const meta = await this.redis.hgetall(metaKey);
+    const results = await this.redis
+      .multi()
+      .hgetall(metaKey)
+      .hgetall(completedKey)
+      .smembers(failedKey)
+      .exec();
+    if (!results) throw new Error(`TTS batch ${batchJobId}: read aborted`);
+    throwOnCommandError(results);
+    const meta = results[0][1] as Record<string, string>;
+    const completedMap = results[1][1] as Record<string, string>;
+    const failedMembers = results[2][1] as string[];
+
     if (!meta.status) return null;
 
     if (userId !== undefined) {
@@ -336,16 +351,6 @@ export class TtsBatchQueueService implements OnModuleDestroy {
       if (meta.userId !== userId && !sharedGuest) return null;
     }
     if (opts.storyId && meta.storyId !== opts.storyId) return null;
-
-    const results = await this.redis
-      .multi()
-      .hgetall(completedKey)
-      .smembers(failedKey)
-      .exec();
-    if (!results) throw new Error(`TTS batch ${batchJobId}: read aborted`);
-    throwOnCommandError(results);
-    const completedMap = results[0][1] as Record<string, string>;
-    const failedMembers = results[1][1] as string[];
 
     const completedParagraphs: Array<{ index: number; audioUrl: string }> = [];
     for (const [key, value] of Object.entries(completedMap)) {
@@ -362,6 +367,7 @@ export class TtsBatchQueueService implements OnModuleDestroy {
 
     return {
       meta,
+      paragraphDataPresent: Object.keys(completedMap).length > 0,
       status: {
         status: meta.status as TtsBatchStatus,
         completedParagraphs,
@@ -416,7 +422,12 @@ export class TtsBatchQueueService implements OnModuleDestroy {
     if (updates.status !== undefined) fields.push('status', updates.status);
     if (updates.error !== undefined) fields.push('error', updates.error);
     if (updates.finalized !== undefined) {
-      fields.push('finalized', updates.finalized ? '1' : '0');
+      fields.push(
+        'finalized',
+        updates.finalized ? '1' : '0',
+        'finalizedStatus',
+        updates.finalized ? (updates.status ?? '') : '',
+      );
     }
     const outcome = await this.redis.eval(
       UPDATE_META_SCRIPT,

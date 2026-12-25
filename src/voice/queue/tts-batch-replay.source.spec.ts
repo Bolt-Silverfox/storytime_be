@@ -24,7 +24,10 @@ const fakeRedis = () => {
     hget: (key: string, field: string) =>
       Promise.resolve(hashes.get(key)?.[field] ?? null),
     smembers,
-    multi: fakeMulti({ hgetall, smembers }),
+    multi: fakeMulti({
+      hgetall: (key: string): Promise<unknown> => redis.hgetall(key),
+      smembers: (key: string): Promise<unknown> => redis.smembers(key),
+    }),
   };
   return redis;
 };
@@ -130,11 +133,26 @@ describe('TtsBatchReplaySource', () => {
     expect(events?.map((e) => e.type)).toEqual([JobEventType.PROGRESS]);
   });
 
+  it('replays only paragraphs, with no terminal event, for a batch an older worker finished', async () => {
+    seed({
+      meta: meta(TtsBatchStatus.COMPLETED, { error: '' }),
+      completed: { 0: 'https://audio/0', 1: 'https://audio/1' },
+    });
+
+    const events = await source.snapshot(BATCH, OWNER);
+
+    expect(events?.map((e) => e.type)).toEqual([
+      JobEventType.PROGRESS,
+      JobEventType.PROGRESS,
+    ]);
+  });
+
   it('ends a finalized batch with the completed tally, counting failed paragraphs', async () => {
     seed({
       meta: meta(TtsBatchStatus.COMPLETED, {
         error: '1/4 paragraphs failed',
         finalized: '1',
+        finalizedStatus: TtsBatchStatus.COMPLETED,
       }),
       completed: {
         0: 'https://audio/0',
@@ -172,6 +190,7 @@ describe('TtsBatchReplaySource', () => {
       meta: meta(TtsBatchStatus.FAILED, {
         error: '4/4 paragraphs failed',
         finalized: '1',
+        finalizedStatus: TtsBatchStatus.FAILED,
       }),
       failed: [0, 1, 2, 3],
     });

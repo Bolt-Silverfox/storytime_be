@@ -163,6 +163,7 @@ export class TtsBatchProcessor extends WorkerHost {
     batchJobId: string,
     generation: number,
   ): Promise<'pending' | 'none' | 'unknown'> {
+    if (generation >= MAX_RETRY_GENERATIONS) return 'none';
     for (let lookup = 1; lookup <= RETRY_LOOKUP_ATTEMPTS; lookup++) {
       const answer = await this.withDeadline(
         this.queueService.hasPendingRetry(batchJobId, generation),
@@ -179,9 +180,11 @@ export class TtsBatchProcessor extends WorkerHost {
   }
 
   private async successorQueued(
-    batchJobId: string,
+    job: Job<TtsBatchJobData>,
     generation: number,
   ): Promise<boolean> {
+    const { batchJobId } = job.data;
+    if ((job.attemptsStarted ?? 0) <= 1) return false;
     const retry = await this.retryState(batchJobId, generation);
     if (retry === 'unknown') {
       throw new Error(
@@ -436,7 +439,7 @@ export class TtsBatchProcessor extends WorkerHost {
     // all-failed batch is FAILED. An empty error string clears a stale
     // partial-failure note once the batch has fully healed.
     const successorQueued =
-      retryScheduled || (await this.successorQueued(batchJobId, generation));
+      retryScheduled || (await this.successorQueued(job, generation));
 
     const snapshot = await this.queueService.getBatchStatus(batchJobId);
     const aggregateCompleted =
@@ -533,12 +536,30 @@ export class TtsBatchProcessor extends WorkerHost {
       return;
     }
 
+    const saved = await this.withDeadline(
+      this.queueService.getBatchStatus(batchJobId),
+    ).catch(() => null);
+    const aggregate = saved === 'timeout' ? null : saved;
+    const completed = aggregate?.completedParagraphs.length ?? 0;
+    const failed = aggregate?.failedParagraphs.length ?? 0;
+    const playable = aggregate !== null && completed > 0;
+
     const outcome = await this.withDeadline(
-      this.queueService.updateBatchMeta(batchJobId, generation, {
-        status: TtsBatchStatus.FAILED,
-        error: error.message,
-        finalized: true,
-      }),
+      this.queueService.updateBatchMeta(
+        batchJobId,
+        generation,
+        playable
+          ? {
+              status: TtsBatchStatus.COMPLETED,
+              error: `${failed}/${aggregate.totalQueued} paragraphs failed`,
+              finalized: true,
+            }
+          : {
+              status: TtsBatchStatus.FAILED,
+              error: error.message,
+              finalized: true,
+            },
+      ),
     ).catch((err: unknown) => {
       this.logger.error(`Failed to update batch meta for ${batchJobId}`, err);
       return 'error' as const;
@@ -559,7 +580,15 @@ export class TtsBatchProcessor extends WorkerHost {
     // Close out any live reader — otherwise it waits on a stream that will
     // never deliver another paragraph.
     try {
-      this.jobEvents.emitFailed(batchJobId, userId, 'voice', error.message);
+      if (playable) {
+        this.jobEvents.emitVoiceBatchCompleted(batchJobId, userId, {
+          totalParagraphs: aggregate.totalQueued,
+          completedParagraphs: completed,
+          failedParagraphs: failed,
+        });
+      } else {
+        this.jobEvents.emitFailed(batchJobId, userId, 'voice', error.message);
+      }
     } catch (err) {
       this.logger.warn(
         `TTS batch ${batchJobId}: failed to emit terminal failure SSE`,

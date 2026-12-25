@@ -299,14 +299,14 @@ describe('TtsBatchQueueService batch state', () => {
         userId: 'user-1',
         finalized: '0',
       });
-      redis.hgetall.mockImplementationOnce((key: string) => {
-        const before = { ...(redis.hashes.get(key) ?? {}) };
+      redis.whenRead(META, () => {
         redis.hashes.set(META, {
-          ...before,
+          ...redis.hashes.get(META),
           status: TtsBatchStatus.COMPLETED,
           finalized: '1',
+          finalizedStatus: TtsBatchStatus.COMPLETED,
         });
-        return Promise.resolve(before);
+        return Promise.resolve();
       });
 
       const snapshot = await service.getBatchSnapshot(BATCH, 'user-1');
@@ -316,6 +316,68 @@ describe('TtsBatchQueueService batch state', () => {
           status: expect.objectContaining({ status: TtsBatchStatus.FAILED }),
           finalized: false,
         }),
+      );
+    });
+
+    it('does not trust a finalized flag whose status an older worker overwrote afterwards', async () => {
+      seedMeta({ status: TtsBatchStatus.PROCESSING, userId: 'user-1' });
+      await service.updateBatchMeta(BATCH, 0, {
+        status: TtsBatchStatus.COMPLETED,
+        error: '',
+        finalized: true,
+      });
+      redis.hashes.set(META, {
+        ...redis.hashes.get(META),
+        status: TtsBatchStatus.FAILED,
+        error: 'out of attempts',
+      });
+
+      const snapshot = await service.getBatchSnapshot(BATCH, 'user-1');
+
+      expect(snapshot?.finalized).toBe(false);
+    });
+
+    it('trusts the finalized flag the current worker sealed', async () => {
+      seedMeta({ status: TtsBatchStatus.PROCESSING, userId: 'user-1' });
+      await service.updateBatchMeta(BATCH, 0, {
+        status: TtsBatchStatus.COMPLETED,
+        error: '',
+        finalized: true,
+      });
+
+      const snapshot = await service.getBatchSnapshot(BATCH, 'user-1');
+
+      expect(snapshot?.finalized).toBe(true);
+    });
+
+    it('does not report a batch as finalized once its paragraph data has expired', async () => {
+      seedMeta({ status: TtsBatchStatus.PROCESSING, userId: 'user-1' });
+      await service.updateBatchMeta(BATCH, 0, {
+        status: TtsBatchStatus.COMPLETED,
+        error: '',
+        finalized: true,
+      });
+      redis.hashes.delete(COMPLETED);
+      redis.sets.delete(FAILED);
+
+      const snapshot = await service.getBatchSnapshot(BATCH, 'user-1');
+
+      expect(snapshot?.finalized).toBe(false);
+    });
+
+    it('treats a record written by a worker that predates finalization as unfinished', async () => {
+      seedMeta({
+        status: TtsBatchStatus.COMPLETED,
+        totalQueued: '2',
+        userId: 'user-1',
+        storyId: 'story-1',
+        error: '',
+      });
+
+      const snapshot = await service.getBatchSnapshot(BATCH, 'user-1');
+
+      expect(snapshot).toEqual(
+        expect.objectContaining({ finalized: false, totalPositions: 2 }),
       );
     });
 
