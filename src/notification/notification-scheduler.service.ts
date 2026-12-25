@@ -5,6 +5,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { PLANS } from '../subscription/subscription.constants';
 import { NotificationService } from './notification.service';
 import { NOTIFICATION_REDIS } from './notification-redis.provider';
+import { runExclusive } from './cron-lock';
 
 /**
  * Scheduled emitter for engagement / reminder notifications.
@@ -28,13 +29,6 @@ const BATCH_LIMIT = 500;
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
-/**
- * How long a per-job cron lock is held (seconds). Only needs to outlast the
- * spread between cluster workers firing the same @Cron plus a normal job run,
- * and must stay well below the daily interval so the next scheduled run is free.
- */
-const CRON_LOCK_TTL_SECONDS = 10 * 60;
-
 /** Truncate a persistent user id before logging so full identifiers never leak. */
 const maskUserId = (id: string): string => id.substring(0, 8);
 
@@ -48,53 +42,11 @@ export class NotificationSchedulerService {
     @Inject(NOTIFICATION_REDIS) private readonly redis: Redis,
   ) {}
 
-  /**
-   * Cluster guard. In PM2 cluster mode every worker instance registers and
-   * fires the same @Cron, so an unguarded handler dispatches each reminder once
-   * per instance. A short-lived Redis lock (SET NX EX) lets exactly one worker
-   * win the tick; the others no-op. The lock is intentionally NOT released on
-   * completion — it expires via TTL, which also prevents a late/clock-skewed
-   * worker from re-running the same tick. The daily interval is far larger than
-   * the TTL, so the next scheduled run always finds the lock free.
-   *
-   * Integration divergence: develop injected a shared `RedisService`; integration
-   * has none, so the lock is taken on a dedicated ioredis client built from
-   * REDIS_URL (see notification-redis.provider.ts). The SET NX EX semantics are
-   * identical.
-   */
-  private async runExclusive(
+  private runExclusive(
     jobName: string,
     run: () => Promise<void>,
   ): Promise<void> {
-    const lockKey = `cron-lock:${jobName}`;
-    let acquired: string | null = null;
-    try {
-      acquired = await this.redis.set(
-        lockKey,
-        String(process.pid),
-        'EX',
-        CRON_LOCK_TTL_SECONDS,
-        'NX',
-      );
-    } catch (err) {
-      // If Redis is unreachable we cannot coordinate; skip rather than risk
-      // fanning out duplicate notifications across every worker.
-      this.logger.error(
-        `${jobName}: failed to acquire cron lock, skipping run: ${
-          (err as Error).message
-        }`,
-      );
-      return;
-    }
-
-    if (acquired !== 'OK') {
-      this.logger.debug(
-        `${jobName}: another instance holds the cron lock, skipping`,
-      );
-      return;
-    }
-
-    await run();
+    return runExclusive(this.redis, this.logger, jobName, run);
   }
 
   /**

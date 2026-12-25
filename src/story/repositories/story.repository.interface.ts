@@ -53,6 +53,31 @@ export type DailyChallengeWithStory = DailyChallenge & {
   story: Story;
 };
 
+export type DailyChallengeWithStoryVisibility = DailyChallenge & {
+  story: Pick<Story, 'isPublished' | 'isDeleted'>;
+};
+
+export interface DailyChallengeDay {
+  findActiveDailyChallengesForDay(
+    day: Date,
+  ): Promise<DailyChallengeWithStoryVisibility[]>;
+  retireDailyChallenge(challengeId: string): Promise<boolean>;
+  revokeOpenAssignmentsOnRetiredChallenges(day: Date): Promise<number>;
+  findDailyChallengeCandidates(): Promise<DailyChallengeCandidate[]>;
+  findDailyChallengeStoryLastUse(
+    day: Date,
+  ): Promise<{ storyId: string; lastUsedAt: Date }[]>;
+  createDailyChallenge(
+    day: Date,
+    data: { storyId: string; wordOfTheDay: string; meaning: string },
+  ): Promise<DailyChallengeWithStoryVisibility>;
+}
+
+export type DailyChallengeCandidate = Pick<
+  Story,
+  'id' | 'title' | 'description' | 'ageMin' | 'ageMax'
+>;
+
 export type DailyChallengeAssignmentWithChallenge = DailyChallengeAssignment & {
   challenge: DailyChallengeWithStory;
 };
@@ -249,33 +274,28 @@ export interface IStoryRepository {
 
   // ==================== Daily Challenge Operations ====================
 
-  createDailyChallenge(
-    data: Prisma.DailyChallengeCreateInput,
-  ): Promise<DailyChallenge>;
-
-  createManyDailyChallenges(
-    data: Prisma.DailyChallengeCreateManyInput[],
-  ): Promise<{ count: number }>;
-
   findDailyChallengesByDate(date: Date): Promise<DailyChallengeWithStory[]>;
-
-  findDailyChallengeByStoryAndDate(
-    storyId: string,
-    date: Date,
-  ): Promise<DailyChallenge | null>;
 
   findDailyChallengeById(id: string): Promise<DailyChallenge | null>;
 
-  // ==================== Daily Challenge Assignment Operations ====================
+  createDailyChallengeForDayIfAbsent(
+    day: Date,
+    data: { storyId: string; wordOfTheDay: string; meaning: string },
+  ): Promise<DailyChallenge | null>;
 
-  createDailyChallengeAssignment(
+  inDailyChallengeDay<T>(
+    day: Date,
+    work: (dayRepo: DailyChallengeDay) => Promise<T>,
+  ): Promise<T>;
+
+  findKidIdsAssignedToChallenge(challengeId: string): Promise<string[]>;
+
+  findOrCreateDailyChallengeAssignment(
     kidId: string,
     challengeId: string,
-  ): Promise<DailyChallengeAssignment>;
+  ): Promise<{ assignment: DailyChallengeAssignment; created: boolean } | null>;
 
-  createManyDailyChallengeAssignments(
-    data: { kidId: string; challengeId: string }[],
-  ): Promise<{ count: number }>;
+  // ==================== Daily Challenge Assignment Operations ====================
 
   updateDailyChallengeAssignment(
     id: string,
@@ -301,10 +321,6 @@ export interface IStoryRepository {
     weekStart: Date,
     weekEnd: Date,
   ): Promise<DailyChallengeAssignmentWithChallenge[]>;
-
-  findAllDailyChallengeAssignments(): Promise<
-    (DailyChallengeAssignment & { challenge: DailyChallenge })[]
-  >;
 
   // ==================== Story Path Operations ====================
 
@@ -489,10 +505,6 @@ export interface IStoryRepository {
 
   countStoriesRaw(where: Prisma.StoryWhereInput): Promise<number>;
 
-  findManyKidsRaw<T extends Prisma.KidFindManyArgs>(
-    args: Prisma.SelectSubset<T, Prisma.KidFindManyArgs>,
-  ): Promise<Prisma.KidGetPayload<T>[]>;
-
   findUniqueKidRaw<T extends Prisma.KidFindUniqueArgs>(
     args: Prisma.SelectSubset<T, Prisma.KidFindUniqueArgs>,
   ): Promise<Prisma.KidGetPayload<T> | null>;
@@ -522,32 +534,6 @@ export interface IStoryRepository {
   >(
     args: Prisma.SelectSubset<T, Prisma.UserStoryProgressFindFirstArgs>,
   ): Promise<Prisma.UserStoryProgressGetPayload<T> | null>;
-
-  findManyDailyChallengeAssignmentsRaw<
-    T extends Prisma.DailyChallengeAssignmentFindManyArgs,
-  >(
-    args: Prisma.SelectSubset<T, Prisma.DailyChallengeAssignmentFindManyArgs>,
-  ): Promise<Prisma.DailyChallengeAssignmentGetPayload<T>[]>;
-
-  findFirstDailyChallengeAssignmentRaw<
-    T extends Prisma.DailyChallengeAssignmentFindFirstArgs,
-  >(
-    args: Prisma.SelectSubset<T, Prisma.DailyChallengeAssignmentFindFirstArgs>,
-  ): Promise<Prisma.DailyChallengeAssignmentGetPayload<T> | null>;
-
-  createDailyChallengeAssignmentRaw<
-    T extends Prisma.DailyChallengeAssignmentCreateArgs,
-  >(
-    args: Prisma.SelectSubset<T, Prisma.DailyChallengeAssignmentCreateArgs>,
-  ): Promise<Prisma.DailyChallengeAssignmentGetPayload<T>>;
-
-  findFirstDailyChallengeRaw<T extends Prisma.DailyChallengeFindFirstArgs>(
-    args: Prisma.SelectSubset<T, Prisma.DailyChallengeFindFirstArgs>,
-  ): Promise<Prisma.DailyChallengeGetPayload<T> | null>;
-
-  createDailyChallengeRaw<T extends Prisma.DailyChallengeCreateArgs>(
-    args: Prisma.SelectSubset<T, Prisma.DailyChallengeCreateArgs>,
-  ): Promise<Prisma.DailyChallengeGetPayload<T>>;
 
   removeFromLibraryTransaction(
     kidId: string,

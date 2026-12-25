@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Logger,
+  InternalServerErrorException,
   NotFoundException,
   Param,
   Post,
@@ -139,7 +140,13 @@ export class StoryDailyChallengeController {
   })
   @ApiOkResponse({ description: 'Daily challenges assigned to all kids.' })
   async assignDailyChallengeToAllKids() {
-    await this.storyService.assignDailyChallengeToAllKids();
+    const { assigned, failed } =
+      await this.storyService.assignDailyChallengeToAllKids();
+    if (failed > 0) {
+      throw new InternalServerErrorException(
+        `Daily challenge assignment failed for ${failed} kids (${assigned} new assignments)`,
+      );
+    }
     return { message: 'Daily challenges assigned to all kids.' };
   }
 
@@ -201,7 +208,7 @@ export class StoryDailyChallengeController {
   ) {
     await this.kidOwnership.getOwnedKidOrThrow(kidId, req.authUserData.userId);
     const weekStartDate = new Date(weekStart);
-    weekStartDate.setHours(0, 0, 0, 0);
+    weekStartDate.setUTCHours(0, 0, 0, 0);
     return this.storyService.getWeeklyDailyChallengeAssignments(
       kidId,
       weekStartDate,
