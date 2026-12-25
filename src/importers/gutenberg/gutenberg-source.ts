@@ -28,6 +28,9 @@ const nullIfAbsent = (e: NodeJS.ErrnoException): null => {
   throw e;
 };
 
+const nullIfNotRegular = (e: NodeJS.ErrnoException): null =>
+  e.code === 'ENXIO' ? null : nullIfAbsent(e);
+
 const throwIfAborted = (signal: AbortSignal) => {
   if (signal.aborted) throw new Error('Fetch aborted');
 };
@@ -89,7 +92,7 @@ export class FilesystemGutenbergSource implements GutenbergSource {
             fs.constants.O_NONBLOCK |
             fs.constants.O_NOFOLLOW,
         )
-        .catch(nullIfAbsent);
+        .catch(nullIfNotRegular);
       if (handle === null) continue;
       try {
         const st = await handle.stat();

@@ -210,6 +210,29 @@ describe('FilesystemGutenbergSource', () => {
     }
   });
 
+  it('skips a candidate that cannot be opened as a regular file (ENXIO) and reads the next', async () => {
+    fs.writeFileSync(path.join(dir, '123-0.txt'), 'socket');
+    fs.writeFileSync(path.join(dir, '123.txt'), 'story');
+    const noDevice = Object.assign(
+      new Error('ENXIO: no such device or address'),
+      { code: 'ENXIO' },
+    );
+    const realOpen = fs.promises.open.bind(fs.promises);
+    const open = jest
+      .spyOn(fs.promises, 'open')
+      .mockImplementation((...args: Parameters<typeof realOpen>) =>
+        path.basename(String(args[0])) === '123-0.txt'
+          ? Promise.reject(noDevice)
+          : realOpen(...args),
+      );
+    try {
+      const r = await new FilesystemGutenbergSource(dir).fetch('123', signal);
+      expect(r).toMatchObject({ status: 200, text: 'story' });
+    } finally {
+      open.mockRestore();
+    }
+  });
+
   it('does not follow a symlink swapped in after the containment check', async () => {
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'gout-'));
     try {
