@@ -84,6 +84,32 @@ describe('FilesystemGutenbergSource', () => {
     expect(r).toEqual({ status: 404 });
   });
 
+  it.each([
+    [
+      'UTF-8 accented text with one stray byte',
+      work('Caf', [0xc3, 0xa9, 0x20], 'na', [0xc3, 0xaf], 've ', [0xe9]),
+    ],
+    [
+      'a UTF-8 curly quote with one stray byte',
+      work('it', [0xe2, 0x80, 0x99], 's ', [0xe9]),
+    ],
+    [
+      'a UTF-8 em dash with one stray byte',
+      work('so', [0xe2, 0x80, 0x94], 'so ', [0xe9]),
+    ],
+  ])('reports 404 for a -8 (Latin-1) file holding %s', async (_n, bytes) => {
+    fs.writeFileSync(path.join(dir, '5-8.txt'), bytes);
+    const r = await new FilesystemGutenbergSource(dir).fetch('5', signal);
+    expect(r).toEqual({ status: 404 });
+  });
+
+  it('reads genuine Latin-1 accented text from a -8 file', async () => {
+    const text = 'café naïve Ångström\r\nSÃ\r\nÂge ÿ ½ «ok»';
+    fs.writeFileSync(path.join(dir, '5-8.txt'), Buffer.from(text, 'latin1'));
+    const r = await new FilesystemGutenbergSource(dir).fetch('5', signal);
+    expect(r).toMatchObject({ status: 200, text });
+  });
+
   it('skips a candidate that does not decode and reads the next one', async () => {
     fs.writeFileSync(path.join(dir, '5-0.txt'), work(CAFE_LATIN1));
     fs.writeFileSync(path.join(dir, '5-8.txt'), work(CAFE_LATIN1));

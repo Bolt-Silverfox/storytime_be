@@ -50,7 +50,7 @@ const DECLARATION = /^character set encoding:/im;
 const MAX_DECLARATION_CHARS = 32;
 const START_MARKER = /^\*\*\*[ \t]*START OF/im;
 const NON_ASCII_BYTE = /[\x80-\xff]/;
-const C1_CONTROL = /[\x80-\x9f]/;
+const NOT_LATIN1 = /[\x80-\x9f]|[\xc2\xc3][\xa0-\xbf]/;
 const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function declaredEncoding(head: string): string | undefined {
@@ -74,7 +74,7 @@ function decodeStrict(
   const declared = declaredEncoding(head);
   if (declared !== undefined && DECLARED[declared] !== encoding) return null;
   if (encoding === 'latin1') {
-    return C1_CONTROL.test(bytewise) || isUtf8(bytes) ? null : bytewise;
+    return NOT_LATIN1.test(bytewise) || isUtf8(bytes) ? null : bytewise;
   }
   try {
     return UTF8.decode(bytes);
