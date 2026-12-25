@@ -289,9 +289,9 @@ describeDb('PrismaStoryRepository daily challenge (integration)', () => {
   it('does not assign a kid to a retired challenge', async () => {
     const stale = await repo.findOrCreateDailyChallengeForDay(
       day,
-      content(await createStory()),
+      content(await createStory({ isPublished: false })),
     );
-    await repo.retireDailyChallenge(stale.id);
+    await expect(repo.retireDailyChallenge(stale.id)).resolves.toBe(true);
 
     await expect(
       repo.findOrCreateDailyChallengeAssignment(kidId, stale.id),
@@ -388,6 +388,126 @@ describeDb('PrismaStoryRepository daily challenge (integration)', () => {
 
       expect(found?.id).toBe(low);
     });
+
+    it('lists every active challenge of a legacy day with its story visibility', async () => {
+      const hidden = await createStory({ isPublished: false });
+      const shown = await createStory();
+      const [low, high] = [randomUUID(), randomUUID()].sort();
+      await prisma.dailyChallenge.create({
+        data: { id: high, ...content(shown), challengeDate: past },
+      });
+      await prisma.dailyChallenge.create({
+        data: {
+          id: low,
+          ...content(hidden),
+          challengeDate: new Date(past.getTime() + 3_600_000),
+        },
+      });
+
+      const rows = await repo.findActiveDailyChallengesForDay(past);
+
+      expect(rows.map((row) => [row.id, row.story.isPublished])).toEqual([
+        [high, true],
+        [low, false],
+      ]);
+    });
+  });
+
+  it('does not retire a challenge whose story is visible', async () => {
+    const storyId = await createStory();
+    const challenge = await repo.findOrCreateDailyChallengeForDay(
+      day,
+      content(storyId),
+    );
+    await prisma.dailyChallengeAssignment.create({
+      data: { kidId, challengeId: challenge.id },
+    });
+
+    await expect(repo.retireDailyChallenge(challenge.id)).resolves.toBe(false);
+
+    expect(await activeOnDay()).toBe(1);
+    expect(
+      await prisma.dailyChallengeAssignment.count({
+        where: { kidId, isDeleted: false },
+      }),
+    ).toBe(1);
+  });
+
+  it('does not retire a challenge whose story is republished while the retire waits', async () => {
+    const storyId = await createStory({ isPublished: false });
+    const challenge = await repo.findOrCreateDailyChallengeForDay(
+      day,
+      content(storyId),
+    );
+    let racing: Promise<boolean> | undefined;
+
+    await raw.$transaction(async (tx) => {
+      await tx.story.update({
+        where: { id: storyId },
+        data: { isPublished: true },
+      });
+      const [{ pid }] = await tx.$queryRaw<
+        { pid: number }[]
+      >`SELECT pg_backend_pid() AS pid`;
+      racing = repo.retireDailyChallenge(challenge.id);
+      await untilBlockedByOrSettled(observer, pid, racing, 5_000);
+    });
+
+    await expect(racing).resolves.toBe(false);
+    expect(await activeOnDay()).toBe(1);
+  });
+
+  it('finds a challenge by its UTC day whatever time it was stored at', async () => {
+    const storyId = await createStory();
+    await prisma.dailyChallenge.create({
+      data: {
+        ...content(storyId),
+        challengeDate: new Date(day.getTime() + 55_800_000),
+      },
+    });
+
+    const found = await repo.findDailyChallengesByDate(day);
+
+    expect(found.map((row) => row.storyId)).toEqual([storyId]);
+    expect(
+      await repo.findDailyChallengesByDate(
+        new Date(day.getTime() - 86_400_000),
+      ),
+    ).toEqual([]);
+    expect(
+      await repo.findDailyChallengesByDate(
+        new Date(day.getTime() + 86_400_000),
+      ),
+    ).toEqual([]);
+  });
+
+  it('ignores challenges scheduled after the generation day when computing last use', async () => {
+    const scheduled = await createStory();
+    const used = await createStory();
+    await prisma.dailyChallenge.create({
+      data: {
+        ...content(scheduled),
+        challengeDate: new Date(day.getTime() + 7 * 86_400_000),
+      },
+    });
+    await prisma.dailyChallenge.create({
+      data: {
+        ...content(used),
+        challengeDate: new Date(day.getTime() - 86_400_000),
+      },
+    });
+
+    const lastUse = await repo.findDailyChallengeStoryLastUse(day);
+    const mine = lastUse.filter((row) =>
+      [scheduled, used].includes(row.storyId),
+    );
+
+    expect(mine).toEqual([
+      {
+        storyId: used,
+        lastUsedAt: new Date(day.getTime() - 86_400_000),
+      },
+    ]);
   });
 
   describe('soft-deleted assignments are invisible to completion and counts', () => {

@@ -125,7 +125,7 @@ describe('publication boundary on daily challenge, restriction and recommendatio
 
     it('never returns a challenge whose story is unpublished or deleted', async () => {
       expect(await lookup()).toEqual({
-        challengeDate: date,
+        challengeDate: { gte: date, lt: new Date('2026-12-21') },
         isDeleted: false,
         story: visibleStory,
       });

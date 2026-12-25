@@ -31,10 +31,11 @@ const story = (id: string, ageMin = 4, ageMax = 6) => ({
 });
 
 const makeRepo = () => ({
-  findActiveDailyChallengeForDay: jest.fn().mockResolvedValue(null),
+  findActiveDailyChallengesForDay: jest.fn().mockResolvedValue([]),
+  findDailyChallengesByDate: jest.fn().mockResolvedValue([]),
   findDailyChallengeCandidates: jest.fn().mockResolvedValue([story('s1')]),
   findDailyChallengeStoryLastUse: jest.fn().mockResolvedValue([]),
-  retireDailyChallenge: jest.fn().mockResolvedValue(undefined),
+  retireDailyChallenge: jest.fn().mockResolvedValue(true),
   findOrCreateDailyChallengeForDay: jest
     .fn()
     .mockImplementation((day: Date, data: { storyId: string }) =>
@@ -42,6 +43,7 @@ const makeRepo = () => ({
         id: `c-${data.storyId}`,
         challengeDate: day,
         ...data,
+        story: { isPublished: true, isDeleted: false },
       }),
     ),
   findAllKids: jest.fn().mockResolvedValue([kid('k1'), kid('k2')]),
@@ -131,7 +133,7 @@ describe('daily challenge job', () => {
         set: jest.fn().mockResolvedValue(null),
       });
       await service.handleDailyChallengeAssignment();
-      expect(repo.findActiveDailyChallengeForDay).not.toHaveBeenCalled();
+      expect(repo.findActiveDailyChallengesForDay).not.toHaveBeenCalled();
       expect(repo.findOrCreateDailyChallengeForDay).not.toHaveBeenCalled();
     });
 
@@ -154,7 +156,7 @@ describe('daily challenge job', () => {
       const { repo, service } = build();
       await service.assignDailyChallengeToAllKids();
 
-      expect(repo.findActiveDailyChallengeForDay).toHaveBeenCalledWith(TODAY);
+      expect(repo.findActiveDailyChallengesForDay).toHaveBeenCalledWith(TODAY);
       expect(repo.findOrCreateDailyChallengeForDay).toHaveBeenCalledTimes(1);
       expect(repo.findOrCreateDailyChallengeForDay).toHaveBeenCalledWith(
         TODAY,
@@ -270,11 +272,13 @@ describe('daily challenge job', () => {
 
     it("reuses today's challenge instead of picking another story", async () => {
       const repo = makeRepo();
-      repo.findActiveDailyChallengeForDay.mockResolvedValue({
-        id: 'existing',
-        storyId: 's9',
-        story: { isPublished: true, isDeleted: false },
-      });
+      repo.findActiveDailyChallengesForDay.mockResolvedValue([
+        {
+          id: 'existing',
+          storyId: 's9',
+          story: { isPublished: true, isDeleted: false },
+        },
+      ]);
       const { service } = build(repo);
       await service.assignDailyChallengeToAllKids();
 
@@ -321,11 +325,9 @@ describe('daily challenge job', () => {
       "replaces today's challenge when its story is %s",
       async (_label, visibility) => {
         const repo = makeRepo();
-        repo.findActiveDailyChallengeForDay.mockResolvedValue({
-          id: 'stale',
-          storyId: 'gone',
-          story: visibility,
-        });
+        repo.findActiveDailyChallengesForDay.mockResolvedValue([
+          { id: 'stale', storyId: 'gone', story: visibility },
+        ]);
         const { service } = build(repo);
 
         await service.assignDailyChallengeToAllKids();
@@ -339,6 +341,125 @@ describe('daily challenge job', () => {
         ]);
       },
     );
+  });
+
+  describe('a legacy day with several active challenges', () => {
+    type Row = {
+      id: string;
+      storyId: string;
+      isDeleted: boolean;
+      story: { isPublished: boolean; isDeleted: boolean };
+    };
+
+    const legacyDay = (rows: Row[]) => {
+      const repo = makeRepo();
+      const active = () => rows.filter((row) => !row.isDeleted);
+      const hidden = (row: Row) =>
+        !row.story.isPublished || row.story.isDeleted;
+      repo.findActiveDailyChallengesForDay.mockImplementation(() =>
+        Promise.resolve(active()),
+      );
+      repo.retireDailyChallenge.mockImplementation((id: string) => {
+        const row = rows.find((r) => r.id === id && !r.isDeleted);
+        if (!row || !hidden(row)) return Promise.resolve(false);
+        row.isDeleted = true;
+        return Promise.resolve(true);
+      });
+      repo.findOrCreateDailyChallengeForDay.mockImplementation(
+        (_day: Date, data: { storyId: string }) => {
+          const existing = active()[0];
+          if (existing) return Promise.resolve(existing);
+          const row = {
+            id: `c-${data.storyId}`,
+            storyId: data.storyId,
+            isDeleted: false,
+            story: { isPublished: true, isDeleted: false },
+          };
+          rows.push(row);
+          return Promise.resolve(row);
+        },
+      );
+      return repo;
+    };
+
+    const unpublished = (id: string): Row => ({
+      id,
+      storyId: `story-${id}`,
+      isDeleted: false,
+      story: { isPublished: false, isDeleted: false },
+    });
+
+    it('retires every hidden challenge and assigns kids only to a visible one', async () => {
+      const rows = [unpublished('c1'), unpublished('c2')];
+      const repo = legacyDay(rows);
+      const { service } = build(repo);
+
+      await expect(service.assignDailyChallengeToAllKids()).resolves.toEqual({
+        assigned: 2,
+        failed: 0,
+      });
+
+      expect(rows.filter((row) => !row.isDeleted).map((row) => row.id)).toEqual(
+        ['c-s1'],
+      );
+      expect(repo.findOrCreateDailyChallengeAssignment.mock.calls).toEqual([
+        ['k1', 'c-s1'],
+        ['k2', 'c-s1'],
+      ]);
+    });
+
+    it('keeps a visible legacy challenge and retires the hidden ones', async () => {
+      const visible: Row = {
+        id: 'c2',
+        storyId: 'story-c2',
+        isDeleted: false,
+        story: { isPublished: true, isDeleted: false },
+      };
+      const rows = [unpublished('c1'), visible];
+      const repo = legacyDay(rows);
+      const { service } = build(repo);
+
+      await service.assignDailyChallengeToAllKids();
+
+      expect(repo.findDailyChallengeCandidates).not.toHaveBeenCalled();
+      expect(repo.findOrCreateDailyChallengeAssignment.mock.calls).toEqual([
+        ['k1', 'c2'],
+        ['k2', 'c2'],
+      ]);
+    });
+
+    it('assigns nobody when the challenge it gets back is still hidden', async () => {
+      const repo = legacyDay([]);
+      repo.findOrCreateDailyChallengeForDay.mockResolvedValue(
+        unpublished('c9'),
+      );
+      repo.retireDailyChallenge.mockResolvedValue(false);
+      const { service } = build(repo);
+
+      await expect(service.assignDailyChallengeToAllKids()).resolves.toEqual({
+        assigned: 0,
+        failed: 0,
+      });
+      expect(repo.findOrCreateDailyChallengeAssignment).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('reading the admin date lookup', () => {
+    it('queries the whole UTC day of the requested timestamp', async () => {
+      const repo = makeRepo();
+      const { service } = build(repo);
+
+      await service.getDailyChallenge('2026-12-24T15:30:00.000Z');
+
+      expect(repo.findDailyChallengesByDate).toHaveBeenCalledWith(TODAY);
+    });
+  });
+
+  it('computes last use as of the generation day', async () => {
+    const repo = makeRepo();
+    const { service } = build(repo);
+    await service.assignDailyChallengeToAllKids();
+    expect(repo.findDailyChallengeStoryLastUse).toHaveBeenCalledWith(TODAY);
   });
 
   describe('assigning kids', () => {
@@ -366,8 +487,8 @@ describe('daily challenge job', () => {
       const repo = makeRepo();
       let todays: unknown = null;
       const assigned = new Map<string, string[]>();
-      repo.findActiveDailyChallengeForDay.mockImplementation(() =>
-        Promise.resolve(todays),
+      repo.findActiveDailyChallengesForDay.mockImplementation(() =>
+        Promise.resolve(todays ? [todays] : []),
       );
       repo.findOrCreateDailyChallengeForDay.mockImplementation(
         (_day: Date, data: { storyId: string }) => {

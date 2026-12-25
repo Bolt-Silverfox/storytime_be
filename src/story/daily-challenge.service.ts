@@ -14,7 +14,10 @@ import {
   DailyChallengeAssignmentDto,
 } from './dto/story.dto';
 import { DailyChallengeAssignment, DailyChallenge } from '@prisma/client';
-import { DailyChallengeCandidate } from './repositories/story.repository.interface';
+import {
+  DailyChallengeCandidate,
+  DailyChallengeWithStoryVisibility,
+} from './repositories/story.repository.interface';
 import Redis from 'ioredis';
 import { NOTIFICATION_REDIS } from '@/notification/notification-redis.provider';
 import { runExclusive } from '@/notification/cron-lock';
@@ -27,6 +30,9 @@ const startOfUtcDay = (date: Date) =>
   new Date(
     Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()),
   );
+
+const isVisible = (challenge: DailyChallengeWithStoryVisibility) =>
+  challenge.story.isPublished && !challenge.story.isDeleted;
 
 const ageSpan = (story: DailyChallengeCandidate) => story.ageMax - story.ageMin;
 
@@ -98,7 +104,9 @@ export class DailyChallengeService {
   }
 
   async getDailyChallenge(date: string) {
-    return await this.storyRepository.findDailyChallengesByDate(new Date(date));
+    return await this.storyRepository.findDailyChallengesByDate(
+      startOfUtcDay(new Date(date)),
+    );
   }
 
   // =====================
@@ -235,17 +243,24 @@ export class DailyChallengeService {
   private async findVisibleChallengeForDay(
     day: Date,
   ): Promise<DailyChallenge | null> {
-    const existing =
-      await this.storyRepository.findActiveDailyChallengeForDay(day);
-    if (!existing) return null;
-    if (existing.story.isPublished && !existing.story.isDeleted) {
-      return existing;
+    const active =
+      await this.storyRepository.findActiveDailyChallengesForDay(day);
+    let visible: DailyChallenge | null = null;
+    for (const challenge of active) {
+      if (isVisible(challenge)) {
+        visible ??= challenge;
+      } else {
+        await this.retire(challenge);
+      }
     }
+    return visible;
+  }
+
+  private async retire(challenge: DailyChallengeWithStoryVisibility) {
     this.logger.warn(
-      `Retiring daily challenge ${existing.id}: story ${existing.storyId} is no longer published`,
+      `Retiring daily challenge ${challenge.id}: story ${challenge.storyId} is no longer published`,
     );
-    await this.storyRepository.retireDailyChallenge(existing.id);
-    return null;
+    await this.storyRepository.retireDailyChallenge(challenge.id);
   }
 
   private async createChallengeForDay(
@@ -253,7 +268,7 @@ export class DailyChallengeService {
   ): Promise<DailyChallenge | null> {
     const [candidates, lastUse] = await Promise.all([
       this.storyRepository.findDailyChallengeCandidates(),
-      this.storyRepository.findDailyChallengeStoryLastUse(),
+      this.storyRepository.findDailyChallengeStoryLastUse(day),
     ]);
     const story = pickStory(candidates, lastUse, day);
     if (!story) {
@@ -264,13 +279,17 @@ export class DailyChallengeService {
     }
 
     const description = story.description ?? '';
-    return this.storyRepository.findOrCreateDailyChallengeForDay(day, {
-      storyId: story.id,
-      wordOfTheDay: story.title,
-      meaning: description
-        ? description.split('. ')[0] + (description.includes('.') ? '.' : '')
-        : '',
-    });
+    const challenge =
+      await this.storyRepository.findOrCreateDailyChallengeForDay(day, {
+        storyId: story.id,
+        wordOfTheDay: story.title,
+        meaning: description
+          ? description.split('. ')[0] + (description.includes('.') ? '.' : '')
+          : '',
+      });
+    if (isVisible(challenge)) return challenge;
+    await this.retire(challenge);
+    return null;
   }
 
   // =====================

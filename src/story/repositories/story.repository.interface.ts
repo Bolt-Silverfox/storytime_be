@@ -271,18 +271,22 @@ export interface IStoryRepository {
     day: Date,
   ): Promise<DailyChallengeWithStoryVisibility | null>;
 
-  retireDailyChallenge(challengeId: string): Promise<void>;
+  findActiveDailyChallengesForDay(
+    day: Date,
+  ): Promise<DailyChallengeWithStoryVisibility[]>;
+
+  retireDailyChallenge(challengeId: string): Promise<boolean>;
 
   findDailyChallengeCandidates(): Promise<DailyChallengeCandidate[]>;
 
-  findDailyChallengeStoryLastUse(): Promise<
-    { storyId: string; lastUsedAt: Date }[]
-  >;
+  findDailyChallengeStoryLastUse(
+    day: Date,
+  ): Promise<{ storyId: string; lastUsedAt: Date }[]>;
 
   findOrCreateDailyChallengeForDay(
     day: Date,
     data: { storyId: string; wordOfTheDay: string; meaning: string },
-  ): Promise<DailyChallenge>;
+  ): Promise<DailyChallengeWithStoryVisibility>;
 
   findKidIdsAssignedToChallenge(challengeId: string): Promise<string[]>;
 
