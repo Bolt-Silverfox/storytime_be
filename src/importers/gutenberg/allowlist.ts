@@ -56,6 +56,9 @@ const nameWords = (s: string): string[] =>
     .split(/[^\p{L}\p{N}]+/u)
     .filter(Boolean);
 
+const hasWords = (s: string | undefined): boolean =>
+  !!s && nameWords(s).length > 0;
+
 export function validateAllowList(list: AllowListEntry[]): void {
   const seen = new Set<string>();
   for (const e of list) {
@@ -98,7 +101,7 @@ export function validateAllowList(list: AllowListEntry[]): void {
         `${where}: public field contains a source-site reference`,
       );
     }
-    if (e.status !== 'approved' && !e.statusReason) {
+    if (e.status !== 'approved' && !hasWords(e.statusReason)) {
       throw new Error(`${where}: statusReason is required unless approved`);
     }
     if (
@@ -118,9 +121,10 @@ export function validateAllowList(list: AllowListEntry[]): void {
     if (
       e.translator &&
       e.expect?.translator &&
-      !nameWords(e.expect.translator).every((w) =>
-        nameWords(e.translator!.name).includes(w),
-      )
+      (!hasWords(e.expect.translator) ||
+        !nameWords(e.expect.translator).every((w) =>
+          nameWords(e.translator!.name).includes(w),
+        ))
     ) {
       throw new Error(
         `${where}: expect.translator must be part of the listed translator name`,
@@ -129,7 +133,11 @@ export function validateAllowList(list: AllowListEntry[]): void {
     if (typeof e.idVerified !== 'boolean') {
       throw new Error(`${where}: idVerified must be true or false`);
     }
-    if (!e.expect?.title || !e.expect?.author || !e.pdJustification) {
+    if (
+      !hasWords(e.expect?.title) ||
+      !hasWords(e.expect?.author) ||
+      !hasWords(e.pdJustification)
+    ) {
       throw new Error(
         `${where}: expect.title, expect.author and pdJustification are required`,
       );

@@ -142,8 +142,49 @@ describe('allow-list rules', () => {
         expect: { title: 't', author: 'a', translator: 'Hersholt' },
       },
     ],
+    [
+      'an expected header translator with no name in it',
+      {
+        translator: { name: 'George Fyler Townsend', deathYear: 1900 },
+        expect: { title: 't', author: 'a', translator: '---' },
+      },
+    ],
+    [
+      'a whitespace-only expected header translator',
+      {
+        translator: { name: 'George Fyler Townsend', deathYear: 1900 },
+        expect: { title: 't', author: 'a', translator: '   ' },
+      },
+    ],
   ])('validateAllowList rejects %s', (_n, over) => {
     expect(() => validateAllowList([base(over)])).toThrow(/translator/i);
+  });
+
+  it('validateAllowList accepts an expected translator that is the surname of the listed one', () => {
+    expect(() =>
+      validateAllowList([
+        base({
+          translator: { name: 'George Fyler Townsend', deathYear: 1900 },
+          expect: { title: 't', author: 'a', translator: 'Townsend' },
+        }),
+      ]),
+    ).not.toThrow();
+  });
+
+  it.each([
+    ['an expect.title', { expect: { title: '   ', author: 'a' } }],
+    ['an expect.title', { expect: { title: '--', author: 'a' } }],
+    ['an expect.author', { expect: { title: 't', author: ' ' } }],
+    ['an expect.author', { expect: { title: 't', author: '.' } }],
+    ['a pdJustification', { pdJustification: '  ' }],
+  ])('validateAllowList rejects %s with no words in it', (_f, over) => {
+    expect(() => validateAllowList([base(over)])).toThrow(/required/);
+  });
+
+  it('validateAllowList rejects a whitespace-only statusReason', () => {
+    expect(() =>
+      validateAllowList([base({ status: 'excluded', statusReason: '   ' })]),
+    ).toThrow(/statusReason/);
   });
 
   it('validateAllowList accepts a translator listed and expected together', () => {
