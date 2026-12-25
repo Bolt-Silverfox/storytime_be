@@ -61,6 +61,16 @@ describe('allow-list rules', () => {
     expect(
       effectiveStatus(base({ status: 'excluded', statusReason: 'no' }), NOW),
     ).toEqual({ status: 'excluded', reason: 'no' });
+    expect(
+      effectiveStatus(
+        base({
+          status: 'needs-review',
+          statusReason: 'check',
+          flags: ['dated-content'],
+        }),
+        NOW,
+      ),
+    ).toEqual({ status: 'needs-review', reason: 'check' });
   });
 
   it('validateAllowList rejects duplicates, bad ids, bad ages, Gutenberg in public fields', () => {
@@ -99,6 +109,17 @@ describe('allow-list rules', () => {
       expect(r.status).toBe('needs-review');
     },
   );
+
+  it.each([
+    [0, 7],
+    [4, 13],
+    [4.5, 7],
+    [4, NaN],
+  ])('validateAllowList rejects the age band %s to %s', (ageMin, ageMax) => {
+    expect(() => validateAllowList([base({ ageMin, ageMax })])).toThrow(
+      /age band/,
+    );
+  });
 
   it.each([0, 13, 2.5, NaN])(
     'validateAllowList rejects difficultyLevel %s',
@@ -208,6 +229,14 @@ describe('allow-list rules', () => {
       expect(() => validateAllowList([base({ title })])).toThrow(/source-site/);
     },
   );
+
+  it('validateAllowList rejects a source reference split across two public fields', () => {
+    expect(() =>
+      validateAllowList([
+        base({ title: 'Tales Distributed', authorName: 'Proofreading Team' }),
+      ]),
+    ).toThrow(/source-site/);
+  });
 
   it('validateAllowList requires idVerified to be a boolean', () => {
     expect(() =>
