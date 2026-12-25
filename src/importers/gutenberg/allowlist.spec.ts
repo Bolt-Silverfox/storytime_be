@@ -192,6 +192,111 @@ describe('allow-list rules', () => {
     ).not.toThrow();
   });
 
+  it.each(['George Townsend', 'Townsend George', 'Fyler  Townsend'])(
+    'validateAllowList rejects the expected translator %s, which the header check would not find in the listed name',
+    (translator) => {
+      expect(() =>
+        validateAllowList([
+          base({
+            translator: { name: 'George Fyler Townsend', deathYear: 1900 },
+            expect: { title: 't', author: 'a', translator },
+          }),
+        ]),
+      ).toThrow(/translator/i);
+    },
+  );
+
+  it.each(['Fyler Townsend', 'TOWNSEND', '\uff34ownsend'])(
+    'validateAllowList accepts the expected translator %s, which the header check finds in the listed name',
+    (translator) => {
+      expect(() =>
+        validateAllowList([
+          base({
+            translator: { name: 'George Fyler Townsend', deathYear: 1900 },
+            expect: { title: 't', author: 'a', translator },
+          }),
+        ]),
+      ).not.toThrow();
+    },
+  );
+
+  it.each([
+    ['expect.title', { expect: { title: ' Alice', author: 'a' } }],
+    ['expect.title', { expect: { title: 'Wizard  of Oz', author: 'a' } }],
+    ['expect.author', { expect: { title: 't', author: 'Baum ' } }],
+    ['expect.author', { expect: { title: 't', author: 'L.\tBaum' } }],
+  ])(
+    'validateAllowList rejects an %s with spacing a header field cannot contain',
+    (_f, over) => {
+      expect(() => validateAllowList([base(over)])).toThrow(/spacing/);
+    },
+  );
+
+  it.each([NaN, Infinity, 1900.5, '1900' as unknown as number, 2027])(
+    'validateAllowList rejects a translator death year of %s',
+    (deathYear) => {
+      expect(() =>
+        validateAllowList(
+          [
+            base({
+              status: 'needs-review',
+              statusReason: 'r',
+              translator: { name: 'H', deathYear },
+              expect: { title: 't', author: 'a', translator: 'H' },
+            }),
+          ],
+          NOW,
+        ),
+      ).toThrow(/death year/);
+    },
+  );
+
+  it.each([NaN, 1900.5, '1900' as unknown as number, 2027])(
+    'validateAllowList rejects a first publication year of %s on any entry',
+    (firstPublished) => {
+      expect(() =>
+        validateAllowList(
+          [base({ status: 'needs-review', statusReason: 'r', firstPublished })],
+          NOW,
+        ),
+      ).toThrow(/first publication/);
+    },
+  );
+
+  it('validateAllowList accepts a death year in the current year', () => {
+    expect(() =>
+      validateAllowList(
+        [
+          base({
+            status: 'needs-review',
+            statusReason: 'r',
+            translator: { name: 'H', deathYear: 2026 },
+            expect: { title: 't', author: 'a', translator: 'H' },
+          }),
+        ],
+        NOW,
+      ),
+    ).not.toThrow();
+  });
+
+  it.each(['not a date', '2026-13-01', ''])(
+    'validateAllowList refuses to run against an invalid date (%s)',
+    (d) => {
+      expect(() => validateAllowList([base()], new Date(d))).toThrow(/date/);
+    },
+  );
+
+  it.each(['not a date', '2026-13-01'])(
+    'a translator still inside life+70 is needs-review, not approved, when the date is invalid (%s)',
+    (d) => {
+      const r = effectiveStatus(
+        base({ translator: { name: 'H', deathYear: 1990 } }),
+        new Date(d),
+      );
+      expect(r.status).toBe('needs-review');
+    },
+  );
+
   it.each([
     ['an expect.title', { expect: { title: '   ', author: 'a' } }],
     ['an expect.title', { expect: { title: '--', author: 'a' } }],
@@ -200,6 +305,16 @@ describe('allow-list rules', () => {
     ['a pdJustification', { pdJustification: '  ' }],
   ])('validateAllowList rejects %s with no words in it', (_f, over) => {
     expect(() => validateAllowList([base(over)])).toThrow(/required/);
+  });
+
+  it.each([
+    ['a title', { title: '' }],
+    ['a title', { title: '  ' }],
+    ['an authorName', { authorName: '' }],
+    ['a description', { description: ' - ' }],
+    ['an illustrator', { illustrator: '  ' }],
+  ])('validateAllowList rejects %s with no words in it', (_f, over) => {
+    expect(() => validateAllowList([base(over)])).toThrow(/needs words/);
   });
 
   it('validateAllowList rejects a whitespace-only statusReason', () => {

@@ -1,5 +1,9 @@
 import { AllowListEntry, EffectiveStatus } from './allowlist.types';
-import { GUTENBERG_REFERENCE, hasSourceReference } from './gutenberg-text';
+import {
+  GUTENBERG_REFERENCE,
+  hasSourceReference,
+  headerFieldContains,
+} from './gutenberg-text';
 
 export const LATEST_PD_US_PUBLICATION_YEAR = 1930;
 
@@ -34,7 +38,14 @@ export function effectiveStatus(
       };
     }
     // life+70: public domain from 1 January of (death year + 71).
-    if (now.getUTCFullYear() < d + 71) {
+    const year = now.getUTCFullYear();
+    if (Number.isNaN(year)) {
+      return {
+        status: 'needs-review',
+        reason: `translator ${e.translator.name}: current date is invalid, life+70 unchecked`,
+      };
+    }
+    if (year < d + 71) {
       return {
         status: 'needs-review',
         reason: `translator ${e.translator.name} died ${d}: life+70 not yet elapsed`,
@@ -59,7 +70,18 @@ const nameWords = (s: string): string[] =>
 const hasWords = (s: string | undefined): boolean =>
   !!s && nameWords(s).length > 0;
 
-export function validateAllowList(list: AllowListEntry[]): void {
+export function validateAllowList(
+  list: AllowListEntry[],
+  now: Date = new Date(),
+): void {
+  const thisYear = now.getUTCFullYear();
+  if (Number.isNaN(thisYear)) {
+    throw new Error('allow-list validation needs a valid current date');
+  }
+  const isPastYear = (y: unknown): boolean =>
+    Number.isInteger(y) && (y as number) <= thisYear;
+  const isSingleSpaced = (s: string): boolean =>
+    s === s.trim() && !/\s{2}|[^\S ]/.test(s);
   const seen = new Set<string>();
   for (const e of list) {
     const where = `allow-list entry ${e.ebookId}`;
@@ -86,6 +108,16 @@ export function validateAllowList(list: AllowListEntry[]): void {
         `${where}: difficultyLevel must be a whole number 1 to 12`,
       );
     }
+    for (const [field, value] of [
+      ['title', e.title],
+      ['authorName', e.authorName],
+      ['description', e.description],
+    ] as const) {
+      if (!hasWords(value)) throw new Error(`${where}: ${field} needs words`);
+    }
+    if (e.illustrator !== undefined && !hasWords(e.illustrator)) {
+      throw new Error(`${where}: illustrator needs words when set`);
+    }
     const pub = [
       e.title,
       e.authorName,
@@ -104,10 +136,14 @@ export function validateAllowList(list: AllowListEntry[]): void {
     if (e.status !== 'approved' && !hasWords(e.statusReason)) {
       throw new Error(`${where}: statusReason is required unless approved`);
     }
+    if (!isPastYear(e.firstPublished)) {
+      throw new Error(
+        `${where}: first publication must be a whole year no later than ${thisYear} (got ${e.firstPublished})`,
+      );
+    }
     if (
       e.status === 'approved' &&
-      (!Number.isInteger(e.firstPublished) ||
-        e.firstPublished > LATEST_PD_US_PUBLICATION_YEAR)
+      e.firstPublished > LATEST_PD_US_PUBLICATION_YEAR
     ) {
       throw new Error(
         `${where}: approved needs a pre-1931 first publication (got ${e.firstPublished})`,
@@ -122,12 +158,18 @@ export function validateAllowList(list: AllowListEntry[]): void {
       e.translator &&
       e.expect?.translator &&
       (!hasWords(e.expect.translator) ||
-        !nameWords(e.expect.translator).every((w) =>
-          nameWords(e.translator!.name).includes(w),
-        ))
+        !headerFieldContains(e.translator.name, e.expect.translator))
     ) {
       throw new Error(
         `${where}: expect.translator must be part of the listed translator name`,
+      );
+    }
+    if (
+      e.translator?.deathYear !== undefined &&
+      !isPastYear(e.translator.deathYear)
+    ) {
+      throw new Error(
+        `${where}: translator death year must be a whole year no later than ${thisYear}`,
       );
     }
     if (typeof e.idVerified !== 'boolean') {
@@ -140,6 +182,15 @@ export function validateAllowList(list: AllowListEntry[]): void {
     ) {
       throw new Error(
         `${where}: expect.title, expect.author and pdJustification are required`,
+      );
+    }
+    if (
+      ![e.expect.title, e.expect.author, e.expect.translator].every(
+        (v) => v === undefined || isSingleSpaced(v),
+      )
+    ) {
+      throw new Error(
+        `${where}: expect values need single spacing with no leading or trailing space`,
       );
     }
   }
