@@ -146,7 +146,7 @@ describe('story credit DTO documentation', () => {
       ['reading-analytics.dto', readingAnalytics],
       ['cursor-pagination.dto', cursorPagination],
     ])('%s has no untyped nullable property', (_n, mod) => {
-      expect(offenders(mod as Record<string, unknown>)).toEqual([]);
+      expect(offenders(mod)).toEqual([]);
     });
   });
 });
