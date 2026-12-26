@@ -219,7 +219,7 @@ Jest coverage thresholds configured in `jest.config.js` (70% lines/statements, 6
 ### 7.1 GitHub Actions ✅ IMPLEMENTED
 
 3 workflows active:
-1. **Development** (`.github/workflows/dev-deploy.yml`) — PRs to `develop-v*.*.*`, PostgreSQL 16, Redis 7, Node v22
+1. **Development** (`.github/workflows/dev-deploy.yml`) — PRs to `develop-v*.*.*`, PostgreSQL 16, Redis 7, Node 24
 2. **Staging** (`.github/workflows/staging-deploy.yml`) — PRs to `release-v*.*.*`
 3. **Production** (`.github/workflows/deploy-prod.yml`) — PRs to `main`
 
