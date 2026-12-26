@@ -10,7 +10,7 @@ export const S = Object.fromEntries(
     'guest',
     'apikey',
     'errQuery',
-    'outgoingToken',
+    'outgoingCode',
   ].map((k) => [k, `sentinel-${k.toLowerCase()}-${k.length}x`]),
 ) as Record<string, string>;
 export const SENTINELS = Object.values(S);
