@@ -56,7 +56,7 @@ async function runScenario(mode: string): Promise<string> {
       );
       Sentry.captureMessage('hello from request');
       const port = (server.address() as AddressInfo).port;
-      void call(port, `/inner?token=${S.outgoingToken}&x=1`, {}).then(() =>
+      void call(port, `/inner?code=${S.outgoingCode}&x=1`, {}).then(() =>
         res.end('done'),
       );
     });
