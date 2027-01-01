@@ -6,6 +6,7 @@ import {
   JobReplaySource,
 } from '@/notification/services/job-events.service';
 import { TtsBatchStatus } from './tts-batch-job.interface';
+import { TTS_BATCH_FAILED_MESSAGE } from './tts-batch-queue.constants';
 import { TtsBatchQueueService } from './tts-batch-queue.service';
 
 @Injectable()
@@ -43,7 +44,7 @@ export class TtsBatchReplaySource implements JobReplaySource, OnModuleInit {
       events.push({
         ...base,
         type: JobEventType.FAILED,
-        error: batch.error ?? 'Audio generation failed',
+        error: batch.error ?? TTS_BATCH_FAILED_MESSAGE,
       });
     } else if (
       batch.status === TtsBatchStatus.COMPLETED &&

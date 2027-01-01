@@ -36,3 +36,5 @@ export const TTS_BATCH_QUEUE_OPTIONS = {
   removeOnComplete: { age: 1800, count: 500 },
   removeOnFail: { age: 1800 },
 };
+
+export const TTS_BATCH_FAILED_MESSAGE = 'Audio generation failed';

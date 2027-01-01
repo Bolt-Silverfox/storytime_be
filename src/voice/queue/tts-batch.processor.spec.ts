@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
 import { MAX_RETRY_GENERATIONS } from './tts-batch-queue.constants';
 import { TtsBatchProcessor } from './tts-batch.processor';
@@ -288,6 +289,27 @@ describe('TtsBatchProcessor', () => {
   });
 
   describe('self-heal scheduling failures', () => {
+    it('leaves the batch open, with no terminal event, for the next attempt', async () => {
+      ttsService.generateSingleParagraphTTS.mockRejectedValue({ status: 400 });
+      queueService.getBatchStatus.mockResolvedValue({
+        status: TtsBatchStatus.PROCESSING,
+        completedParagraphs: [{ index: 1, audioUrl: 'https://audio/1' }],
+        failedParagraphs: [0],
+        totalQueued: 2,
+      });
+      queueService.queueRetryBatch.mockRejectedValue(new Error('queue down'));
+
+      await expect(processor.process(makeJob())).rejects.toThrow('queue down');
+
+      expect(queueService.updateBatchMeta).toHaveBeenCalledTimes(1);
+      expect(queueService.updateBatchMeta).toHaveBeenCalledWith(
+        'batch-1',
+        expect.objectContaining({ finalized: false }),
+      );
+      expect(jobEvents.emitVoiceBatchCompleted).not.toHaveBeenCalled();
+      expect(jobEvents.emitFailed).not.toHaveBeenCalled();
+    });
+
     it('propagates a queueRetryBatch failure instead of swallowing it', async () => {
       ttsService.generateSingleParagraphTTS.mockRejectedValue({ status: 503 });
       queueService.queueRetryBatch.mockRejectedValue(
@@ -369,6 +391,68 @@ describe('TtsBatchProcessor', () => {
       await expect(processor.process(makeJob())).rejects.toThrow('redis down');
 
       expect(queueService.updateBatchMeta).not.toHaveBeenCalled();
+    });
+  });
+
+  it("keeps a retry's result when the retry finishes before its parent run does", async () => {
+    const completed = new Map<number, string>();
+    const failed = new Set<number>();
+    let meta: Record<string, unknown> = { status: TtsBatchStatus.PROCESSING };
+    queueService.markParagraphCompleted.mockImplementation(
+      (_batch: string, index: number, url: string) => {
+        completed.set(index, url);
+        failed.delete(index);
+        return Promise.resolve();
+      },
+    );
+    queueService.markParagraphFailed.mockImplementation(
+      (_batch: string, index: number) => {
+        failed.add(index);
+        return Promise.resolve();
+      },
+    );
+    queueService.getBatchStatus.mockImplementation(() =>
+      Promise.resolve({
+        status: meta.status,
+        completedParagraphs: [...completed].map(([index, audioUrl]) => ({
+          index,
+          audioUrl,
+        })),
+        failedParagraphs: [...failed],
+        totalQueued: 1,
+      }),
+    );
+    queueService.updateBatchMeta.mockImplementation(
+      (_batch: string, updates: Record<string, unknown>) => {
+        meta = { ...meta, ...updates };
+        return Promise.resolve();
+      },
+    );
+    let retryFinished = false;
+    queueService.queueRetryBatch.mockImplementation(
+      async (
+        data: TtsBatchJobData,
+        paragraphs: TtsBatchJobData['paragraphs'],
+        retryGeneration: number,
+      ) => {
+        ttsService.generateSingleParagraphTTS.mockResolvedValue({
+          audioUrl: 'https://audio/healed',
+        });
+        await processor.process(
+          makeJob({ ...data, paragraphs, retryGeneration }),
+        );
+        retryFinished = true;
+      },
+    );
+    ttsService.generateSingleParagraphTTS.mockRejectedValue({ status: 400 });
+
+    await processor.process(makeJob());
+
+    expect(retryFinished).toBe(true);
+    expect(meta).toEqual({
+      status: TtsBatchStatus.COMPLETED,
+      error: '',
+      finalized: true,
     });
   });
 
@@ -523,19 +607,27 @@ describe('TtsBatchProcessor', () => {
       expect(queueService.updateBatchMeta).not.toHaveBeenCalled();
     });
 
-    it('marks the batch failed and ends live streams once no attempt remains', () => {
-      processor.onFailed(failedJob(Date.now()), new Error('out of attempts'));
+    it('marks the batch failed and ends live streams once no attempt remains, keeping the reason in the log only', () => {
+      const logged = jest.spyOn(Logger.prototype, 'error');
+      const reason = 'OOM command not allowed when used memory > maxmemory';
+
+      processor.onFailed(failedJob(Date.now()), new Error(reason));
 
       expect(jobEvents.emitFailed).toHaveBeenCalledWith(
         'batch-1',
         'user-1',
         'voice',
-        'out of attempts',
+        'Audio generation failed',
       );
       expect(queueService.updateBatchMeta).toHaveBeenCalledWith('batch-1', {
         status: TtsBatchStatus.FAILED,
-        error: 'out of attempts',
+        error: 'Audio generation failed',
       });
+      expect(logged).toHaveBeenCalledWith(
+        expect.stringContaining(reason),
+        expect.any(String),
+      );
+      logged.mockRestore();
     });
   });
 });

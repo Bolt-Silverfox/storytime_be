@@ -130,6 +130,17 @@ describe('JobEventsService.subscribeToJobEvents', () => {
     expect(received).toEqual(['progress:0', 'completed']);
   });
 
+  it('sends the held live terminal event rather than the stored one', async () => {
+    const resolve = pendingSnapshot();
+
+    subscribe();
+    service.emit(terminal(JobEventType.FAILED, 'live'));
+    resolve([paragraph(0), terminal(JobEventType.COMPLETED)]);
+    await settle();
+
+    expect(received).toEqual(['progress:0', 'failed:live']);
+  });
+
   it('delivers every story event immediately while the snapshot is stalled', () => {
     pendingSnapshot();
 
