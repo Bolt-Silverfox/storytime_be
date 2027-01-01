@@ -156,6 +156,7 @@ export class TtsBatchProcessor extends WorkerHost {
     // Paragraphs that exhausted the whole provider chain this run — candidates
     // for a delayed self-heal round.
     const failedThisRun: TtsBatchJobData['paragraphs'] = [];
+    const unsaved: Array<{ index: number; audioUrl: string }> = [];
 
     // Shared hint: once we learn a provider is quota-exhausted, later paragraphs
     // start straight from the next provider instead of re-hitting the dead one.
@@ -263,49 +264,49 @@ export class TtsBatchProcessor extends WorkerHost {
         const allIndices = this.getDuplicateIndices(paragraphs, paragraphIndex);
 
         if (result.status === 'fulfilled') {
-          try {
-            for (const idx of allIndices) {
+          for (const idx of allIndices) {
+            try {
               await this.queueService.markParagraphCompleted(
                 batchJobId,
                 idx,
                 result.value.audioUrl,
               );
-            }
-            // A generated paragraph stands in for every duplicate position, so
-            // count each persisted index — otherwise the counters disagree with
-            // the completed/failed sets in Redis whenever duplicates exist.
-            completedCount += allIndices.length;
-            this.metrics.recordParagraph('completed');
-            // Announce each ready position so a live reader can append it to its
-            // playlist immediately. Base progress on paragraphs PROCESSED
-            // (completed + failed), not just completed — a failed paragraph
-            // still advances the batch, so excluding it would stall the bar on
-            // a high-failure run. Cap at 99 so the bar never reads 100 before
-            // the terminal `completed` event fires.
-            const progress =
-              totalParagraphs > 0
-                ? Math.min(
-                    99,
-                    Math.round(
-                      ((completedCount + failedCount) / totalParagraphs) * 100,
-                    ),
-                  )
-                : 0;
-            for (const idx of allIndices) {
-              this.emitParagraphReady(
-                batchJobId,
-                userId,
-                idx,
-                result.value.audioUrl,
-                progress,
+            } catch (redisErr) {
+              this.logger.error(
+                `TTS batch ${batchJobId}: Redis write failed for completed paragraph ${idx}`,
+                redisErr,
               );
+              unsaved.push({ index: idx, audioUrl: result.value.audioUrl });
             }
-          } catch (redisErr) {
-            this.logger.error(
-              `TTS batch ${batchJobId}: Redis write failed for completed paragraph ${paragraphIndex}`,
-              redisErr,
+          }
+          // A generated paragraph stands in for every duplicate position, so
+          // count each persisted index — otherwise the counters disagree with
+          // the completed/failed sets in Redis whenever duplicates exist.
+          completedCount += allIndices.length;
+          this.metrics.recordParagraph('completed');
+          // Announce each ready position so a live reader can append it to its
+          // playlist immediately. Base progress on paragraphs PROCESSED
+          // (completed + failed), not just completed — a failed paragraph
+          // still advances the batch, so excluding it would stall the bar on
+          // a high-failure run. Cap at 99 so the bar never reads 100 before
+          // the terminal `completed` event fires.
+          const progress =
+            totalParagraphs > 0
+              ? Math.min(
+                  99,
+                  Math.round(
+                    ((completedCount + failedCount) / totalParagraphs) * 100,
+                  ),
+                )
+              : 0;
+          for (const idx of allIndices) {
+            this.emitParagraphReady(
+              batchJobId,
+              userId,
+              idx,
+              result.value.audioUrl,
+              progress,
             );
-            throw redisErr;
           }
         } else {
           // Only reached once every provider + retry has been exhausted.
@@ -335,6 +336,14 @@ export class TtsBatchProcessor extends WorkerHost {
           failedThisRun.push(chunk[j]);
         }
       }
+    }
+
+    for (const { index, audioUrl } of unsaved) {
+      await this.queueService.markParagraphCompleted(
+        batchJobId,
+        index,
+        audioUrl,
+      );
     }
 
     // Self-heal: schedule a delayed follow-up for paragraphs that exhausted the
@@ -388,6 +397,7 @@ export class TtsBatchProcessor extends WorkerHost {
         aggregateFailed > 0
           ? `${aggregateFailed}/${totalQueued} paragraphs failed`
           : '',
+      finalized: snapshot !== null && !retryScheduled,
     });
 
     // Terminal SSE, emitted ONLY when no self-heal retry is still pending —

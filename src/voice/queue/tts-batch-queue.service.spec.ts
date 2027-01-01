@@ -1,5 +1,5 @@
 import { TtsBatchQueueService } from './tts-batch-queue.service';
-import { TtsBatchJobData } from './tts-batch-job.interface';
+import { TtsBatchJobData, TtsBatchStatus } from './tts-batch-job.interface';
 
 const makePipeline = () => {
   const pipeline = {
@@ -203,6 +203,70 @@ describe('TtsBatchQueueService', () => {
           allowSharedGuest: true,
         }),
       ).not.toBeNull();
+    });
+
+    it('getBatchStatus: a batch with no recorded owner is hidden from every requester, but readable by the worker', async () => {
+      r().hgetall.mockImplementation((k: string) =>
+        Promise.resolve(
+          k.endsWith(':meta') ? { status: 'completed', totalQueued: '1' } : {},
+        ),
+      );
+      (redis as { smembers?: jest.Mock }).smembers = jest
+        .fn()
+        .mockResolvedValue([]);
+
+      expect(await service.getBatchStatus('b', 'user-1')).toBeNull();
+      expect(await service.getBatchStatus('b', '')).toBeNull();
+      expect(await service.getBatchStatus('b')).not.toBeNull();
+    });
+  });
+
+  describe('markParagraphCompleted', () => {
+    const markWith = (results: Array<[Error | null, unknown]>) => {
+      const pipeline = makePipeline();
+      pipeline.exec.mockResolvedValue(results);
+      redis.pipeline.mockReturnValue(pipeline);
+      return service.markParagraphCompleted('b', 0, 'https://audio/0');
+    };
+
+    it('rejects when Redis did not store the paragraph', async () => {
+      await expect(markWith([[new Error('OOM'), null]])).rejects.toThrow('OOM');
+    });
+
+    it('accepts a stored paragraph whose cleanup commands failed', async () => {
+      await expect(
+        markWith([
+          [null, 1],
+          [new Error('OOM'), null],
+        ]),
+      ).resolves.toBeUndefined();
+    });
+  });
+
+  describe('updateBatchMeta', () => {
+    const written = async (
+      updates: Parameters<TtsBatchQueueService['updateBatchMeta']>[1],
+    ) => {
+      const pipeline = makePipeline();
+      redis.pipeline.mockReturnValue(pipeline);
+      await service.updateBatchMeta('b', updates);
+      return pipeline.hset.mock.calls[0];
+    };
+
+    it('stores the finalized flag with the status', async () => {
+      expect(
+        await written({ status: TtsBatchStatus.COMPLETED, finalized: true }),
+      ).toEqual([
+        'tts-batch:b:meta',
+        { status: TtsBatchStatus.COMPLETED, finalized: '1' },
+      ]);
+    });
+
+    it('clears an earlier finalized flag when a status is written without one', async () => {
+      expect(await written({ status: TtsBatchStatus.FAILED })).toEqual([
+        'tts-batch:b:meta',
+        { status: TtsBatchStatus.FAILED, finalized: '0' },
+      ]);
     });
   });
 });

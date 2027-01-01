@@ -1,4 +1,5 @@
 import { Job } from 'bullmq';
+import { MAX_RETRY_GENERATIONS } from './tts-batch-queue.constants';
 import { TtsBatchProcessor } from './tts-batch.processor';
 import { TtsBatchJobData, TtsBatchStatus } from './tts-batch-job.interface';
 
@@ -291,6 +292,156 @@ describe('TtsBatchProcessor', () => {
       await expect(
         processor.process(makeJob({ totalParagraphs: 1, retryGeneration: 0 })),
       ).rejects.toThrow('redis TTL write failed');
+    });
+  });
+
+  describe('finalized flag', () => {
+    const batchState = (completed: number[], failed: number[]) => ({
+      status: TtsBatchStatus.PROCESSING,
+      completedParagraphs: completed.map((index) => ({
+        index,
+        audioUrl: `https://audio/${index}`,
+      })),
+      failedParagraphs: failed,
+      totalQueued: completed.length + failed.length,
+    });
+    const storedMeta = () => queueService.updateBatchMeta.mock.calls[0][1];
+
+    it('is set when the run leaves no self-heal retry behind', async () => {
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/0',
+      });
+      queueService.getBatchStatus.mockResolvedValue(batchState([0], []));
+
+      await processor.process(makeJob());
+
+      expect(storedMeta()).toMatchObject({
+        status: TtsBatchStatus.COMPLETED,
+        finalized: true,
+      });
+    });
+
+    it('is not set while a self-heal retry is scheduled', async () => {
+      ttsService.generateSingleParagraphTTS.mockRejectedValue({ status: 400 });
+      queueService.getBatchStatus.mockResolvedValue(batchState([1], [0]));
+
+      await processor.process(makeJob());
+
+      expect(storedMeta()).toMatchObject({ finalized: false });
+    });
+
+    it('is set by the last generation even when paragraphs still fail', async () => {
+      ttsService.generateSingleParagraphTTS.mockRejectedValue({ status: 400 });
+      queueService.getBatchStatus.mockResolvedValue(batchState([], [0]));
+
+      await processor.process(
+        makeJob({ retryGeneration: MAX_RETRY_GENERATIONS }),
+      );
+
+      expect(storedMeta()).toMatchObject({
+        status: TtsBatchStatus.FAILED,
+        finalized: true,
+      });
+    });
+
+    it('is not set when the stored batch has expired', async () => {
+      ttsService.generateSingleParagraphTTS.mockRejectedValue({ status: 400 });
+      queueService.getBatchStatus.mockResolvedValue(null);
+
+      await processor.process(
+        makeJob({ retryGeneration: MAX_RETRY_GENERATIONS }),
+      );
+
+      expect(storedMeta()).toMatchObject({ finalized: false });
+    });
+
+    it('stores no status when the stored batch cannot be read', async () => {
+      ttsService.generateSingleParagraphTTS.mockResolvedValue({
+        audioUrl: 'https://audio/0',
+      });
+      queueService.getBatchStatus.mockRejectedValue(new Error('redis down'));
+
+      await expect(processor.process(makeJob())).rejects.toThrow('redis down');
+
+      expect(queueService.updateBatchMeta).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('a completed paragraph that Redis does not store', () => {
+    const twoParagraphs = () =>
+      makeJob({
+        paragraphs: [
+          { index: 0, text: 'a', hash: 'h0', duplicateIndices: [2] },
+          { index: 1, text: 'b', hash: 'h1' },
+        ],
+        totalParagraphs: 3,
+      });
+
+    beforeEach(() => {
+      ttsService.generateSingleParagraphTTS.mockImplementation(
+        (_story: string, text: string) =>
+          Promise.resolve({ audioUrl: `https://audio/${text}` }),
+      );
+    });
+
+    const announced = () =>
+      jobEvents.emitVoiceParagraphReady.mock.calls.map(([, , index, url]) => [
+        index,
+        url,
+      ]);
+    const everyParagraph = [
+      [0, 'https://audio/a'],
+      [2, 'https://audio/a'],
+      [1, 'https://audio/b'],
+    ];
+
+    it('is stored again after generation, before the batch state is read', async () => {
+      const stored = new Map<number, string>();
+      queueService.markParagraphCompleted.mockImplementation(
+        (_batch: string, index: number, url: string) => {
+          stored.set(index, url);
+          return Promise.resolve();
+        },
+      );
+      queueService.markParagraphCompleted.mockRejectedValueOnce(
+        new Error('redis write failed'),
+      );
+      queueService.getBatchStatus.mockImplementation(() =>
+        Promise.resolve({
+          status: TtsBatchStatus.PROCESSING,
+          completedParagraphs: [...stored].map(([index, audioUrl]) => ({
+            index,
+            audioUrl,
+          })),
+          failedParagraphs: [],
+          totalQueued: 3,
+        }),
+      );
+
+      await processor.process(twoParagraphs());
+
+      expect(announced()).toEqual(everyParagraph);
+      expect(stored.get(0)).toBe('https://audio/a');
+      expect(jobEvents.emitVoiceBatchCompleted).toHaveBeenCalledWith(
+        'batch-1',
+        'user-1',
+        { totalParagraphs: 3, completedParagraphs: 3, failedParagraphs: 0 },
+      );
+    });
+
+    it('fails the attempt only after every paragraph was generated, without recording a batch state', async () => {
+      queueService.markParagraphCompleted.mockRejectedValue(
+        new Error('redis write failed'),
+      );
+
+      await expect(processor.process(twoParagraphs())).rejects.toThrow(
+        'redis write failed',
+      );
+
+      expect(announced()).toEqual(everyParagraph);
+      expect(queueService.updateBatchMeta).not.toHaveBeenCalled();
+      expect(jobEvents.emitFailed).not.toHaveBeenCalled();
+      expect(jobEvents.emitVoiceBatchCompleted).not.toHaveBeenCalled();
     });
   });
 

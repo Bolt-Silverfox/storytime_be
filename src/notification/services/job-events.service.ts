@@ -45,6 +45,15 @@ export interface SseMessageEvent {
   retry?: number;
 }
 
+export const REPLAY_SNAPSHOT_TIMEOUT_MS = 2_000;
+
+const isTerminal = (event: JobEvent): boolean =>
+  event.type === JobEventType.COMPLETED || event.type === JobEventType.FAILED;
+
+export interface JobReplaySource {
+  snapshot(jobId: string, userId: string): Promise<JobEvent[]>;
+}
+
 /**
  * Job Events Service
  * Manages SSE connections and broadcasts job events to connected clients
@@ -53,6 +62,12 @@ export interface SseMessageEvent {
 export class JobEventsService {
   private readonly logger = new Logger(JobEventsService.name);
   private readonly eventSubject = new Subject<JobEvent>();
+
+  private replaySource?: JobReplaySource;
+
+  registerReplaySource(source: JobReplaySource): void {
+    this.replaySource = source;
+  }
 
   /**
    * Emit a job event to all subscribers
@@ -217,10 +232,67 @@ export class JobEventsService {
   ): Observable<SseMessageEvent> {
     this.logger.log(`User ${userId} subscribed to job ${jobId} events via SSE`);
 
-    return this.eventSubject.asObservable().pipe(
-      filter((event) => event.jobId === jobId && event.userId === userId),
-      map((event) => this.formatSseMessage(event)),
-    );
+    return new Observable<JobEvent>((subscriber) => {
+      const deliveredParagraphs = new Set<number>();
+      let replaying = this.replaySource !== undefined;
+      let heldTerminal: JobEvent | undefined;
+
+      const deliver = (event: JobEvent): void => {
+        const index = event.result?.paragraphIndex;
+        if (index !== undefined) {
+          if (deliveredParagraphs.has(index)) return;
+          deliveredParagraphs.add(index);
+        }
+        subscriber.next(event);
+      };
+
+      const live = this.eventSubject
+        .pipe(
+          filter((event) => event.jobId === jobId && event.userId === userId),
+        )
+        .subscribe((event) => {
+          if (replaying && event.jobType === 'voice' && isTerminal(event)) {
+            heldTerminal ??= event;
+          } else {
+            deliver(event);
+          }
+        });
+
+      void this.loadSnapshot(jobId, userId).then((snapshot) => {
+        replaying = false;
+        snapshot.filter((event) => !isTerminal(event)).forEach(deliver);
+        const terminal = heldTerminal ?? snapshot.find(isTerminal);
+        if (terminal) deliver(terminal);
+      });
+
+      return live;
+    }).pipe(map((event) => this.formatSseMessage(event)));
+  }
+
+  private async loadSnapshot(
+    jobId: string,
+    userId: string,
+  ): Promise<JobEvent[]> {
+    if (!this.replaySource) return [];
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        this.replaySource.snapshot(jobId, userId),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('snapshot timed out')),
+            REPLAY_SNAPSHOT_TIMEOUT_MS,
+          );
+        }),
+      ]);
+    } catch (error) {
+      this.logger.warn(
+        `Could not replay state for job ${jobId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**
