@@ -251,6 +251,16 @@ export class TtsBatchProcessor extends WorkerHost {
       throw lastError;
     };
 
+    const currentProgress = (): number =>
+      totalParagraphs > 0
+        ? Math.min(
+            99,
+            Math.round(
+              ((completedCount + failedCount) / totalParagraphs) * 100,
+            ),
+          )
+        : 0;
+
     for (let i = 0; i < paragraphs.length; i += MAX_CONCURRENT_PER_JOB) {
       const chunk = paragraphs.slice(i, i + MAX_CONCURRENT_PER_JOB);
 
@@ -290,15 +300,7 @@ export class TtsBatchProcessor extends WorkerHost {
           // still advances the batch, so excluding it would stall the bar on
           // a high-failure run. Cap at 99 so the bar never reads 100 before
           // the terminal `completed` event fires.
-          const progress =
-            totalParagraphs > 0
-              ? Math.min(
-                  99,
-                  Math.round(
-                    ((completedCount + failedCount) / totalParagraphs) * 100,
-                  ),
-                )
-              : 0;
+          const progress = currentProgress();
           for (const idx of allIndices) {
             this.emitParagraphReady(
               batchJobId,
@@ -343,6 +345,13 @@ export class TtsBatchProcessor extends WorkerHost {
         batchJobId,
         index,
         audioUrl,
+      );
+      this.emitParagraphReady(
+        batchJobId,
+        userId,
+        index,
+        audioUrl,
+        currentProgress(),
       );
     }
 

@@ -1,6 +1,11 @@
 import { Job } from 'bullmq';
 import { MAX_RETRY_GENERATIONS } from './tts-batch-queue.constants';
 import { TtsBatchProcessor } from './tts-batch.processor';
+import {
+  JobEvent,
+  JobEventsService,
+  JobEventType,
+} from '@/notification/services/job-events.service';
 import { TtsBatchJobData, TtsBatchStatus } from './tts-batch-job.interface';
 
 const makeJob = (
@@ -420,13 +425,71 @@ describe('TtsBatchProcessor', () => {
 
       await processor.process(twoParagraphs());
 
-      expect(announced()).toEqual(everyParagraph);
+      expect(announced()).toEqual([...everyParagraph, [0, 'https://audio/a']]);
       expect(stored.get(0)).toBe('https://audio/a');
       expect(jobEvents.emitVoiceBatchCompleted).toHaveBeenCalledWith(
         'batch-1',
         'user-1',
         { totalParagraphs: 3, completedParagraphs: 3, failedParagraphs: 0 },
       );
+    });
+
+    it('reaches a client that connected after its announcement, before the batch completes', async () => {
+      const stored = new Map<number, string>();
+      queueService.markParagraphCompleted.mockImplementation(
+        (_batch: string, index: number, url: string) => {
+          stored.set(index, url);
+          return Promise.resolve();
+        },
+      );
+      queueService.markParagraphCompleted.mockRejectedValueOnce(
+        new Error('redis write failed'),
+      );
+      const stream = new JobEventsService();
+      stream.registerReplaySource({
+        snapshot: (jobId, userId) =>
+          Promise.resolve(
+            [...stored].map(([paragraphIndex, audioUrl]) => ({
+              type: JobEventType.PROGRESS,
+              jobId,
+              userId,
+              jobType: 'voice' as const,
+              result: { paragraphIndex, audioUrl },
+              timestamp: new Date(),
+            })),
+          ),
+      });
+      const received: Array<number | string> = [];
+      ttsService.generateSingleParagraphTTS.mockImplementation(
+        async (_story: string, text: string) => {
+          if (text === 'p5') {
+            stream.subscribeToJobEvents('batch-1', 'user-1').subscribe((m) => {
+              const { type, result } = JSON.parse(m.data) as JobEvent;
+              received.push(result?.paragraphIndex ?? type);
+            });
+            await new Promise((resolve) => setImmediate(resolve));
+          }
+          return { audioUrl: `https://audio/${text}` };
+        },
+      );
+
+      await new TtsBatchProcessor(
+        queueService as never,
+        ttsService as never,
+        { recordAttempt: jest.fn(), recordParagraph: jest.fn() } as never,
+        stream,
+      ).process(
+        makeJob({
+          paragraphs: [0, 1, 2, 3, 4, 5].map((index) => ({
+            index,
+            text: `p${index}`,
+            hash: `h${index}`,
+          })),
+          totalParagraphs: 6,
+        }),
+      );
+
+      expect(received).toEqual([1, 2, 3, 4, 5, 0, 'completed']);
     });
 
     it('fails the attempt only after every paragraph was generated, without recording a batch state', async () => {
