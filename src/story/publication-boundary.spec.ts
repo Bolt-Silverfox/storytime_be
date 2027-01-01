@@ -132,6 +132,7 @@ describe('publication boundary on daily challenge, restriction and recommendatio
       await repo.findTodaysDailyChallengeAssignment('k1', today, tomorrow);
       expect(findFirst.mock.calls[0][0].where).toEqual({
         kidId: 'k1',
+        isDeleted: false,
         challenge: {
           challengeDate: { gte: today, lt: tomorrow },
           isDeleted: false,
@@ -144,6 +145,7 @@ describe('publication boundary on daily challenge, restriction and recommendatio
       await repo.findWeeklyDailyChallengeAssignments('k1', today, tomorrow);
       expect(findMany.mock.calls[0][0].where).toEqual({
         kidId: 'k1',
+        isDeleted: false,
         challenge: {
           challengeDate: { gte: today, lt: tomorrow },
           isDeleted: false,

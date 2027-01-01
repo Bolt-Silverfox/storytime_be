@@ -12,6 +12,7 @@ export class PrismaDailyChallengeAssignmentRepository implements IDailyChallenge
       where: {
         kidId: { in: kidIds },
         completed: true,
+        isDeleted: false,
       },
     });
   }
@@ -22,7 +23,7 @@ export class PrismaDailyChallengeAssignmentRepository implements IDailyChallenge
   ): Promise<{ count: number }> {
     // Use updateMany since there's no unique constraint
     return this.prisma.dailyChallengeAssignment.updateMany({
-      where: { kidId, challengeId },
+      where: { kidId, challengeId, isDeleted: false },
       data: {
         completed: true,
         completedAt: new Date(),
@@ -35,7 +36,7 @@ export class PrismaDailyChallengeAssignmentRepository implements IDailyChallenge
     challengeId: string,
   ): Promise<DailyChallengeAssignment | null> {
     return this.prisma.dailyChallengeAssignment.findFirst({
-      where: { kidId, challengeId },
+      where: { kidId, challengeId, isDeleted: false },
     });
   }
 }

@@ -1,4 +1,4 @@
-import { ConflictException, Logger } from '@nestjs/common';
+import { ConflictException, Logger, NotFoundException } from '@nestjs/common';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import {
@@ -9,6 +9,8 @@ import {
 import { createMigratedDatabase } from '@/shared/testing/throwaway-database';
 import { PrismaStoryRepository } from './repositories/prisma-story.repository';
 import { DailyChallengeService } from './daily-challenge.service';
+import { PrismaDailyChallengeAssignmentRepository as AchievementAssignments } from '@/achievement-progress/repositories/prisma-daily-challenge-assignment.repository';
+import { PrismaDailyChallengeAssignmentRepository as ReportAssignments } from '@/reports/repositories/prisma-daily-challenge-assignment.repository';
 
 const DAY_MS = 86_400_000;
 const describeDb = process.env.DATABASE_URL ? describe : describe.skip;
@@ -327,7 +329,11 @@ describeDb('daily challenge generation (real Postgres)', () => {
       });
 
       await expect(run!).resolves.toEqual({ assigned: 1, failed: 0 });
-      expect(await assignments()).toHaveLength(1);
+      const [replacement, ...rest] = await assignments();
+      expect(rest).toEqual([]);
+      await expect(
+        service.getTodaysDailyChallengeAssignment(kidId),
+      ).resolves.toMatchObject({ id: replacement.id });
     });
 
     it('leaves out a kid deleted while the run waits for it and still assigns the rest', async () => {
@@ -472,6 +478,92 @@ describeDb('daily challenge generation (real Postgres)', () => {
         value: { assigned: 1, failed: 0 },
       });
       expect(await challenges()).toHaveLength(1);
+    });
+  });
+
+  describe('a removed assignment', () => {
+    let kidId: string;
+    let challengeId: string;
+    let removedId: string;
+    const completedAt = new Date(indexedDay.getTime() + 3_600_000);
+
+    beforeEach(async () => {
+      kidId = await createKid();
+      challengeId = await challengeOn(await createStory(), indexedDay);
+      removedId = (
+        await prisma.dailyChallengeAssignment.create({
+          data: {
+            kidId,
+            challengeId,
+            completed: true,
+            completedAt,
+            isDeleted: true,
+          },
+        })
+      ).id;
+    });
+
+    it("is not today's assignment", async () => {
+      await expect(
+        service.getTodaysDailyChallengeAssignment(kidId),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('is not in the week', async () => {
+      await expect(
+        service.getWeeklyDailyChallengeAssignments(kidId, indexedDay),
+      ).resolves.toEqual([]);
+    });
+
+    it("is not in the kid's list", async () => {
+      await expect(service.getAssignmentsForKid(kidId)).resolves.toEqual([]);
+    });
+
+    it('is not found by id', async () => {
+      await expect(service.getAssignmentById(removedId)).resolves.toBeNull();
+    });
+
+    it('cannot be completed by id', async () => {
+      await expect(
+        service.completeDailyChallenge({ assignmentId: removedId }),
+      ).rejects.toMatchObject({ code: 'P2025' });
+    });
+
+    it('does not count as an achievement', async () => {
+      await expect(
+        new AchievementAssignments(prisma).countCompletedForKids([kidId]),
+      ).resolves.toBe(0);
+    });
+
+    it('is not completed through the badge engine lookup', async () => {
+      await expect(
+        new AchievementAssignments(prisma).markCompleted(kidId, challengeId),
+      ).resolves.toEqual({ count: 0 });
+    });
+
+    it('is not found by the badge engine lookup', async () => {
+      await expect(
+        new AchievementAssignments(prisma).findFirstByKidAndChallenge(
+          kidId,
+          challengeId,
+        ),
+      ).resolves.toBeNull();
+    });
+
+    it('is not counted in a report range', async () => {
+      await expect(
+        new ReportAssignments(prisma).countCompletedInRange(
+          kidId,
+          indexedDay,
+          new Date(indexedDay.getTime() + DAY_MS),
+        ),
+      ).resolves.toBe(0);
+    });
+
+    it('is not counted in a report since a date', async () => {
+      await expect(
+        new ReportAssignments(prisma).countCompletedSince(kidId, indexedDay),
+      ).resolves.toBe(0);
     });
   });
 });

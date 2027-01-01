@@ -533,7 +533,7 @@ export class PrismaStoryRepository implements IStoryRepository {
     data: Partial<{ completed: boolean; completedAt: Date }>,
   ): Promise<DailyChallengeAssignment> {
     return this.prisma.dailyChallengeAssignment.update({
-      where: { id },
+      where: { id, isDeleted: false },
       data,
     });
   }
@@ -542,7 +542,7 @@ export class PrismaStoryRepository implements IStoryRepository {
     id: string,
   ): Promise<DailyChallengeAssignment | null> {
     return this.prisma.dailyChallengeAssignment.findUnique({
-      where: { id },
+      where: { id, isDeleted: false },
     });
   }
 
@@ -550,7 +550,7 @@ export class PrismaStoryRepository implements IStoryRepository {
     kidId: string,
   ): Promise<DailyChallengeAssignment[]> {
     return this.prisma.dailyChallengeAssignment.findMany({
-      where: { kidId },
+      where: { kidId, isDeleted: false },
     });
   }
 
@@ -562,6 +562,7 @@ export class PrismaStoryRepository implements IStoryRepository {
     return this.prisma.dailyChallengeAssignment.findFirst({
       where: {
         kidId,
+        isDeleted: false,
         challenge: {
           challengeDate: {
             gte: today,
@@ -587,6 +588,7 @@ export class PrismaStoryRepository implements IStoryRepository {
     return this.prisma.dailyChallengeAssignment.findMany({
       where: {
         kidId,
+        isDeleted: false,
         challenge: {
           challengeDate: {
             gte: weekStart,

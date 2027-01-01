@@ -15,6 +15,7 @@ export class PrismaDailyChallengeAssignmentRepository implements IDailyChallenge
       where: {
         kidId,
         completed: true,
+        isDeleted: false,
         completedAt: {
           gte,
           lt,
@@ -28,6 +29,7 @@ export class PrismaDailyChallengeAssignmentRepository implements IDailyChallenge
       where: {
         kidId,
         completed: true,
+        isDeleted: false,
         completedAt: { gte },
       },
     });
