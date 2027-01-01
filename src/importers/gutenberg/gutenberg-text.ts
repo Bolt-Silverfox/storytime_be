@@ -107,6 +107,13 @@ const NON_ASCII = /[^ -~\t\r\n]/;
 const matchForm = (s: string): string =>
   NON_ASCII.test(s) ? s.normalize('NFKC') : s;
 
+export const headerFieldContains = (
+  field: string | null,
+  expected: string,
+): boolean =>
+  !!field &&
+  matchForm(field).toLowerCase().includes(matchForm(expected).toLowerCase());
+
 const CONFUSABLE_RE = new RegExp(`[${Object.keys(CONFUSABLE).join('')}]`, 'g');
 const NOT_ALNUM = /[^\p{L}\p{N}]+/gu;
 
@@ -411,12 +418,11 @@ export function processGutenbergText(
   const hTitle = fieldText('title');
   const hAuthor = fieldText('author');
   const hTranslator = fieldText('translator');
-  const has = (hay: string | null, needle: string) =>
-    !!hay && hay.toLowerCase().includes(matchForm(needle).toLowerCase());
   if (
-    !has(hTitle, entry.expect.title) ||
-    !has(hAuthor, entry.expect.author) ||
-    (entry.expect.translator && !has(hTranslator, entry.expect.translator))
+    !headerFieldContains(hTitle, entry.expect.title) ||
+    !headerFieldContains(hAuthor, entry.expect.author) ||
+    (entry.expect.translator &&
+      !headerFieldContains(hTranslator, entry.expect.translator))
   ) {
     return { ok: false, reason: 'header-mismatch' };
   }
