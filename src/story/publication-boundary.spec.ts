@@ -60,7 +60,7 @@ describe('publication boundary on daily challenge, restriction and recommendatio
           .fn()
           .mockResolvedValue({ id: 'c1', storyId: 's1' }),
         findStoryById: jest.fn().mockResolvedValue(found),
-        createDailyChallengeAssignment: jest.fn().mockResolvedValue({
+        findOrCreateDailyChallengeAssignment: jest.fn().mockResolvedValue({
           id: 'a1',
           kidId: 'k1',
           challengeId: 'c1',
@@ -90,7 +90,9 @@ describe('publication boundary on daily challenge, restriction and recommendatio
         await expect(service.assignDailyChallenge(dto)).rejects.toThrow(
           new NotFoundException('Daily challenge not found'),
         );
-        expect(repo.createDailyChallengeAssignment).not.toHaveBeenCalled();
+        expect(
+          repo.findOrCreateDailyChallengeAssignment,
+        ).not.toHaveBeenCalled();
       },
     );
   });
@@ -132,6 +134,7 @@ describe('publication boundary on daily challenge, restriction and recommendatio
       await repo.findTodaysDailyChallengeAssignment('k1', today, tomorrow);
       expect(findFirst.mock.calls[0][0].where).toEqual({
         kidId: 'k1',
+        isDeleted: false,
         challenge: {
           challengeDate: { gte: today, lt: tomorrow },
           isDeleted: false,
@@ -144,6 +147,7 @@ describe('publication boundary on daily challenge, restriction and recommendatio
       await repo.findWeeklyDailyChallengeAssignments('k1', today, tomorrow);
       expect(findMany.mock.calls[0][0].where).toEqual({
         kidId: 'k1',
+        isDeleted: false,
         challenge: {
           challengeDate: { gte: today, lt: tomorrow },
           isDeleted: false,

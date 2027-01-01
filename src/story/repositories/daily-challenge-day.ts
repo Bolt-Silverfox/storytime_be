@@ -38,6 +38,28 @@ export class DailyChallengeDay {
     });
   }
 
+  async retireIfHidden(challengeId: string): Promise<void> {
+    const [story] = await this.tx.$queryRaw<{ visible: boolean }[]>`
+      SELECT "isPublished" AND NOT "isDeleted" AS visible FROM "stories"
+      WHERE "id" = (SELECT "storyId" FROM "daily_challenges" WHERE "id" = ${challengeId})
+      FOR SHARE`;
+    if (!story || story.visible) return;
+    await this.tx.dailyChallenge.updateMany({
+      where: { id: challengeId, isDeleted: false },
+      data: { isDeleted: true, deletedAt: new Date() },
+    });
+  }
+
+  revokeOpenAssignmentsOnRetiredChallenges(): Promise<number> {
+    return this.tx.$executeRaw`
+      UPDATE "daily_challenge_assignments" a
+      SET "isDeleted" = true, "deletedAt" = c."deletedAt"
+      FROM "daily_challenges" c
+      WHERE c."id" = a."challengeId" AND c."isDeleted"
+        AND c."challengeDate"::date = ${asDate(this.day)}::date
+        AND NOT a."isDeleted" AND NOT a."completed"`;
+  }
+
   async findNextStory(): Promise<DailyChallengeStory | null> {
     const [story] = await this.tx.$queryRaw<DailyChallengeStory[]>`
       SELECT s."id", s."title", s."description"

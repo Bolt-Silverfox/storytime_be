@@ -265,10 +265,10 @@ export interface IStoryRepository {
 
   // ==================== Daily Challenge Assignment Operations ====================
 
-  createDailyChallengeAssignment(
+  findOrCreateDailyChallengeAssignment(
     kidId: string,
     challengeId: string,
-  ): Promise<DailyChallengeAssignment>;
+  ): Promise<DailyChallengeAssignment | null>;
 
   createManyDailyChallengeAssignments(
     data: { kidId: string; challengeId: string }[],
