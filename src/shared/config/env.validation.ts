@@ -107,6 +107,19 @@ export const envSchema = z
         })
         .optional(),
     ),
+    REGISTER_V2_ENABLED: z.preprocess(
+      (v) => {
+        if (typeof v !== 'string') return v;
+        const trimmed = v.trim().toLowerCase();
+        return trimmed === '' ? undefined : trimmed;
+      },
+      z
+        .enum(['true', 'false'], {
+          error: 'REGISTER_V2_ENABLED must be "true" or "false"',
+        })
+        .default('false')
+        .transform((v) => v === 'true'),
+    ),
     OTEL_METRICS_EXPORTER: z.enum(['prometheus', 'otlp']).optional(),
     OTEL_METRIC_EXPORT_INTERVAL: z.coerce.number().optional(),
     PROMETHEUS_PORT: z.coerce.number().optional(),

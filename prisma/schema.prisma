@@ -83,6 +83,7 @@ model User {
   email                   String                   @unique
   passwordHash            String
   hasLocalPassword        Boolean                  @default(false)
+  verifyFirstRegisteredAt DateTime?
   name                    String?
   avatarId                String?
   avatar                  Avatar?                  @relation(fields: [avatarId], references: [id])

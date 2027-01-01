@@ -11,6 +11,7 @@ import {
   UserDto,
   RegisterDto,
   LoginResponseDto,
+  RegisterV2ResponseDto,
 } from '../dto/auth.dto';
 import {
   AUTH_REPOSITORY,
@@ -45,6 +46,33 @@ export class OnboardingService {
   ) {}
 
   async register(data: RegisterDto): Promise<LoginResponseDto | null> {
+    const { user, hashedPassword } = await this.createAccount(data);
+    const tokenData = await this.tokenService.createTokenPair(
+      user,
+      hashedPassword,
+    );
+
+    return {
+      user: new UserDto({ ...user, numberOfKids: 0 }),
+      jwt: tokenData.jwt,
+      refreshToken: tokenData.refreshToken,
+    };
+  }
+
+  async registerV2(data: RegisterDto): Promise<RegisterV2ResponseDto> {
+    const { user } = await this.createAccount(data, {
+      verifyFirstRegisteredAt: new Date(),
+    });
+    return {
+      user: new UserDto({ ...user, numberOfKids: 0 }),
+      requiresEmailVerification: true,
+    };
+  }
+
+  private async createAccount(
+    data: RegisterDto,
+    marker: { verifyFirstRegisteredAt?: Date } = {},
+  ) {
     const existingUser = await this.authRepository.findUserByEmailIgnoringCase(
       data.email,
     );
@@ -73,6 +101,7 @@ export class OnboardingService {
         role: role.toString(),
         hasLocalPassword: true,
         onboardingStatus: OnboardingStatus.account_created,
+        ...marker,
       });
     } catch (error) {
       if (error instanceof EmailAlreadyRegisteredError) {
@@ -116,16 +145,7 @@ export class OnboardingService {
     });
     this.eventEmitter.emit('admin.sse.stats', { trigger: 'user_created' });
 
-    const tokenData = await this.tokenService.createTokenPair(
-      user,
-      hashedPassword,
-    );
-
-    return {
-      user: new UserDto({ ...user, numberOfKids: 0 }),
-      jwt: tokenData.jwt,
-      refreshToken: tokenData.refreshToken,
-    };
+    return { user, hashedPassword };
   }
 
   async completeProfile(userId: string, data: CompleteProfileDto) {

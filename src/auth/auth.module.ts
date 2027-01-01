@@ -1,6 +1,9 @@
 import { Module } from '@nestjs/common';
 import { AuthController } from './auth.controller';
 import { PasswordResetV2Controller } from './password-reset-v2.controller';
+import { RegisterV2Controller } from './register-v2.controller';
+import { RegisterV2EnabledGuard } from './guards/register-v2-enabled.guard';
+import { VerifyFirstService } from './services/verify-first.service';
 import { AuthService } from './auth.service';
 import { JwtModule } from '@nestjs/jwt';
 import { ConfigModule, ConfigService } from '@nestjs/config';
@@ -36,7 +39,11 @@ import { AUTH_REPOSITORY, PrismaAuthRepository } from './repositories';
     // EventEmitterModule is global (configured in app.module.ts)
   ],
 
-  controllers: [AuthController, PasswordResetV2Controller],
+  controllers: [
+    AuthController,
+    PasswordResetV2Controller,
+    RegisterV2Controller,
+  ],
 
   providers: [
     AuthService,
@@ -49,6 +56,8 @@ import { AUTH_REPOSITORY, PrismaAuthRepository } from './repositories';
     GoogleAuthGuard,
     GoogleOAuthStrategy,
     EmailVerificationService,
+    VerifyFirstService,
+    RegisterV2EnabledGuard,
     {
       provide: AUTH_REPOSITORY,
       useClass: PrismaAuthRepository,

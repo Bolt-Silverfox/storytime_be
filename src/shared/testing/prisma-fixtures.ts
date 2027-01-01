@@ -29,6 +29,7 @@ export const makeUser = (overrides: Partial<User> = {}): User => ({
   email: 'test@example.com',
   passwordHash: 'hashed-password',
   hasLocalPassword: true,
+  verifyFirstRegisteredAt: null,
   name: 'Test User',
   avatarId: null,
   isEmailVerified: true,
