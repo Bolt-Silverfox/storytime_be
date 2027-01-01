@@ -27,7 +27,6 @@ const mockGuestSessionService = {
 
 const mockStoryRepository = {
   findUniqueKidRaw: jest.fn(),
-  findManyKidsRaw: jest.fn(),
   findUniqueUserRaw: jest.fn(),
   createStoryRaw: jest.fn(),
   updateStoryRaw: jest.fn(),
@@ -40,11 +39,6 @@ const mockStoryRepository = {
   findManySeasonsRaw: jest.fn(),
   findManyUserStoryProgressRaw: jest.fn(),
   findFirstUserStoryProgressRaw: jest.fn(),
-  findManyDailyChallengeAssignmentsRaw: jest.fn(),
-  findFirstDailyChallengeAssignmentRaw: jest.fn(),
-  createDailyChallengeAssignmentRaw: jest.fn(),
-  findFirstDailyChallengeRaw: jest.fn(),
-  createDailyChallengeRaw: jest.fn(),
   upsertDownload: jest.fn(),
   removeFromLibraryTransaction: jest.fn(),
   groupParentRecommendationsByStory: jest.fn(),
