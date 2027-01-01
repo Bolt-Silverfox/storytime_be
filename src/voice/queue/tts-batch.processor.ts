@@ -12,9 +12,13 @@ import {
 } from './tts-batch-job.interface';
 import { TtsBatchQueueService } from './tts-batch-queue.service';
 import { TtsMetricsService } from './tts-metrics.service';
+import { batchProgress } from './tts-batch-progress';
 import { TextToSpeechService } from '../../story/text-to-speech.service';
 import { QuotaExhaustedError } from '../errors/quota-exhausted.error';
 import { JobEventsService } from '@/notification/services/job-events.service';
+
+export const META_WRITE_TIMEOUT_MS = 3_000;
+const RETRY_LOOKUP_ATTEMPTS = 2;
 
 const MAX_CONCURRENT_PER_JOB = 5;
 
@@ -127,6 +131,69 @@ export class TtsBatchProcessor extends WorkerHost {
     ];
   }
 
+  private async positionsAlreadyProcessed(
+    batchJobId: string,
+  ): Promise<Set<number>> {
+    try {
+      const aggregate = await this.queueService.getBatchStatus(batchJobId);
+      return new Set([
+        ...(aggregate?.completedParagraphs.map((p) => p.index) ?? []),
+        ...(aggregate?.failedParagraphs ?? []),
+      ]);
+    } catch {
+      return new Set();
+    }
+  }
+
+  private async withDeadline<T>(work: Promise<T>): Promise<T | 'timeout'> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        work,
+        new Promise<'timeout'>((resolve) => {
+          timer = setTimeout(() => resolve('timeout'), META_WRITE_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async retryState(
+    batchJobId: string,
+    generation: number,
+  ): Promise<'pending' | 'none' | 'unknown'> {
+    if (generation >= MAX_RETRY_GENERATIONS) return 'none';
+    for (let lookup = 1; lookup <= RETRY_LOOKUP_ATTEMPTS; lookup++) {
+      const answer = await this.withDeadline(
+        this.queueService.hasPendingRetry(batchJobId, generation),
+      ).catch((err: unknown) => {
+        this.logger.warn(
+          `TTS batch ${batchJobId}: retry lookup ${lookup} failed`,
+          err,
+        );
+        return 'timeout' as const;
+      });
+      if (answer !== 'timeout') return answer ? 'pending' : 'none';
+    }
+    return 'unknown';
+  }
+
+  private async successorQueued(
+    job: Job<TtsBatchJobData>,
+    generation: number,
+  ): Promise<boolean> {
+    const { batchJobId } = job.data;
+    if ((job.attemptsStarted ?? 0) <= 1) return false;
+    const retry = await this.retryState(batchJobId, generation);
+    if (retry === 'unknown') {
+      throw new Error(
+        `TTS batch ${batchJobId}: could not confirm that no self-heal retry is queued`,
+      );
+    }
+    return retry === 'pending';
+  }
+
   private async delay(ms: number): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, ms));
   }
@@ -151,6 +218,7 @@ export class TtsBatchProcessor extends WorkerHost {
       `Processing TTS batch ${batchJobId} (generation ${generation}): ${paragraphs.length} paragraphs for story ${storyId} with ${provider}`,
     );
 
+    const processedPositions = await this.positionsAlreadyProcessed(batchJobId);
     let completedCount = 0;
     let failedCount = 0;
     // Paragraphs that exhausted the whole provider chain this run — candidates
@@ -282,15 +350,11 @@ export class TtsBatchProcessor extends WorkerHost {
             // still advances the batch, so excluding it would stall the bar on
             // a high-failure run. Cap at 99 so the bar never reads 100 before
             // the terminal `completed` event fires.
-            const progress =
-              totalParagraphs > 0
-                ? Math.min(
-                    99,
-                    Math.round(
-                      ((completedCount + failedCount) / totalParagraphs) * 100,
-                    ),
-                  )
-                : 0;
+            allIndices.forEach((idx) => processedPositions.add(idx));
+            const progress = batchProgress(
+              processedPositions.size,
+              totalParagraphs,
+            );
             for (const idx of allIndices) {
               this.emitParagraphReady(
                 batchJobId,
@@ -331,6 +395,7 @@ export class TtsBatchProcessor extends WorkerHost {
           // mirroring the completed path so the counters stay consistent with
           // the failed set in Redis.
           failedCount += allIndices.length;
+          allIndices.forEach((idx) => processedPositions.add(idx));
           this.metrics.recordParagraph('failed');
           failedThisRun.push(chunk[j]);
         }
@@ -373,6 +438,9 @@ export class TtsBatchProcessor extends WorkerHost {
     // audio is COMPLETED (partial narration is playable per-paragraph); only an
     // all-failed batch is FAILED. An empty error string clears a stale
     // partial-failure note once the batch has fully healed.
+    const successorQueued =
+      retryScheduled || (await this.successorQueued(job, generation));
+
     const snapshot = await this.queueService.getBatchStatus(batchJobId);
     const aggregateCompleted =
       snapshot?.completedParagraphs.length ?? completedCount;
@@ -382,19 +450,24 @@ export class TtsBatchProcessor extends WorkerHost {
     const status =
       aggregateCompleted > 0 ? TtsBatchStatus.COMPLETED : TtsBatchStatus.FAILED;
 
-    await this.queueService.updateBatchMeta(batchJobId, {
-      status,
-      error:
-        aggregateFailed > 0
-          ? `${aggregateFailed}/${totalQueued} paragraphs failed`
-          : '',
-    });
+    const stored = await this.queueService.updateBatchMeta(
+      batchJobId,
+      generation,
+      {
+        status,
+        error:
+          aggregateFailed > 0
+            ? `${aggregateFailed}/${totalQueued} paragraphs failed`
+            : '',
+        finalized: !successorQueued,
+      },
+    );
 
     // Terminal SSE, emitted ONLY when no self-heal retry is still pending —
     // otherwise the reader would stop listening before the healed paragraphs
     // arrive in the next generation. The final generation always fires this,
     // so a reader is never left waiting forever.
-    if (!retryScheduled) {
+    if (!successorQueued && stored !== 'stale') {
       try {
         if (aggregateCompleted > 0) {
           this.jobEvents.emitVoiceBatchCompleted(batchJobId, userId, {
@@ -426,7 +499,10 @@ export class TtsBatchProcessor extends WorkerHost {
   }
 
   @OnWorkerEvent('failed')
-  onFailed(job: Job<TtsBatchJobData> | undefined, error: Error): void {
+  async onFailed(
+    job: Job<TtsBatchJobData> | undefined,
+    error: Error,
+  ): Promise<void> {
     if (!job) {
       this.logger.error('TTS batch job failed with no job data', error.stack);
       return;
@@ -445,19 +521,74 @@ export class TtsBatchProcessor extends WorkerHost {
       error.stack,
     );
 
-    this.queueService
-      .updateBatchMeta(batchJobId, {
-        status: TtsBatchStatus.FAILED,
-        error: error.message,
-      })
-      .catch((err) =>
-        this.logger.error(`Failed to update batch meta for ${batchJobId}`, err),
+    const generation = job.data.retryGeneration ?? 0;
+    const retry = await this.retryState(batchJobId, generation);
+    if (retry === 'pending') {
+      this.logger.warn(
+        `TTS batch ${batchJobId}: a self-heal retry is already scheduled; leaving the batch open`,
       );
+      return;
+    }
+    if (retry === 'unknown') {
+      this.logger.error(
+        `TTS batch ${batchJobId}: could not confirm that no self-heal retry is queued; leaving the batch open rather than ending streams a retry may still serve`,
+      );
+      return;
+    }
+
+    const saved = await this.withDeadline(
+      this.queueService.getBatchStatus(batchJobId),
+    ).catch(() => null);
+    const aggregate = saved === 'timeout' ? null : saved;
+    const completed = aggregate?.completedParagraphs.length ?? 0;
+    const failed = aggregate?.failedParagraphs.length ?? 0;
+    const playable = aggregate !== null && completed > 0;
+
+    const outcome = await this.withDeadline(
+      this.queueService.updateBatchMeta(
+        batchJobId,
+        generation,
+        playable
+          ? {
+              status: TtsBatchStatus.COMPLETED,
+              error: `${failed}/${aggregate.totalQueued} paragraphs failed`,
+              finalized: true,
+            }
+          : {
+              status: TtsBatchStatus.FAILED,
+              error: error.message,
+              finalized: true,
+            },
+      ),
+    ).catch((err: unknown) => {
+      this.logger.error(`Failed to update batch meta for ${batchJobId}`, err);
+      return 'error' as const;
+    });
+
+    if (outcome === 'stale') {
+      this.logger.warn(
+        `TTS batch ${batchJobId}: a newer generation already owns the batch state; leaving it open`,
+      );
+      return;
+    }
+    if (outcome === 'timeout') {
+      this.logger.error(
+        `TTS batch ${batchJobId}: storing the failed state took over ${META_WRITE_TIMEOUT_MS}ms; announcing the failure anyway`,
+      );
+    }
 
     // Close out any live reader — otherwise it waits on a stream that will
     // never deliver another paragraph.
     try {
-      this.jobEvents.emitFailed(batchJobId, userId, 'voice', error.message);
+      if (playable) {
+        this.jobEvents.emitVoiceBatchCompleted(batchJobId, userId, {
+          totalParagraphs: aggregate.totalQueued,
+          completedParagraphs: completed,
+          failedParagraphs: failed,
+        });
+      } else {
+        this.jobEvents.emitFailed(batchJobId, userId, 'voice', error.message);
+      }
     } catch (err) {
       this.logger.warn(
         `TTS batch ${batchJobId}: failed to emit terminal failure SSE`,

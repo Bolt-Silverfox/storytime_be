@@ -30,6 +30,7 @@ import { VoiceUsageService } from './services/voice-usage.service';
 import { VoiceIdResolverService } from './services/voice-id-resolver.service';
 import { TTS_BATCH_QUEUE_NAME } from './queue/tts-batch-queue.constants';
 import { TtsBatchQueueService } from './queue/tts-batch-queue.service';
+import { TtsBatchReplaySource } from './queue/tts-batch-replay.source';
 import { TtsBatchProcessor } from './queue/tts-batch.processor';
 import { TtsMetricsService } from './queue/tts-metrics.service';
 import { TtsBatchRedisProvider } from './queue/tts-batch-redis.provider';
@@ -81,6 +82,7 @@ import {
     TtsBatchRedisProvider,
     TtsBatchQueueService,
     TtsBatchProcessor,
+    TtsBatchReplaySource,
     TtsMetricsService,
     // Repository Pattern (testability, decoupling)
     {
