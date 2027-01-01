@@ -81,19 +81,27 @@ describeDb('one daily challenge per day migration (real Postgres)', () => {
     throw new Error('expected the command to fail');
   };
 
-  it('allows one active challenge per UTC day, at any time of day, after the day it ran', async () => {
-    await create(2);
+  it.each([1, 2])(
+    'allows one active challenge, at any time of day, %i day(s) after the UTC day it ran',
+    async (daysAhead) => {
+      await create(daysAhead);
 
-    await expect(create(2, 15)).rejects.toMatchObject({ code: 'P2002' });
-    await expect(create(2, 15, true)).resolves.toBeDefined();
-    await expect(create(3)).resolves.toBeDefined();
-  });
+      await expect(create(daysAhead, 15)).rejects.toMatchObject({
+        code: 'P2002',
+      });
+      await expect(create(daysAhead, 15, true)).resolves.toBeDefined();
+      await expect(create(daysAhead + 1)).resolves.toBeDefined();
+    },
+  );
 
-  it('leaves earlier days free to hold several challenges', async () => {
-    await create(-1);
+  it.each([-1, 0])(
+    'leaves the day at offset %i free to hold several challenges',
+    async (daysAhead) => {
+      await create(daysAhead);
 
-    await expect(create(-1)).resolves.toBeDefined();
-  });
+      await expect(create(daysAhead)).resolves.toBeDefined();
+    },
+  );
 
   it('can be rolled back and re-applied as documented, including after the duplicate guard stops it', async () => {
     const rollback = SQL.split('\n')
@@ -103,8 +111,10 @@ describeDb('one daily challenge per day migration (real Postgres)', () => {
       await prisma.$executeRawUnsafe(statement);
     }
     expect(await indexExists()).toBe(false);
-    await create(2);
-    const extra = await create(2, 15);
+    await create(0);
+    await create(0, 15);
+    await create(1);
+    const extra = await create(1, 15);
 
     expect(failureOf(() => database.migrate('deploy'))).toMatch(
       /more than one active challenge/,
@@ -118,5 +128,6 @@ describeDb('one daily challenge per day migration (real Postgres)', () => {
     database.migrate('resolve', '--rolled-back', NAME);
     database.migrate('deploy');
     expect(await indexExists()).toBe(true);
+    expect(await prisma.dailyChallenge.count()).toBe(4);
   }, 300_000);
 });
