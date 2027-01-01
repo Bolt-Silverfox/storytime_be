@@ -177,6 +177,22 @@ describe('JobEventsService.subscribeToJobEvents', () => {
     expect(received).toEqual(['completed']);
   });
 
+  it('never lets progress fall below a value the client already received', async () => {
+    const progress: unknown[] = [];
+    service.registerReplaySource({
+      snapshot: () => Promise.resolve([{ ...paragraph(0), progress: 80 }]),
+    });
+    service.subscribeToJobEvents(JOB, USER).subscribe(({ data }) => {
+      progress.push((JSON.parse(data) as { progress?: number }).progress);
+    });
+    await settle();
+
+    service.emit({ ...paragraph(1), progress: 40 });
+    service.emit({ ...paragraph(2), progress: 90 });
+
+    expect(progress).toEqual([80, 80, 90]);
+  });
+
   it("never delivers another user's or another job's events", async () => {
     service.registerReplaySource({ snapshot: () => Promise.resolve([]) });
 

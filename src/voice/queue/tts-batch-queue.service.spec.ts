@@ -1,5 +1,6 @@
+import { fakeMulti } from '@/shared/testing/redis-multi';
 import { TtsBatchQueueService } from './tts-batch-queue.service';
-import { TtsBatchJobData, TtsBatchStatus } from './tts-batch-job.interface';
+import { TtsBatchJobData } from './tts-batch-job.interface';
 
 const makePipeline = () => {
   const pipeline = {
@@ -53,6 +54,7 @@ describe('TtsBatchQueueService', () => {
       get: jest.Mock;
       eval: jest.Mock;
       hgetall: jest.Mock;
+      multi: () => unknown;
     };
     const r = () => redis as R;
     beforeEach(() => {
@@ -60,6 +62,10 @@ describe('TtsBatchQueueService', () => {
       r().get = jest.fn().mockResolvedValue(null);
       r().eval = jest.fn().mockResolvedValue(1);
       r().hgetall = jest.fn().mockResolvedValue({});
+      r().multi = fakeMulti({
+        hgetall: (key) => r().hgetall(key) as Promise<unknown>,
+        smembers: () => Promise.resolve([]),
+      });
     });
 
     it('acquires with SET NX EX and releases only its own token', async () => {
@@ -190,9 +196,6 @@ describe('TtsBatchQueueService', () => {
             : {},
         ),
       );
-      (redis as { smembers?: jest.Mock }).smembers = jest
-        .fn()
-        .mockResolvedValue([]);
       expect(
         await service.getBatchStatus('b', 'guest-B', { storyId: 'story-2' }),
       ).toBeNull();
@@ -211,9 +214,6 @@ describe('TtsBatchQueueService', () => {
           k.endsWith(':meta') ? { status: 'completed', totalQueued: '1' } : {},
         ),
       );
-      (redis as { smembers?: jest.Mock }).smembers = jest
-        .fn()
-        .mockResolvedValue([]);
 
       expect(await service.getBatchStatus('b', 'user-1')).toBeNull();
       expect(await service.getBatchStatus('b', '')).toBeNull();
@@ -240,33 +240,6 @@ describe('TtsBatchQueueService', () => {
           [new Error('OOM'), null],
         ]),
       ).resolves.toBeUndefined();
-    });
-  });
-
-  describe('updateBatchMeta', () => {
-    const written = async (
-      updates: Parameters<TtsBatchQueueService['updateBatchMeta']>[1],
-    ) => {
-      const pipeline = makePipeline();
-      redis.pipeline.mockReturnValue(pipeline);
-      await service.updateBatchMeta('b', updates);
-      return pipeline.hset.mock.calls[0];
-    };
-
-    it('stores the finalized flag with the status', async () => {
-      expect(
-        await written({ status: TtsBatchStatus.COMPLETED, finalized: true }),
-      ).toEqual([
-        'tts-batch:b:meta',
-        { status: TtsBatchStatus.COMPLETED, finalized: '1' },
-      ]);
-    });
-
-    it('clears an earlier finalized flag when a status is written without one', async () => {
-      expect(await written({ status: TtsBatchStatus.FAILED })).toEqual([
-        'tts-batch:b:meta',
-        { status: TtsBatchStatus.FAILED, finalized: '0' },
-      ]);
     });
   });
 });

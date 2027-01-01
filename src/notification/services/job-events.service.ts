@@ -236,6 +236,7 @@ export class JobEventsService {
       const deliveredParagraphs = new Set<number>();
       let replaying = this.replaySource !== undefined;
       let heldTerminal: JobEvent | undefined;
+      let highestProgress = 0;
 
       const deliver = (event: JobEvent): void => {
         const index = event.result?.paragraphIndex;
@@ -243,7 +244,12 @@ export class JobEventsService {
           if (deliveredParagraphs.has(index)) return;
           deliveredParagraphs.add(index);
         }
-        subscriber.next(event);
+        if (event.progress === undefined) {
+          subscriber.next(event);
+          return;
+        }
+        highestProgress = Math.max(highestProgress, event.progress);
+        subscriber.next({ ...event, progress: highestProgress });
       };
 
       const live = this.eventSubject

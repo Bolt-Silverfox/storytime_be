@@ -13,7 +13,7 @@ import {
   ApiResponse,
   ApiParam,
 } from '@nestjs/swagger';
-import { Observable, concatMap, interval, map, merge, takeWhile } from 'rxjs';
+import { Observable, interval, map, merge, takeWhile } from 'rxjs';
 import {
   AuthSessionGuard,
   AuthenticatedRequest,
@@ -37,14 +37,48 @@ export class SseController {
     messages$: Observable<MessageEvent>,
   ): Observable<MessageEvent> {
     const sessionId = requireSessionId(auth);
-    return messages$.pipe(
-      concatMap(async (message) => {
-        if (!(await isSessionLive(this.prisma, auth.userId, sessionId))) {
-          throw new SessionRevokedError();
+    return new Observable<MessageEvent>((subscriber) => {
+      let waiting: MessageEvent[] = [];
+      let checking = false;
+      let sourceDone = false;
+
+      const drain = async () => {
+        try {
+          while (waiting.length > 0 && !subscriber.closed) {
+            const arrived = waiting;
+            waiting = [];
+            if (!(await isSessionLive(this.prisma, auth.userId, sessionId))) {
+              subscriber.error(new SessionRevokedError());
+              return;
+            }
+            for (const message of arrived) subscriber.next(message);
+          }
+          if (sourceDone) subscriber.complete();
+        } catch (err) {
+          subscriber.error(err);
+        } finally {
+          checking = false;
         }
-        return message;
-      }),
-    );
+      };
+      const release = () => {
+        if (checking) return;
+        checking = true;
+        queueMicrotask(() => void drain());
+      };
+
+      const subscription = messages$.subscribe({
+        next: (message) => {
+          waiting.push(message);
+          release();
+        },
+        error: (err: unknown) => subscriber.error(err),
+        complete: () => {
+          sourceDone = true;
+          release();
+        },
+      });
+      return () => subscription.unsubscribe();
+    });
   }
 
   /**
