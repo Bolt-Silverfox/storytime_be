@@ -3,7 +3,10 @@ import { HttpModule } from '@nestjs/axios';
 import { BullModule } from '@nestjs/bullmq';
 import { NotificationService } from './notification.service';
 import { NotificationSchedulerService } from './notification-scheduler.service';
-import { NotificationRedisProvider } from './notification-redis.provider';
+import {
+  NOTIFICATION_REDIS,
+  NotificationRedisProvider,
+} from './notification-redis.provider';
 import { NotificationEmailService } from './services/notification-email.service';
 import { NotificationDispatchService } from './services/notification-dispatch.service';
 import { NotificationSettingsService } from './services/notification-settings.service';
@@ -120,6 +123,7 @@ import { AccessControlModule } from '@/shared/access/access-control.module';
     },
   ],
   exports: [
+    NOTIFICATION_REDIS,
     NotificationService,
     NotificationPreferenceService,
     InAppNotificationService,

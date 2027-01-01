@@ -29,9 +29,7 @@ import {
 } from './dto/story.dto';
 
 import { UploadService } from '../upload/upload.service';
-import { DailyChallengeAssignment, DailyChallenge } from '@prisma/client';
 import { Prisma } from '@prisma/client';
-import { Cron, CronExpression } from '@nestjs/schedule';
 import {
   BadRequestException,
   Inject,
@@ -456,87 +454,8 @@ export class StoryService {
     return this.storyMetadataService.getSeasons();
   }
 
-  // ... [Keep daily challenge automation methods] ...
   async assignDailyChallengeToAllKids() {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const kids = await this.storyRepository.findManyKidsRaw({
-      where: { isDeleted: false },
-    });
-    let totalAssigned = 0;
-    for (const kid of kids) {
-      let kidAge = 0;
-      if (kid.ageRange) {
-        const match = kid.ageRange.match(/(\d+)/);
-        if (match) kidAge = parseInt(match[1], 10);
-      }
-      const stories = await this.storyRepository.findManyStoriesRaw({
-        where: {
-          ageMin: { lte: kidAge },
-          ageMax: { gte: kidAge },
-          isDeleted: false,
-          isPublished: true,
-        },
-      });
-      if (stories.length === 0) continue;
-      const pastAssignments =
-        await this.storyRepository.findManyDailyChallengeAssignmentsRaw({
-          where: { kidId: kid.id },
-          include: { challenge: true },
-        });
-      const usedStoryIds = new Set(
-        pastAssignments.map(
-          (a: DailyChallengeAssignment & { challenge: DailyChallenge }) =>
-            a.challenge.storyId,
-        ),
-      );
-      const availableStories = stories.filter(
-        (s: { id: string }) => !usedStoryIds.has(s.id),
-      );
-      const storyPool =
-        availableStories.length > 0 ? availableStories : stories;
-      const story = storyPool[Math.floor(Math.random() * storyPool.length)];
-      const wordOfTheDay = story.title;
-      const description = story.description ?? '';
-      const meaning = description
-        ? description.split('. ')[0] + (description.includes('.') ? '.' : '')
-        : '';
-      let challenge = await this.storyRepository.findFirstDailyChallengeRaw({
-        where: { storyId: story.id, challengeDate: today, isDeleted: false },
-      });
-      if (!challenge) {
-        challenge = await this.storyRepository.createDailyChallengeRaw({
-          data: {
-            storyId: story.id,
-            challengeDate: today,
-            wordOfTheDay,
-            meaning,
-          },
-        });
-      }
-      const existingAssignment =
-        await this.storyRepository.findFirstDailyChallengeAssignmentRaw({
-          where: { kidId: kid.id, challengeId: challenge.id },
-        });
-      if (!existingAssignment) {
-        await this.storyRepository.createDailyChallengeAssignmentRaw({
-          data: { kidId: kid.id, challengeId: challenge.id },
-        });
-        this.logger.log(
-          `Assigned story '${story.title}' to kid '${kid.name ?? kid.id}' for daily challenge.`,
-        );
-        totalAssigned++;
-      }
-    }
-    this.logger.log(
-      `Daily challenge assignment complete. Total assignments: ${totalAssigned}`,
-    );
-  }
-
-  @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT)
-  async handleDailyChallengeAssignment() {
-    await this.assignDailyChallengeToAllKids();
-    this.logger.log('Daily challenges assigned to all kids at midnight');
+    return this.dailyChallengeService.assignDailyChallengeToAllKids();
   }
 
   async getTodaysDailyChallengeAssignment(kidId: string) {

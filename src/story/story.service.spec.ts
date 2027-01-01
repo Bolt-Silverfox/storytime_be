@@ -27,7 +27,6 @@ const mockGuestSessionService = {
 
 const mockStoryRepository = {
   findUniqueKidRaw: jest.fn(),
-  findManyKidsRaw: jest.fn(),
   findUniqueUserRaw: jest.fn(),
   createStoryRaw: jest.fn(),
   updateStoryRaw: jest.fn(),
@@ -40,11 +39,6 @@ const mockStoryRepository = {
   findManySeasonsRaw: jest.fn(),
   findManyUserStoryProgressRaw: jest.fn(),
   findFirstUserStoryProgressRaw: jest.fn(),
-  findManyDailyChallengeAssignmentsRaw: jest.fn(),
-  findFirstDailyChallengeAssignmentRaw: jest.fn(),
-  createDailyChallengeAssignmentRaw: jest.fn(),
-  findFirstDailyChallengeRaw: jest.fn(),
-  createDailyChallengeRaw: jest.fn(),
   upsertDownload: jest.fn(),
   removeFromLibraryTransaction: jest.fn(),
   groupParentRecommendationsByStory: jest.fn(),
@@ -62,6 +56,10 @@ const mockGeminiService = {
 const mockStoryGenerationService = {
   generateStoryWithAI: jest.fn(),
   generateStoryForKid: jest.fn(),
+};
+
+const mockDailyChallengeService = {
+  assignDailyChallengeToAllKids: jest.fn(),
 };
 
 describe('StoryService - Library & Generation', () => {
@@ -106,7 +104,10 @@ describe('StoryService - Library & Generation', () => {
         { provide: StoryMetadataService, useValue: {} },
         { provide: StoryProgressService, useValue: {} },
         { provide: StoryRecommendationService, useValue: {} },
-        { provide: DailyChallengeService, useValue: {} },
+        {
+          provide: DailyChallengeService,
+          useValue: mockDailyChallengeService,
+        },
         {
           provide: StoryGenerationService,
           useValue: mockStoryGenerationService,
@@ -986,6 +987,16 @@ describe('StoryService - Library & Generation', () => {
       await expect(
         service.getCreatedStories('kid-1', 'some-cursor', 10),
       ).rejects.toThrow('Network error');
+    });
+  });
+
+  describe('assignDailyChallengeToAllKids', () => {
+    it('hands the run to DailyChallengeService', async () => {
+      mockDailyChallengeService.assignDailyChallengeToAllKids.mockClear();
+      await service.assignDailyChallengeToAllKids();
+      expect(
+        mockDailyChallengeService.assignDailyChallengeToAllKids,
+      ).toHaveBeenCalledTimes(1);
     });
   });
 });
