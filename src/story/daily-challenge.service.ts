@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   Inject,
   Injectable,
@@ -14,7 +15,11 @@ import {
   DailyChallengeAssignmentDto,
 } from './dto/story.dto';
 import { DailyChallenge, DailyChallengeAssignment } from '@prisma/client';
-import { DAY_MS, DailyChallengeDay } from './repositories/daily-challenge-day';
+import {
+  DAY_MS,
+  DailyChallengeDay,
+  isGeneratedStory,
+} from './repositories/daily-challenge-day';
 
 const startOfUtcDay = (date: Date) =>
   new Date(
@@ -43,6 +48,11 @@ export class DailyChallengeService {
     const story = await this.storyRepository.findStoryById(dto.storyId);
     if (!story || !story.isPublished) {
       throw new NotFoundException('Story not found');
+    }
+    if (isGeneratedStory(story)) {
+      throw new BadRequestException(
+        'A generated story cannot be the daily challenge',
+      );
     }
     return await this.storyRepository.inDailyChallengeDay(
       startOfUtcDay(dto.challengeDate),
@@ -181,20 +191,23 @@ export class DailyChallengeService {
   ): Promise<DailyChallenge | null> {
     const active = await day.findActiveChallenges();
     if (active.length > 0) {
-      const visible = active.find(
-        ({ story }) => story.isPublished && !story.isDeleted,
+      const eligible = active.find(
+        ({ story }) =>
+          story.isPublished && !story.isDeleted && !isGeneratedStory(story),
       );
-      if (!visible) {
+      if (!eligible) {
         this.logger.warn(
-          `Daily challenge ${active[0].id} has no published story; no replacement is created`,
+          `Daily challenge ${active[0].id} has no published catalogue story; no replacement is created`,
         );
       }
-      return visible ?? null;
+      return eligible ?? null;
     }
 
     const story = await day.findNextStory();
     if (!story) {
-      this.logger.warn('No published story available for the daily challenge');
+      this.logger.warn(
+        'No published catalogue story available for the daily challenge',
+      );
       return null;
     }
     return day.createChallenge({

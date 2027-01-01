@@ -1,4 +1,4 @@
-import { DailyChallenge, Prisma } from '@prisma/client';
+import { DailyChallenge, Prisma, Story } from '@prisma/client';
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -7,6 +7,10 @@ export type DailyChallengeStory = {
   title: string;
   description: string | null;
 };
+
+export const isGeneratedStory = (
+  story: Pick<Story, 'aiGenerated' | 'creatorKidId'>,
+) => story.aiGenerated || story.creatorKidId !== null;
 
 const asDate = (day: Date) => day.toISOString().slice(0, 10);
 
@@ -33,7 +37,16 @@ export class DailyChallengeDay {
         },
         isDeleted: false,
       },
-      include: { story: { select: { isPublished: true, isDeleted: true } } },
+      include: {
+        story: {
+          select: {
+            isPublished: true,
+            isDeleted: true,
+            aiGenerated: true,
+            creatorKidId: true,
+          },
+        },
+      },
       orderBy: [{ challengeDate: 'asc' }, { id: 'asc' }],
     });
   }
@@ -45,6 +58,7 @@ export class DailyChallengeDay {
       LEFT JOIN "daily_challenges" c
         ON c."storyId" = s."id" AND c."challengeDate"::date <= ${asDate(this.day)}::date
       WHERE s."isPublished" AND NOT s."isDeleted"
+        AND NOT s."aiGenerated" AND s."creatorKidId" IS NULL
       GROUP BY s."id"
       ORDER BY s."ageMin", max(c."challengeDate") NULLS FIRST, s."id"
       LIMIT 1`;

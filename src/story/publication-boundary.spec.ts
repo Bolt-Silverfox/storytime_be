@@ -6,7 +6,12 @@ import { PrismaStoryCoreRepository } from './repositories/prisma-story-core.repo
 import { PrismaStoryRecommendationRepository } from './repositories/prisma-story-recommendation.repository';
 
 const visibleStory = { isDeleted: false, isPublished: true };
-const story = (isPublished: boolean) => ({ id: 's1', isPublished });
+const story = (isPublished: boolean) => ({
+  id: 's1',
+  isPublished,
+  aiGenerated: false,
+  creatorKidId: null,
+});
 
 describe('publication boundary on daily challenge, restriction and recommendation paths', () => {
   describe('DailyChallengeService.setDailyChallenge', () => {

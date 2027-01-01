@@ -1,4 +1,9 @@
-import { ConflictException, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import {
@@ -214,6 +219,82 @@ describeDb('daily challenge generation (real Postgres)', () => {
 
       expect((await challenges()).map((c) => c.storyId)).toEqual([visible]);
     });
+  });
+
+  describe('stories generated for one family', () => {
+    it.each([
+      ['with a creator kid', { aiGenerated: true, ageMin: 1 }, true],
+      ['without a creator kid', { aiGenerated: true, ageMin: 1 }, false],
+      ['with a creator kid only', { aiGenerated: false, ageMin: 1 }, true],
+      ['for age 0', { aiGenerated: true, ageMin: 0 }, false],
+      ['for a negative age', { aiGenerated: true, ageMin: -5 }, true],
+    ])(
+      'are never picked, even once every catalogue story was used: %s',
+      async (_name, data, withCreator) => {
+        const kidId = await createKid();
+        const catalogue = await createStory({ ageMin: 4, ageMax: 6 });
+        await challengeOn(catalogue, daysBefore(1));
+        await createStory({
+          ...data,
+          creatorKidId: withCreator ? kidId : null,
+        });
+
+        await expect(service.assignDailyChallengeToAllKids()).resolves.toEqual({
+          assigned: 1,
+          failed: 0,
+        });
+
+        expect((await challenges()).map((c) => c.storyId)).toEqual([
+          catalogue,
+          catalogue,
+        ]);
+      },
+    );
+
+    it('leave every kid failed and create nothing when no catalogue story exists', async () => {
+      await createKid();
+      await createStory({ aiGenerated: true });
+
+      await expect(service.assignDailyChallengeToAllKids()).resolves.toEqual({
+        assigned: 0,
+        failed: 1,
+      });
+      expect(await challenges()).toEqual([]);
+    });
+
+    it.each([
+      ['generated', { aiGenerated: true }, false],
+      ['made by a kid', {}, true],
+    ])(
+      'are not handed to other kids when the day already has a challenge on a story %s',
+      async (_name, data, withCreator) => {
+        setToday(unindexedDay);
+        const kidId = await createKid();
+        const generated = await createStory({
+          ...data,
+          creatorKidId: withCreator ? kidId : null,
+        });
+        await challengeOn(generated, unindexedDay);
+
+        await expect(service.assignDailyChallengeToAllKids()).resolves.toEqual({
+          assigned: 0,
+          failed: 1,
+        });
+        expect(await challenges()).toHaveLength(1);
+
+        const catalogue = await challengeOn(
+          await createStory(),
+          new Date(unindexedDay.getTime() + 3_600_000),
+        );
+        await expect(service.assignDailyChallengeToAllKids()).resolves.toEqual({
+          assigned: 1,
+          failed: 0,
+        });
+        expect((await assignments()).map((a) => a.challengeId)).toEqual([
+          catalogue,
+        ]);
+      },
+    );
   });
 
   describe('assigning every kid', () => {
@@ -460,6 +541,25 @@ describeDb('daily challenge generation (real Postgres)', () => {
         ]);
       },
     );
+
+    it.each([
+      ['generated', { aiGenerated: true }, false],
+      ['made by a kid', {}, true],
+    ])('refuses a story %s', async (_name, data, withCreator) => {
+      const storyId = await createStory({
+        ...data,
+        creatorKidId: withCreator ? await createKid() : null,
+      });
+
+      await expect(
+        service.setDailyChallenge(dto(storyId, indexedDay)),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'A generated story cannot be the daily challenge',
+        ),
+      );
+      expect(await challenges()).toEqual([]);
+    });
 
     it('racing the daily run leaves one challenge', async () => {
       setToday(unindexedDay);
