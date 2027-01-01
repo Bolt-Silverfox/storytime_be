@@ -69,11 +69,17 @@ export class PrismaVoiceRepository implements IVoiceRepository {
     return isSessionLive(this.prisma, userId, sessionId);
   }
 
-  async updateVoice(
+  async completeReservedVoice(
     id: string,
     data: Prisma.VoiceUncheckedUpdateInput,
-  ): Promise<Voice> {
-    return this.prisma.voice.update({ where: { id }, data });
+  ): Promise<Voice | null> {
+    return this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.voice.updateMany({
+        where: { id, isDeleted: false },
+        data,
+      });
+      return count === 1 ? tx.voice.findUnique({ where: { id } }) : null;
+    });
   }
 
   async hardDeleteVoice(id: string): Promise<void> {

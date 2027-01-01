@@ -92,11 +92,20 @@ export class VoiceLibraryService {
     try {
       upload = await this.uploadService.uploadFile(file, owner);
       elevenLabsId = await this.cloneVoice(dto.name, file.buffer);
-      const voice = await this.voiceRepository.updateVoice(reserved.id, {
-        url: upload.secure_url,
-        publicId: upload.public_id,
-        elevenLabsVoiceId: elevenLabsId,
-      });
+      const voice = await this.voiceRepository.completeReservedVoice(
+        reserved.id,
+        {
+          url: upload.secure_url,
+          publicId: upload.public_id,
+          elevenLabsVoiceId: elevenLabsId,
+        },
+      );
+      if (!voice) {
+        await this.throwIfSessionRevoked({ userId, sessionId });
+        throw new ConflictException(
+          'This voice was removed before its upload finished.',
+        );
+      }
       return {
         voice: this.mapper.toVoiceResponse(voice),
         cloudinary: { url: upload.secure_url, publicId: upload.public_id },
