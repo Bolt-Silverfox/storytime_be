@@ -15,6 +15,7 @@ import {
 import { throttleConfig } from '@/shared/config/throttle.config';
 import { GUEST_AUDIO_THROTTLE } from '@/shared/constants/guest-audio.constants';
 import { DEFAULT_VOICE } from './voice.constants';
+import { fakeMulti } from '@/shared/testing/redis-multi';
 
 const SESSION = '3f0c6a7e-1b2d-4c3e-8f4a-5b6c7d8e9f01';
 const STORY = '24fe8886-f166-4073-a173-636873caac31';
@@ -303,6 +304,8 @@ describe('GuestStoryAudioService — integration with real session + queue', () 
       p.exec = () => Promise.resolve([]);
       return p;
     };
+    const hgetall = (k: string) => Promise.resolve(hashes.get(k) ?? {});
+    const smembers = (k: string) => Promise.resolve([...(sets.get(k) ?? [])]);
     return {
       pipeline,
       set: jest.fn((k: string, v: string, ...rest: unknown[]) => {
@@ -323,8 +326,9 @@ describe('GuestStoryAudioService — integration with real session + queue', () 
         }
         return Promise.resolve(0);
       },
-      hgetall: (k: string) => Promise.resolve(hashes.get(k) ?? {}),
-      smembers: (k: string) => Promise.resolve([...(sets.get(k) ?? [])]),
+      hgetall,
+      smembers,
+      multi: fakeMulti({ hgetall, smembers }),
       quit: () => Promise.resolve('OK'),
     };
   };

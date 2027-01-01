@@ -6,6 +6,7 @@ import {
   JobReplaySource,
 } from '@/notification/services/job-events.service';
 import { TtsBatchStatus } from './tts-batch-job.interface';
+import { batchProgress } from './tts-batch-progress';
 import { TtsBatchQueueService } from './tts-batch-queue.service';
 
 @Injectable()
@@ -23,7 +24,11 @@ export class TtsBatchReplaySource implements JobReplaySource, OnModuleInit {
     const snapshot = await this.queueService.getBatchSnapshot(jobId, userId);
     if (!snapshot) return [];
 
-    const { finalized, batch } = snapshot;
+    const { finalized, batch, totalPositions } = snapshot;
+    const progress = batchProgress(
+      batch.completedParagraphs.length + batch.failedParagraphs.length,
+      totalPositions,
+    );
     const base = {
       jobId,
       userId,
@@ -34,6 +39,7 @@ export class TtsBatchReplaySource implements JobReplaySource, OnModuleInit {
       ({ index, audioUrl }) => ({
         ...base,
         type: JobEventType.PROGRESS,
+        progress,
         result: { paragraphIndex: index, audioUrl },
       }),
     );

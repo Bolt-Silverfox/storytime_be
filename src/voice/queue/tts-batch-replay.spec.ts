@@ -12,6 +12,7 @@ import {
   AuthSessionGuard,
   AuthenticatedRequest,
 } from '@/shared/guards/auth.guard';
+import { fakeMulti } from '@/shared/testing/redis-multi';
 import { VoiceModule } from '../voice.module';
 import { TtsBatchStatus } from './tts-batch-job.interface';
 import { TtsBatchQueueService } from './tts-batch-queue.service';
@@ -33,7 +34,11 @@ describe('TTS batch replay', () => {
     completed: Record<string, string> = {},
     failed: number[] = [],
   ) => {
-    hashes.set(`tts-batch:${BATCH}:meta`, { totalQueued: '3', ...meta });
+    hashes.set(`tts-batch:${BATCH}:meta`, {
+      totalQueued: '3',
+      ...(meta.finalized === '1' ? { finalizedStatus: meta.status } : {}),
+      ...meta,
+    });
     hashes.set(`tts-batch:${BATCH}:completed`, {
       _placeholder: '',
       ...completed,
@@ -46,8 +51,10 @@ describe('TTS batch replay', () => {
 
   beforeAll(async () => {
     const redis = {
-      hgetall: (key: string) => Promise.resolve(hashes.get(key) ?? {}),
-      smembers: (key: string) => Promise.resolve(sets.get(key) ?? []),
+      multi: fakeMulti({
+        hgetall: (key) => Promise.resolve(hashes.get(key) ?? {}),
+        smembers: (key) => Promise.resolve(sets.get(key) ?? []),
+      }),
       quit: () => Promise.resolve('OK'),
     };
     const moduleRef = await Test.createTestingModule({
@@ -132,12 +139,14 @@ describe('TTS batch replay', () => {
         ...voice,
         event: 'progress',
         type: 'progress',
+        progress: 99,
         result: { paragraphIndex: 0, audioUrl: 'https://audio/0' },
       },
       {
         ...voice,
         event: 'progress',
         type: 'progress',
+        progress: 99,
         result: { paragraphIndex: 2, audioUrl: 'https://audio/2' },
       },
       {
@@ -222,6 +231,7 @@ describe('TTS batch replay', () => {
       status: TtsBatchStatus.COMPLETED,
       userId: OWNER,
       finalized: '1',
+      finalizedStatus: TtsBatchStatus.COMPLETED,
       totalQueued: '3',
     });
 
