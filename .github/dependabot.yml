@@ -59,6 +59,14 @@ updates:
       - dependency-name: '@sentry/*'
         update-types:
           - 'version-update:semver-major'
+      # e2e runs out of heap on this release
+      - dependency-name: 'ts-jest'
+        versions:
+          - '29.4.16'
+      # resolves ESM-only entities 9, which jest cannot load
+      - dependency-name: 'sanitize-html'
+        versions:
+          - '2.19.0'
 
   - package-ecosystem: 'github-actions'
     directory: '/'
