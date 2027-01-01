@@ -46,22 +46,42 @@ export class TokenService {
     user: UserDto,
     expectedPasswordHash?: string,
   ): Promise<TokenPair> {
+    return this.issueTokenPair(user, (data) =>
+      expectedPasswordHash === undefined
+        ? this.authRepository.createSession(data)
+        : this.authRepository.createSessionIfPasswordUnchanged(
+            data,
+            expectedPasswordHash,
+          ),
+    );
+  }
+
+  createTokenPairForVerifiedEmail(
+    user: UserDto,
+    verifiedEmail: string,
+  ): Promise<TokenPair> {
+    return this.issueTokenPair(user, (data) =>
+      this.authRepository.createSessionForVerifiedEmail(data, verifiedEmail),
+    );
+  }
+
+  private async issueTokenPair(
+    user: UserDto,
+    createSession: (data: {
+      userId: string;
+      token: string;
+      expiresAt: Date;
+    }) => Promise<{ id: string } | null>,
+  ): Promise<TokenPair> {
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + REFRESH_TOKEN_EXPIRES_IN_DAYS);
     const refreshToken = this.generateRefreshToken();
 
-    const data = {
+    const session = await createSession({
       userId: user.id,
       token: this.hashToken(refreshToken),
       expiresAt,
-    };
-    const session =
-      expectedPasswordHash === undefined
-        ? await this.authRepository.createSession(data)
-        : await this.authRepository.createSessionIfPasswordUnchanged(
-            data,
-            expectedPasswordHash,
-          );
+    });
     if (!session) {
       throw new SessionRevokedError();
     }
