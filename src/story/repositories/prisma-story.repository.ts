@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '@/prisma/prisma.service';
 import { DailyChallengeDay } from './daily-challenge-day';
+import { liveDailyChallengeAssignment } from './live-daily-challenge-assignment';
 import {
   Story,
   StoryImage,
@@ -513,12 +514,22 @@ export class PrismaStoryRepository implements IStoryRepository {
 
   // ==================== Daily Challenge Assignment Operations ====================
 
-  async createDailyChallengeAssignment(
+  async findOrCreateDailyChallengeAssignment(
     kidId: string,
     challengeId: string,
-  ): Promise<DailyChallengeAssignment> {
-    return this.prisma.dailyChallengeAssignment.create({
-      data: { kidId, challengeId },
+  ): Promise<DailyChallengeAssignment | null> {
+    return this.prisma.$transaction(async (tx) => {
+      const [challenge] = await tx.$queryRaw<{ isDeleted: boolean }[]>`
+        SELECT "isDeleted" FROM "daily_challenges" WHERE "id" = ${challengeId} FOR SHARE`;
+      if (!challenge || challenge.isDeleted) return null;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`daily-challenge-assignment:${kidId}:${challengeId}`}))`;
+      return (
+        (await tx.dailyChallengeAssignment.findFirst({
+          where: { kidId, challengeId, isDeleted: false },
+          orderBy: [{ assignedAt: 'asc' }, { id: 'asc' }],
+        })) ??
+        tx.dailyChallengeAssignment.create({ data: { kidId, challengeId } })
+      );
     });
   }
 
@@ -533,7 +544,7 @@ export class PrismaStoryRepository implements IStoryRepository {
     data: Partial<{ completed: boolean; completedAt: Date }>,
   ): Promise<DailyChallengeAssignment> {
     return this.prisma.dailyChallengeAssignment.update({
-      where: { id },
+      where: { id, ...liveDailyChallengeAssignment },
       data,
     });
   }
@@ -541,8 +552,8 @@ export class PrismaStoryRepository implements IStoryRepository {
   async findDailyChallengeAssignmentById(
     id: string,
   ): Promise<DailyChallengeAssignment | null> {
-    return this.prisma.dailyChallengeAssignment.findUnique({
-      where: { id },
+    return this.prisma.dailyChallengeAssignment.findFirst({
+      where: { id, ...liveDailyChallengeAssignment },
     });
   }
 
@@ -550,7 +561,7 @@ export class PrismaStoryRepository implements IStoryRepository {
     kidId: string,
   ): Promise<DailyChallengeAssignment[]> {
     return this.prisma.dailyChallengeAssignment.findMany({
-      where: { kidId },
+      where: { kidId, ...liveDailyChallengeAssignment },
     });
   }
 
@@ -562,6 +573,7 @@ export class PrismaStoryRepository implements IStoryRepository {
     return this.prisma.dailyChallengeAssignment.findFirst({
       where: {
         kidId,
+        isDeleted: false,
         challenge: {
           challengeDate: {
             gte: today,
@@ -587,6 +599,7 @@ export class PrismaStoryRepository implements IStoryRepository {
     return this.prisma.dailyChallengeAssignment.findMany({
       where: {
         kidId,
+        isDeleted: false,
         challenge: {
           challengeDate: {
             gte: weekStart,

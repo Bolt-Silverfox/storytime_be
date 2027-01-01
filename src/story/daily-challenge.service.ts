@@ -47,7 +47,11 @@ export class DailyChallengeService {
     return await this.storyRepository.inDailyChallengeDay(
       startOfUtcDay(dto.challengeDate),
       async (day) => {
-        if ((await day.findActiveChallenges()).length > 0) {
+        const isPast = dto.challengeDate < startOfUtcDay(new Date());
+        const active = isPast
+          ? await day.findActiveChallenges()
+          : await this.retireHiddenChallenges(day);
+        if (active.length > 0) {
           throw new ConflictException(
             'A daily challenge already exists for this date',
           );
@@ -98,10 +102,11 @@ export class DailyChallengeService {
     }
 
     const assignment =
-      await this.storyRepository.createDailyChallengeAssignment(
+      await this.storyRepository.findOrCreateDailyChallengeAssignment(
         dto.kidId,
         dto.challengeId,
       );
+    if (!assignment) throw new NotFoundException('Daily challenge not found');
     return this.toDailyChallengeAssignmentDto(assignment);
   }
 
@@ -175,22 +180,22 @@ export class DailyChallengeService {
     }
   }
 
+  private async retireHiddenChallenges(day: DailyChallengeDay) {
+    for (const { id, story } of await day.findActiveChallenges()) {
+      if (story.isPublished && !story.isDeleted) continue;
+      this.logger.warn(`Daily challenge ${id} has no published story`);
+      await day.retireIfHidden(id);
+    }
+    await day.revokeOpenAssignmentsOnRetiredChallenges();
+    return day.findActiveChallenges();
+  }
+
   private async findOrCreateChallenge(
     day: DailyChallengeDay,
     challengeDate: Date,
   ): Promise<DailyChallenge | null> {
-    const active = await day.findActiveChallenges();
-    if (active.length > 0) {
-      const visible = active.find(
-        ({ story }) => story.isPublished && !story.isDeleted,
-      );
-      if (!visible) {
-        this.logger.warn(
-          `Daily challenge ${active[0].id} has no published story; no replacement is created`,
-        );
-      }
-      return visible ?? null;
-    }
+    const [active] = await this.retireHiddenChallenges(day);
+    if (active) return active;
 
     const story = await day.findNextStory();
     if (!story) {

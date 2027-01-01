@@ -1,4 +1,6 @@
-import { ConflictException, Logger } from '@nestjs/common';
+import { ConflictException, Logger, NotFoundException } from '@nestjs/common';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import {
@@ -9,6 +11,8 @@ import {
 import { createMigratedDatabase } from '@/shared/testing/throwaway-database';
 import { PrismaStoryRepository } from './repositories/prisma-story.repository';
 import { DailyChallengeService } from './daily-challenge.service';
+import { PrismaDailyChallengeAssignmentRepository as AchievementAssignments } from '@/achievement-progress/repositories/prisma-daily-challenge-assignment.repository';
+import { PrismaDailyChallengeAssignmentRepository as ReportAssignments } from '@/reports/repositories/prisma-daily-challenge-assignment.repository';
 
 const DAY_MS = 86_400_000;
 const describeDb = process.env.DATABASE_URL ? describe : describe.skip;
@@ -288,23 +292,6 @@ describeDb('daily challenge generation (real Postgres)', () => {
       expect(await challenges()).toEqual([]);
     });
 
-    it("reports assigned kids as failed once the day's story is unpublished, without a second challenge", async () => {
-      const storyId = await createStory();
-      await createKid();
-      await service.assignDailyChallengeToAllKids();
-      await prisma.story.update({
-        where: { id: storyId },
-        data: { isPublished: false },
-      });
-      await createStory();
-
-      await expect(service.assignDailyChallengeToAllKids()).resolves.toEqual({
-        assigned: 0,
-        failed: 1,
-      });
-      expect(await challenges()).toHaveLength(1);
-    });
-
     it('assigns again a kid whose assignment is removed while the run waits for the day', async () => {
       await createStory();
       const kidId = await createKid();
@@ -379,7 +366,9 @@ describeDb('daily challenge generation (real Postgres)', () => {
         failed: 0,
       });
 
-      expect(await challenges()).toHaveLength(3);
+      expect((await challenges()).map((c) => c.id).sort()).toEqual(
+        [shown, alsoShown].sort(),
+      );
       for (const kidId of [onShown, onAlsoShown, onHidden, onNone]) {
         await expect(
           service.getTodaysDailyChallengeAssignment(kidId),
@@ -472,6 +461,282 @@ describeDb('daily challenge generation (real Postgres)', () => {
         value: { assigned: 1, failed: 0 },
       });
       expect(await challenges()).toHaveLength(1);
+    });
+  });
+
+  describe('a challenge whose story is no longer published', () => {
+    const replaceable = async () => {
+      const storyId = await createStory();
+      const finished = await createKid();
+      const unfinished = await createKid();
+      await service.assignDailyChallengeToAllKids();
+      const [{ id: challengeId }] = await challenges();
+      await prisma.dailyChallengeAssignment.updateMany({
+        where: { kidId: finished },
+        data: { completed: true, completedAt: new Date() },
+      });
+      await prisma.story.update({
+        where: { id: storyId },
+        data: { isPublished: false },
+      });
+      return { storyId, challengeId, finished, unfinished };
+    };
+    const assignmentOf = (kidId: string, challengeId: string) =>
+      prisma.dailyChallengeAssignment.findFirstOrThrow({
+        where: { kidId, challengeId },
+      });
+
+    it('is replaced by the next run, which revokes only unfinished assignments', async () => {
+      const { challengeId, finished, unfinished } = await replaceable();
+      const replacementStory = await createStory();
+
+      await expect(service.assignDailyChallengeToAllKids()).resolves.toEqual({
+        assigned: 2,
+        failed: 0,
+      });
+
+      expect((await challenges()).map((c) => c.storyId)).toEqual([
+        replacementStory,
+      ]);
+      const retired = await prisma.dailyChallenge.findUniqueOrThrow({
+        where: { id: challengeId },
+      });
+      expect(await assignmentOf(unfinished, challengeId)).toMatchObject({
+        isDeleted: true,
+        deletedAt: retired.deletedAt,
+      });
+      expect(await assignmentOf(finished, challengeId)).toMatchObject({
+        isDeleted: false,
+      });
+      expect(
+        await new AchievementAssignments(prisma).countCompletedForKids([
+          finished,
+        ]),
+      ).toBe(1);
+      expect(await service.getAssignmentsForKid(finished)).toHaveLength(2);
+      expect(await service.getAssignmentsForKid(unfinished)).toHaveLength(1);
+    });
+
+    it('is kept, with no second challenge, when its story is republished while the run waits', async () => {
+      const { storyId, challengeId } = await replaceable();
+      await createStory();
+      let run: ReturnType<typeof service.assignDailyChallengeToAllKids>;
+
+      await other.$transaction(async (tx) => {
+        await tx.story.update({
+          where: { id: storyId },
+          data: { isPublished: true },
+        });
+        run = service.assignDailyChallengeToAllKids();
+        await untilBlockedByOrSettled(
+          observer,
+          await backendPid(tx),
+          run,
+          5_000,
+        );
+      });
+
+      await expect(run!).resolves.toEqual({ assigned: 0, failed: 0 });
+      expect((await challenges()).map((c) => c.id)).toEqual([challengeId]);
+    });
+
+    it('is replaced by an admin create for that day', async () => {
+      const { challengeId, unfinished } = await replaceable();
+      const storyId = await createStory();
+
+      await service.setDailyChallenge({
+        storyId,
+        challengeDate: indexedDay,
+        wordOfTheDay: 'w',
+        meaning: 'm',
+      });
+
+      expect((await challenges()).map((c) => c.storyId)).toEqual([storyId]);
+      expect(await assignmentOf(unfinished, challengeId)).toMatchObject({
+        isDeleted: true,
+      });
+    });
+
+    it('is left alone by an admin create for a past day', async () => {
+      const { challengeId } = await replaceable();
+      setToday(new Date(indexedDay.getTime() + DAY_MS));
+
+      await expect(
+        service.setDailyChallenge({
+          storyId: await createStory(),
+          challengeDate: indexedDay,
+          wordOfTheDay: 'w',
+          meaning: 'm',
+        }),
+      ).rejects.toThrow(ConflictException);
+      expect((await challenges()).map((c) => c.id)).toEqual([challengeId]);
+    });
+
+    it('is not retired by an admin create that is refused because the day also has a visible challenge', async () => {
+      setToday(unindexedDay);
+      const hidden = await challengeOn(
+        await createStory({ isPublished: false }),
+        unindexedDay,
+      );
+      const shown = await challengeOn(
+        await createStory(),
+        new Date(unindexedDay.getTime() + 3_600_000),
+      );
+
+      await expect(
+        service.setDailyChallenge({
+          storyId: await createStory(),
+          challengeDate: unindexedDay,
+          wordOfTheDay: 'w',
+          meaning: 'm',
+        }),
+      ).rejects.toThrow(ConflictException);
+      expect((await challenges()).map((c) => c.id).sort()).toEqual(
+        [hidden, shown].sort(),
+      );
+    });
+
+    it('has its revoked assignments removed by the documented rollback cleanup', async () => {
+      const { challengeId, finished, unfinished } = await replaceable();
+      await createStory();
+      await service.assignDailyChallengeToAllKids();
+
+      await prisma.$executeRawUnsafe(
+        readFileSync(
+          join(__dirname, '../../docs/daily-challenge-retire-rollback.sql'),
+          'utf8',
+        ),
+      );
+
+      const left = await prisma.dailyChallengeAssignment.findMany({
+        where: { challengeId },
+      });
+      expect(left.map((a) => a.kidId)).toEqual([finished]);
+      expect(
+        await prisma.dailyChallengeAssignment.count({
+          where: { kidId: unfinished },
+        }),
+      ).toBe(1);
+    });
+  });
+
+  describe('an open assignment an older instance writes on a retired challenge', () => {
+    it('is hidden, cannot be completed, and is swept by the next run of that day', async () => {
+      const kidId = await createKid();
+      const deletedAt = new Date('2300-01-10T01:00:00.000Z');
+      const retired = await challengeOn(await createStory(), indexedDay, {
+        isDeleted: true,
+      });
+      await prisma.dailyChallenge.update({
+        where: { id: retired },
+        data: { deletedAt },
+      });
+      const { id } = await prisma.dailyChallengeAssignment.create({
+        data: { kidId, challengeId: retired },
+      });
+      const achievements = new AchievementAssignments(prisma);
+
+      expect(await service.getAssignmentById(id)).toBeNull();
+      expect(await service.getAssignmentsForKid(kidId)).toEqual([]);
+      await expect(
+        service.completeDailyChallenge({ assignmentId: id }),
+      ).rejects.toMatchObject({ code: 'P2025' });
+      expect(
+        await achievements.findFirstByKidAndChallenge(kidId, retired),
+      ).toBeNull();
+      expect(await achievements.markCompleted(kidId, retired)).toEqual({
+        count: 0,
+      });
+
+      await service.assignDailyChallengeToAllKids();
+
+      expect(
+        await prisma.dailyChallengeAssignment.findUnique({ where: { id } }),
+      ).toMatchObject({ isDeleted: true, deletedAt });
+    });
+  });
+
+  it('a run leaves open assignments on challenges removed on other days as they are', async () => {
+    const challengeId = await challengeOn(await createStory(), daysBefore(1), {
+      isDeleted: true,
+    });
+    const { id } = await prisma.dailyChallengeAssignment.create({
+      data: { kidId: await createKid(), challengeId },
+    });
+
+    await service.assignDailyChallengeToAllKids();
+
+    expect(
+      await prisma.dailyChallengeAssignment.findUnique({ where: { id } }),
+    ).toMatchObject({ isDeleted: false, deletedAt: null });
+  });
+
+  it('revoked assignments are not shown or counted', async () => {
+    const kidId = await createKid();
+    const challengeId = await challengeOn(await createStory(), indexedDay);
+    await prisma.dailyChallengeAssignment.create({
+      data: {
+        kidId,
+        challengeId,
+        completed: true,
+        completedAt: indexedDay,
+        isDeleted: true,
+      },
+    });
+    const reports = new ReportAssignments(prisma);
+    const nextDay = new Date(indexedDay.getTime() + DAY_MS);
+
+    await expect(
+      service.getTodaysDailyChallengeAssignment(kidId),
+    ).rejects.toThrow(NotFoundException);
+    expect(
+      await service.getWeeklyDailyChallengeAssignments(kidId, indexedDay),
+    ).toEqual([]);
+    expect(
+      await new AchievementAssignments(prisma).countCompletedForKids([kidId]),
+    ).toBe(0);
+    expect(
+      await reports.countCompletedInRange(kidId, indexedDay, nextDay),
+    ).toBe(0);
+    expect(await reports.countCompletedSince(kidId, indexedDay)).toBe(0);
+  });
+
+  describe('admin assign', () => {
+    it('returns the existing assignment instead of adding a second', async () => {
+      const kidId = await createKid();
+      const challengeId = await challengeOn(await createStory(), indexedDay);
+
+      const results = await Promise.all(
+        [1, 2, 3].map(() =>
+          service.assignDailyChallenge({ kidId, challengeId }),
+        ),
+      );
+
+      expect(new Set(results.map((r) => r.id)).size).toBe(1);
+      expect(await assignments()).toHaveLength(1);
+    });
+
+    it('answers not found when the challenge is retired while the assign waits', async () => {
+      const kidId = await createKid();
+      const challengeId = await challengeOn(await createStory(), indexedDay);
+      let assign: Promise<unknown>;
+
+      await other.$transaction(async (tx) => {
+        await tx.dailyChallenge.update({
+          where: { id: challengeId },
+          data: { isDeleted: true, deletedAt: new Date() },
+        });
+        assign = service.assignDailyChallenge({ kidId, challengeId });
+        await untilBlockedByOrSettled(
+          observer,
+          await backendPid(tx),
+          assign,
+          5_000,
+        );
+      });
+
+      await expect(assign!).rejects.toThrow(NotFoundException);
+      expect(await assignments()).toEqual([]);
     });
   });
 });
