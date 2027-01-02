@@ -471,6 +471,8 @@ export class TtsBatchProcessor extends WorkerHost {
       .updateBatchMeta(batchJobId, {
         status: TtsBatchStatus.FAILED,
         error: TTS_BATCH_FAILED_MESSAGE,
+        // A stalled job may already have enqueued a retry that can still heal the batch.
+        finalized: !job.stalledCounter,
       })
       .catch((err) =>
         this.logger.error(`Failed to update batch meta for ${batchJobId}`, err),

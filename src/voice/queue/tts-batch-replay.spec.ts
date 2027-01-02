@@ -1,5 +1,6 @@
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { Job } from 'bullmq';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import {
@@ -13,8 +14,9 @@ import {
   AuthenticatedRequest,
 } from '@/shared/guards/auth.guard';
 import { VoiceModule } from '../voice.module';
-import { TtsBatchStatus } from './tts-batch-job.interface';
+import { TtsBatchJobData, TtsBatchStatus } from './tts-batch-job.interface';
 import { TtsBatchQueueService } from './tts-batch-queue.service';
+import { TtsBatchProcessor } from './tts-batch.processor';
 import { TtsBatchReplaySource } from './tts-batch-replay.source';
 
 const BATCH = 'batch-1';
@@ -25,6 +27,7 @@ describe('TTS batch replay', () => {
   let app: INestApplication<App>;
   let source: TtsBatchReplaySource;
   let jobEvents: JobEventsService;
+  let processor: TtsBatchProcessor;
   const hashes = new Map<string, Record<string, string>>();
   const sets = new Map<string, string[]>();
 
@@ -49,6 +52,32 @@ describe('TTS batch replay', () => {
       hgetall: (key: string) => Promise.resolve(hashes.get(key) ?? {}),
       smembers: (key: string) => Promise.resolve(sets.get(key) ?? []),
       quit: () => Promise.resolve('OK'),
+      pipeline: () => {
+        const replies: [null, number][] = [];
+        const reply = () => replies.push([null, 1]);
+        return {
+          hset: (
+            key: string,
+            field: string | Record<string, string>,
+            value = '',
+          ) => {
+            hashes.set(key, {
+              ...hashes.get(key),
+              ...(typeof field === 'string' ? { [field]: value } : field),
+            });
+            reply();
+          },
+          srem: (key: string, member: string) => {
+            sets.set(
+              key,
+              (sets.get(key) ?? []).filter((m) => m !== member),
+            );
+            reply();
+          },
+          expire: reply,
+          exec: () => Promise.resolve(replies),
+        };
+      },
     };
     const moduleRef = await Test.createTestingModule({
       controllers: [SseController],
@@ -83,6 +112,15 @@ describe('TTS batch replay', () => {
     await app.init();
     source = moduleRef.get(TtsBatchReplaySource);
     jobEvents = moduleRef.get(JobEventsService);
+    processor = new TtsBatchProcessor(
+      moduleRef.get(TtsBatchQueueService),
+      {
+        generateSingleParagraphTTS: () =>
+          Promise.resolve({ audioUrl: 'https://audio/healed' }),
+      } as never,
+      { recordAttempt: jest.fn(), recordParagraph: jest.fn() } as never,
+      jobEvents,
+    );
   });
 
   beforeEach(() => {
@@ -226,6 +264,95 @@ describe('TTS batch replay', () => {
     });
 
     await expect(types()).resolves.toEqual([]);
+  });
+
+  describe('after the job failed permanently', () => {
+    const job = (overrides: Partial<Job> = {}) =>
+      ({
+        data: {
+          batchJobId: BATCH,
+          storyId: 'story-1',
+          voiceId: 'voice-1',
+          userId: OWNER,
+          isPremium: false,
+          provider: 'deepgram',
+          paragraphs: [{ index: 1, text: 'hello', hash: 'h1' }],
+          totalParagraphs: 3,
+          retryGeneration: 1,
+        },
+        attemptsMade: 3,
+        finishedOn: Date.now(),
+        stalledCounter: 0,
+        ...overrides,
+      }) as unknown as Job<TtsBatchJobData>;
+    const processing = { status: TtsBatchStatus.PROCESSING, userId: OWNER };
+    const failure = {
+      jobId: BATCH,
+      jobType: 'voice',
+      event: 'failed',
+      type: 'failed',
+      error: 'Audio generation failed',
+    };
+
+    it('sends a late subscriber the stored paragraphs, then one failure, and closes', async () => {
+      seed(processing, { '0': 'https://audio/0', '2': 'https://audio/2' });
+      processor.onFailed(job(), new Error('redis down'));
+
+      await expect(readStream(OWNER)).resolves.toEqual([
+        expect.objectContaining({
+          event: 'progress',
+          result: { paragraphIndex: 0, audioUrl: 'https://audio/0' },
+        }),
+        expect.objectContaining({
+          event: 'progress',
+          result: { paragraphIndex: 2, audioUrl: 'https://audio/2' },
+        }),
+        failure,
+      ]);
+    });
+
+    it('sends a late subscriber one failure and closes when no paragraph was stored', async () => {
+      seed(processing);
+      processor.onFailed(job(), new Error('redis down'));
+
+      await expect(readStream(OWNER)).resolves.toEqual([failure]);
+    });
+
+    it('leaves the batch open when the job had stalled, since its retry may be pending', async () => {
+      seed(processing, { '0': 'https://audio/0' }, [1]);
+      processor.onFailed(
+        job({ stalledCounter: 2 }),
+        new Error('job stalled more than allowable limit'),
+      );
+
+      await expect(types()).resolves.toEqual([JobEventType.PROGRESS]);
+    });
+
+    it.each([0, 2])(
+      'replays completion once a later retry heals the batch (failed job stalled %i times)',
+      async (stalledCounter) => {
+        seed(processing, { '0': 'https://audio/0' }, [1]);
+        processor.onFailed(job({ stalledCounter }), new Error('failed'));
+        await processor.process(job());
+
+        await expect(readStream(OWNER)).resolves.toEqual([
+          expect.objectContaining({
+            result: { paragraphIndex: 0, audioUrl: 'https://audio/0' },
+          }),
+          expect.objectContaining({
+            result: { paragraphIndex: 1, audioUrl: 'https://audio/healed' },
+          }),
+          expect.objectContaining({
+            event: 'completed',
+            result: {
+              totalParagraphs: 3,
+              completedParagraphs: 2,
+              failedParagraphs: 0,
+            },
+          }),
+        ]);
+      },
+    );
   });
 
   it('replays nothing for an unknown job', async () => {

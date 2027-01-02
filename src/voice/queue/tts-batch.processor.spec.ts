@@ -598,6 +598,7 @@ describe('TtsBatchProcessor', () => {
         attemptsMade: 1,
         opts: { attempts: 3 },
         finishedOn,
+        stalledCounter: 0,
       });
 
     it('stays silent when BullMQ will retry the job', () => {
@@ -622,6 +623,7 @@ describe('TtsBatchProcessor', () => {
       expect(queueService.updateBatchMeta).toHaveBeenCalledWith('batch-1', {
         status: TtsBatchStatus.FAILED,
         error: 'Audio generation failed',
+        finalized: true,
       });
       expect(logged).toHaveBeenCalledWith(
         expect.stringContaining(reason),
