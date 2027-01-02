@@ -3,6 +3,7 @@ import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
 import {
   MAX_RETRY_GENERATIONS,
+  TTS_BATCH_FAILED_MESSAGE,
   TTS_BATCH_QUEUE_NAME,
 } from './tts-batch-queue.constants';
 import {
@@ -156,6 +157,7 @@ export class TtsBatchProcessor extends WorkerHost {
     // Paragraphs that exhausted the whole provider chain this run — candidates
     // for a delayed self-heal round.
     const failedThisRun: TtsBatchJobData['paragraphs'] = [];
+    const unsaved: Array<{ index: number; audioUrl: string }> = [];
 
     // Shared hint: once we learn a provider is quota-exhausted, later paragraphs
     // start straight from the next provider instead of re-hitting the dead one.
@@ -250,6 +252,16 @@ export class TtsBatchProcessor extends WorkerHost {
       throw lastError;
     };
 
+    const currentProgress = (): number =>
+      totalParagraphs > 0
+        ? Math.min(
+            99,
+            Math.round(
+              ((completedCount + failedCount) / totalParagraphs) * 100,
+            ),
+          )
+        : 0;
+
     for (let i = 0; i < paragraphs.length; i += MAX_CONCURRENT_PER_JOB) {
       const chunk = paragraphs.slice(i, i + MAX_CONCURRENT_PER_JOB);
 
@@ -263,49 +275,41 @@ export class TtsBatchProcessor extends WorkerHost {
         const allIndices = this.getDuplicateIndices(paragraphs, paragraphIndex);
 
         if (result.status === 'fulfilled') {
-          try {
-            for (const idx of allIndices) {
+          for (const idx of allIndices) {
+            try {
               await this.queueService.markParagraphCompleted(
                 batchJobId,
                 idx,
                 result.value.audioUrl,
               );
-            }
-            // A generated paragraph stands in for every duplicate position, so
-            // count each persisted index — otherwise the counters disagree with
-            // the completed/failed sets in Redis whenever duplicates exist.
-            completedCount += allIndices.length;
-            this.metrics.recordParagraph('completed');
-            // Announce each ready position so a live reader can append it to its
-            // playlist immediately. Base progress on paragraphs PROCESSED
-            // (completed + failed), not just completed — a failed paragraph
-            // still advances the batch, so excluding it would stall the bar on
-            // a high-failure run. Cap at 99 so the bar never reads 100 before
-            // the terminal `completed` event fires.
-            const progress =
-              totalParagraphs > 0
-                ? Math.min(
-                    99,
-                    Math.round(
-                      ((completedCount + failedCount) / totalParagraphs) * 100,
-                    ),
-                  )
-                : 0;
-            for (const idx of allIndices) {
-              this.emitParagraphReady(
-                batchJobId,
-                userId,
-                idx,
-                result.value.audioUrl,
-                progress,
+            } catch (redisErr) {
+              this.logger.error(
+                `TTS batch ${batchJobId}: Redis write failed for completed paragraph ${idx}`,
+                redisErr,
               );
+              unsaved.push({ index: idx, audioUrl: result.value.audioUrl });
             }
-          } catch (redisErr) {
-            this.logger.error(
-              `TTS batch ${batchJobId}: Redis write failed for completed paragraph ${paragraphIndex}`,
-              redisErr,
+          }
+          // A generated paragraph stands in for every duplicate position, so
+          // count each position, including one whose write is deferred — otherwise
+          // the counters disagree with the completed/failed sets in Redis.
+          completedCount += allIndices.length;
+          this.metrics.recordParagraph('completed');
+          // Announce each ready position so a live reader can append it to its
+          // playlist immediately. Base progress on paragraphs PROCESSED
+          // (completed + failed), not just completed — a failed paragraph
+          // still advances the batch, so excluding it would stall the bar on
+          // a high-failure run. Cap at 99 so the bar never reads 100 before
+          // the terminal `completed` event fires.
+          const progress = currentProgress();
+          for (const idx of allIndices) {
+            this.emitParagraphReady(
+              batchJobId,
+              userId,
+              idx,
+              result.value.audioUrl,
+              progress,
             );
-            throw redisErr;
           }
         } else {
           // Only reached once every provider + retry has been exhausted.
@@ -337,19 +341,60 @@ export class TtsBatchProcessor extends WorkerHost {
       }
     }
 
+    for (const { index, audioUrl } of unsaved) {
+      await this.queueService.markParagraphCompleted(
+        batchJobId,
+        index,
+        audioUrl,
+      );
+      this.emitParagraphReady(
+        batchJobId,
+        userId,
+        index,
+        audioUrl,
+        currentProgress(),
+      );
+    }
+
+    const needsRetry =
+      failedThisRun.length > 0 && generation < MAX_RETRY_GENERATIONS;
+
+    // Derive the batch status from the AGGREGATE Redis state, not this run's
+    // local counts: a retry run only touches a subset and must never clobber an
+    // already-partially-good batch back to FAILED. A batch with ANY usable
+    // audio is COMPLETED (partial narration is playable per-paragraph); only an
+    // all-failed batch is FAILED. An empty error string clears a stale
+    // partial-failure note once the batch has fully healed.
+    const snapshot = await this.queueService.getBatchStatus(batchJobId);
+    const aggregateCompleted =
+      snapshot?.completedParagraphs.length ?? completedCount;
+    const aggregateFailed = snapshot?.failedParagraphs.length ?? failedCount;
+    const totalQueued = snapshot?.totalQueued ?? totalParagraphs;
+
+    const status =
+      aggregateCompleted > 0 ? TtsBatchStatus.COMPLETED : TtsBatchStatus.FAILED;
+
+    // Must precede the enqueue, or a stalled run could overwrite its retry's result.
+    await this.queueService.updateBatchMeta(batchJobId, {
+      status,
+      error:
+        aggregateFailed > 0
+          ? `${aggregateFailed}/${totalQueued} paragraphs failed`
+          : '',
+      finalized: snapshot !== null && !needsRetry,
+    });
+
     // Self-heal: schedule a delayed follow-up for paragraphs that exhausted the
     // whole provider chain this run, bounded by MAX_RETRY_GENERATIONS so it can
     // never loop. The retry re-uses this batchJobId, so recovered paragraphs
     // heal in place for anyone still polling the batch.
-    let retryScheduled = false;
-    if (failedThisRun.length > 0 && generation < MAX_RETRY_GENERATIONS) {
+    if (needsRetry) {
       try {
         await this.queueService.queueRetryBatch(
           job.data,
           failedThisRun,
           generation + 1,
         );
-        retryScheduled = true;
         this.logger.log(
           `TTS batch ${batchJobId}: scheduled self-heal (generation ${generation + 1}) for ${failedThisRun.length} paragraph(s)`,
         );
@@ -367,34 +412,11 @@ export class TtsBatchProcessor extends WorkerHost {
       }
     }
 
-    // Derive the batch status from the AGGREGATE Redis state, not this run's
-    // local counts: a retry run only touches a subset and must never clobber an
-    // already-partially-good batch back to FAILED. A batch with ANY usable
-    // audio is COMPLETED (partial narration is playable per-paragraph); only an
-    // all-failed batch is FAILED. An empty error string clears a stale
-    // partial-failure note once the batch has fully healed.
-    const snapshot = await this.queueService.getBatchStatus(batchJobId);
-    const aggregateCompleted =
-      snapshot?.completedParagraphs.length ?? completedCount;
-    const aggregateFailed = snapshot?.failedParagraphs.length ?? failedCount;
-    const totalQueued = snapshot?.totalQueued ?? totalParagraphs;
-
-    const status =
-      aggregateCompleted > 0 ? TtsBatchStatus.COMPLETED : TtsBatchStatus.FAILED;
-
-    await this.queueService.updateBatchMeta(batchJobId, {
-      status,
-      error:
-        aggregateFailed > 0
-          ? `${aggregateFailed}/${totalQueued} paragraphs failed`
-          : '',
-    });
-
     // Terminal SSE, emitted ONLY when no self-heal retry is still pending —
     // otherwise the reader would stop listening before the healed paragraphs
     // arrive in the next generation. The final generation always fires this,
     // so a reader is never left waiting forever.
-    if (!retryScheduled) {
+    if (!needsRetry) {
       try {
         if (aggregateCompleted > 0) {
           this.jobEvents.emitVoiceBatchCompleted(batchJobId, userId, {
@@ -448,7 +470,9 @@ export class TtsBatchProcessor extends WorkerHost {
     this.queueService
       .updateBatchMeta(batchJobId, {
         status: TtsBatchStatus.FAILED,
-        error: error.message,
+        error: TTS_BATCH_FAILED_MESSAGE,
+        // A stalled job may already have enqueued a retry that can still heal the batch.
+        finalized: !job.stalledCounter,
       })
       .catch((err) =>
         this.logger.error(`Failed to update batch meta for ${batchJobId}`, err),
@@ -457,7 +481,12 @@ export class TtsBatchProcessor extends WorkerHost {
     // Close out any live reader — otherwise it waits on a stream that will
     // never deliver another paragraph.
     try {
-      this.jobEvents.emitFailed(batchJobId, userId, 'voice', error.message);
+      this.jobEvents.emitFailed(
+        batchJobId,
+        userId,
+        'voice',
+        TTS_BATCH_FAILED_MESSAGE,
+      );
     } catch (err) {
       this.logger.warn(
         `TTS batch ${batchJobId}: failed to emit terminal failure SSE`,

@@ -269,6 +269,15 @@ export class TtsBatchQueueService implements OnModuleDestroy {
     userId?: string,
     opts: { storyId?: string; allowSharedGuest?: boolean } = {},
   ): Promise<TtsBatchStatusResponse | null> {
+    const snapshot = await this.getBatchSnapshot(batchJobId, userId, opts);
+    return snapshot?.batch ?? null;
+  }
+
+  async getBatchSnapshot(
+    batchJobId: string,
+    userId?: string,
+    opts: { storyId?: string; allowSharedGuest?: boolean } = {},
+  ): Promise<{ finalized: boolean; batch: TtsBatchStatusResponse } | null> {
     const metaKey = `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:meta`;
     const completedKey = `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:completed`;
     const failedKey = `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:failed`;
@@ -280,7 +289,7 @@ export class TtsBatchQueueService implements OnModuleDestroy {
     // Guest batches are shared by every guest session on the same story
     // (concurrent starts join one batch); they only contain public audio URLs.
     const sharedGuest = opts.allowSharedGuest === true && meta.isGuest === '1';
-    if (userId && meta.userId && meta.userId !== userId && !sharedGuest) {
+    if (userId !== undefined && meta.userId !== userId && !sharedGuest) {
       return null;
     }
     if (opts.storyId && meta.storyId !== opts.storyId) return null;
@@ -302,11 +311,14 @@ export class TtsBatchQueueService implements OnModuleDestroy {
       .filter((index) => Number.isInteger(index));
 
     return {
-      status: meta.status as TtsBatchStatus,
-      completedParagraphs,
-      failedParagraphs,
-      totalQueued: Number(meta.totalQueued),
-      ...(meta.error ? { error: meta.error } : {}),
+      finalized: meta.finalized === '1',
+      batch: {
+        status: meta.status as TtsBatchStatus,
+        completedParagraphs,
+        failedParagraphs,
+        totalQueued: Number(meta.totalQueued),
+        ...(meta.error ? { error: meta.error } : {}),
+      },
     };
   }
 
@@ -326,7 +338,8 @@ export class TtsBatchQueueService implements OnModuleDestroy {
     pipeline.expire(completedKey, TTS_BATCH_REDIS_TTL);
     pipeline.expire(failedKey, TTS_BATCH_REDIS_TTL);
     pipeline.expire(metaKey, TTS_BATCH_REDIS_TTL);
-    await pipeline.exec();
+    const [stored] = (await pipeline.exec()) ?? [];
+    if (stored?.[0]) throw stored[0];
   }
 
   async markParagraphFailed(batchJobId: string, index: number): Promise<void> {
@@ -341,11 +354,18 @@ export class TtsBatchQueueService implements OnModuleDestroy {
 
   async updateBatchMeta(
     batchJobId: string,
-    updates: Partial<{ status: TtsBatchStatus; error: string }>,
+    updates: Partial<{
+      status: TtsBatchStatus;
+      error: string;
+      finalized: boolean;
+    }>,
   ): Promise<void> {
     const metaKey = `${TTS_BATCH_REDIS_PREFIX}:${batchJobId}:meta`;
     const fields: Record<string, string> = {};
-    if (updates.status !== undefined) fields.status = updates.status;
+    if (updates.status !== undefined) {
+      fields.status = updates.status;
+      fields.finalized = updates.finalized ? '1' : '0';
+    }
     if (updates.error !== undefined) fields.error = updates.error;
     if (Object.keys(fields).length > 0) {
       const pipeline = this.redis.pipeline();
