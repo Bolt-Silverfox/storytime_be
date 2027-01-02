@@ -1,4 +1,11 @@
-import { Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { STORY_REPOSITORY, IStoryRepository } from './repositories';
 import {
@@ -7,7 +14,32 @@ import {
   CompleteDailyChallengeDto,
   DailyChallengeAssignmentDto,
 } from './dto/story.dto';
-import { DailyChallengeAssignment, DailyChallenge } from '@prisma/client';
+import { DailyChallenge, DailyChallengeAssignment } from '@prisma/client';
+import {
+  DAY_MS,
+  DailyChallengeDay,
+  isGeneratedStory,
+} from './repositories/daily-challenge-day';
+
+const startOfUtcDay = (date: Date) =>
+  new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()),
+  );
+
+const firstSentence = (text: string) => {
+  const [first, ...rest] = text.split('. ');
+  return rest.length > 0 ? `${first}.` : first;
+};
+
+const rejectGeneratedStory = (
+  story: Parameters<typeof isGeneratedStory>[0],
+) => {
+  if (isGeneratedStory(story)) {
+    throw new BadRequestException(
+      'A generated story cannot be the daily challenge',
+    );
+  }
+};
 
 @Injectable()
 export class DailyChallengeService {
@@ -27,12 +59,23 @@ export class DailyChallengeService {
     if (!story || !story.isPublished) {
       throw new NotFoundException('Story not found');
     }
-    return await this.storyRepository.createDailyChallenge({
-      story: { connect: { id: dto.storyId } },
-      challengeDate: dto.challengeDate,
-      wordOfTheDay: dto.wordOfTheDay,
-      meaning: dto.meaning,
-    });
+    rejectGeneratedStory(story);
+    return await this.storyRepository.inDailyChallengeDay(
+      startOfUtcDay(dto.challengeDate),
+      async (day) => {
+        if ((await day.findActiveChallenges()).length > 0) {
+          throw new ConflictException(
+            'A daily challenge already exists for this date',
+          );
+        }
+        return day.createChallenge({
+          storyId: dto.storyId,
+          challengeDate: dto.challengeDate,
+          wordOfTheDay: dto.wordOfTheDay,
+          meaning: dto.meaning,
+        });
+      },
+    );
   }
 
   async getDailyChallenge(date: string) {
@@ -69,6 +112,7 @@ export class DailyChallengeService {
     if (!story || !story.isPublished) {
       throw new NotFoundException('Daily challenge not found');
     }
+    rejectGeneratedStory(story);
 
     const assignment =
       await this.storyRepository.createDailyChallengeAssignment(
@@ -114,102 +158,71 @@ export class DailyChallengeService {
   // =====================
 
   async assignDailyChallengeToAllKids() {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    // Batch fetch all required data upfront
-    const [kids, allStories, allPastAssignments] = await Promise.all([
-      this.storyRepository.findAllKids(),
-      this.storyRepository.findStories({
-        where: { isDeleted: false, isPublished: true },
-      }),
-      this.storyRepository.findAllDailyChallengeAssignments(),
-    ]);
-
-    let totalAssigned = 0;
-
-    for (const kid of kids) {
-      let kidAge = 0;
-      if (kid.ageRange) {
-        const match = kid.ageRange.match(/(\d+)/);
-        if (match) kidAge = parseInt(match[1], 10);
-      }
-
-      // Filter stories by age from pre-fetched data
-      const stories = allStories.filter(
-        (s) =>
-          (s.ageMin === null || s.ageMin <= kidAge) &&
-          (s.ageMax === null || s.ageMax >= kidAge),
-      );
-
-      if (stories.length === 0) continue;
-
-      // Filter past assignments for this kid from pre-fetched data
-      const pastAssignments = allPastAssignments.filter(
-        (a) => a.kidId === kid.id,
-      );
-
-      const usedStoryIds = new Set(
-        pastAssignments.map(
-          (a: DailyChallengeAssignment & { challenge: DailyChallenge }) =>
-            a.challenge.storyId,
-        ),
-      );
-
-      const availableStories = stories.filter(
-        (s: { id: string }) => !usedStoryIds.has(s.id),
-      );
-      const storyPool =
-        availableStories.length > 0 ? availableStories : stories;
-      const story = storyPool[Math.floor(Math.random() * storyPool.length)];
-
-      const wordOfTheDay = story.title;
-      const description = story.description ?? '';
-      const meaning = description
-        ? description.split('. ')[0] + (description.includes('.') ? '.' : '')
-        : '';
-
-      let challenge =
-        await this.storyRepository.findDailyChallengeByStoryAndDate(
-          story.id,
-          today,
-        );
-
-      if (!challenge) {
-        challenge = await this.storyRepository.createDailyChallenge({
-          story: { connect: { id: story.id } },
-          challengeDate: today,
-          wordOfTheDay,
-          meaning,
-        });
-      }
-
-      // Check if assignment exists from pre-fetched data
-      const existingAssignment = allPastAssignments.find(
-        (a) => a.kidId === kid.id && a.challengeId === challenge.id,
-      );
-
-      if (!existingAssignment) {
-        await this.storyRepository.createDailyChallengeAssignment(
-          kid.id,
-          challenge.id,
-        );
-        this.logger.log(
-          `Assigned story '${story.title}' to kid '${kid.name ?? kid.id}' for daily challenge.`,
-        );
-        totalAssigned++;
-      }
-    }
-
-    this.logger.log(
-      `Daily challenge assignment complete. Total assignments: ${totalAssigned}`,
+    const today = startOfUtcDay(new Date());
+    const outcome = await this.storyRepository.inDailyChallengeDay(
+      today,
+      async (day) => {
+        const challenge = await this.findOrCreateChallenge(day, today);
+        const assigned = challenge
+          ? await day.assignToKidsWithoutVisibleChallenge(challenge.id)
+          : 0;
+        const failed = await day.countKidsWithoutVisibleChallenge();
+        return { assigned, failed };
+      },
     );
+    this.logger.log(
+      `Daily challenge for ${today.toISOString()}: ${outcome.assigned} new assignments, ${outcome.failed} kids without one`,
+    );
+    return outcome;
   }
 
-  @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT)
+  @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT, { timeZone: 'UTC' })
   async handleDailyChallengeAssignment() {
-    await this.assignDailyChallengeToAllKids();
-    this.logger.log('Daily challenges assigned to all kids at midnight');
+    try {
+      const { failed } = await this.assignDailyChallengeToAllKids();
+      if (failed === 0) return;
+    } catch (error) {
+      this.logger.warn(
+        `Daily challenge run failed, retrying once: ${(error as Error).message}`,
+      );
+    }
+    const { failed } = await this.assignDailyChallengeToAllKids();
+    if (failed > 0) {
+      this.logger.error(`${failed} kids have no daily challenge after a retry`);
+    }
+  }
+
+  private async findOrCreateChallenge(
+    day: DailyChallengeDay,
+    challengeDate: Date,
+  ): Promise<DailyChallenge | null> {
+    const active = await day.findActiveChallenges();
+    if (active.length > 0) {
+      const eligible = active.find(
+        ({ story }) =>
+          story.isPublished && !story.isDeleted && !isGeneratedStory(story),
+      );
+      if (!eligible) {
+        this.logger.warn(
+          `Daily challenge ${active[0].id} has no published catalogue story; no replacement is created`,
+        );
+      }
+      return eligible ?? null;
+    }
+
+    const story = await day.findNextStory();
+    if (!story) {
+      this.logger.warn(
+        'No published catalogue story available for the daily challenge',
+      );
+      return null;
+    }
+    return day.createChallenge({
+      storyId: story.id,
+      challengeDate,
+      wordOfTheDay: story.title,
+      meaning: firstSentence(story.description ?? ''),
+    });
   }
 
   // =====================
@@ -220,10 +233,8 @@ export class DailyChallengeService {
     const kid = await this.storyRepository.findKidById(kidId);
     if (!kid) throw new NotFoundException('Kid not found');
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const tomorrow = new Date(today);
-    tomorrow.setDate(today.getDate() + 1);
+    const today = startOfUtcDay(new Date());
+    const tomorrow = new Date(today.getTime() + DAY_MS);
 
     const assignment =
       await this.storyRepository.findTodaysDailyChallengeAssignment(
@@ -244,8 +255,7 @@ export class DailyChallengeService {
     const kid = await this.storyRepository.findKidById(kidId);
     if (!kid) throw new NotFoundException('Kid not found');
 
-    const weekEnd = new Date(weekStart);
-    weekEnd.setDate(weekStart.getDate() + 7);
+    const weekEnd = new Date(weekStart.getTime() + 7 * DAY_MS);
 
     const assignments =
       await this.storyRepository.findWeeklyDailyChallengeAssignments(

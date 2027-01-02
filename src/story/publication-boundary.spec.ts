@@ -6,7 +6,12 @@ import { PrismaStoryCoreRepository } from './repositories/prisma-story-core.repo
 import { PrismaStoryRecommendationRepository } from './repositories/prisma-story-recommendation.repository';
 
 const visibleStory = { isDeleted: false, isPublished: true };
-const story = (isPublished: boolean) => ({ id: 's1', isPublished });
+const story = (isPublished: boolean) => ({
+  id: 's1',
+  isPublished,
+  aiGenerated: false,
+  creatorKidId: null,
+});
 
 describe('publication boundary on daily challenge, restriction and recommendation paths', () => {
   describe('DailyChallengeService.setDailyChallenge', () => {
@@ -20,7 +25,7 @@ describe('publication boundary on daily challenge, restriction and recommendatio
     const build = (found: unknown) => {
       const repo = {
         findStoryById: jest.fn().mockResolvedValue(found),
-        createDailyChallenge: jest.fn().mockResolvedValue({ id: 'c1' }),
+        inDailyChallengeDay: jest.fn().mockResolvedValue({ id: 'c1' }),
       };
       return { repo, service: new DailyChallengeService(repo as never) };
     };
@@ -30,7 +35,7 @@ describe('publication boundary on daily challenge, restriction and recommendatio
       await expect(service.setDailyChallenge(dto)).resolves.toEqual({
         id: 'c1',
       });
-      expect(repo.createDailyChallenge).toHaveBeenCalledTimes(1);
+      expect(repo.inDailyChallengeDay).toHaveBeenCalledTimes(1);
     });
 
     it('rejects an unpublished story with the not-found error', async () => {
@@ -38,7 +43,7 @@ describe('publication boundary on daily challenge, restriction and recommendatio
       await expect(service.setDailyChallenge(dto)).rejects.toThrow(
         new NotFoundException('Story not found'),
       );
-      expect(repo.createDailyChallenge).not.toHaveBeenCalled();
+      expect(repo.inDailyChallengeDay).not.toHaveBeenCalled();
     });
 
     it('rejects a deleted or missing story', async () => {
@@ -46,7 +51,7 @@ describe('publication boundary on daily challenge, restriction and recommendatio
       await expect(service.setDailyChallenge(dto)).rejects.toThrow(
         new NotFoundException('Story not found'),
       );
-      expect(repo.createDailyChallenge).not.toHaveBeenCalled();
+      expect(repo.inDailyChallengeDay).not.toHaveBeenCalled();
     });
   });
 
@@ -132,6 +137,7 @@ describe('publication boundary on daily challenge, restriction and recommendatio
       await repo.findTodaysDailyChallengeAssignment('k1', today, tomorrow);
       expect(findFirst.mock.calls[0][0].where).toEqual({
         kidId: 'k1',
+        isDeleted: false,
         challenge: {
           challengeDate: { gte: today, lt: tomorrow },
           isDeleted: false,
@@ -144,6 +150,7 @@ describe('publication boundary on daily challenge, restriction and recommendatio
       await repo.findWeeklyDailyChallengeAssignments('k1', today, tomorrow);
       expect(findMany.mock.calls[0][0].where).toEqual({
         kidId: 'k1',
+        isDeleted: false,
         challenge: {
           challengeDate: { gte: today, lt: tomorrow },
           isDeleted: false,
