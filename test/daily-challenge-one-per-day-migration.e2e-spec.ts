@@ -16,10 +16,20 @@ describeDb('one daily challenge per day migration (real Postgres)', () => {
   let database: Awaited<ReturnType<typeof createMigratedDatabase>>;
   let prisma: PrismaClient;
   let storyId: string;
+  let migrationDay: Date;
+
+  const readMigrationDay = async () => {
+    const [{ day }] = await prisma.$queryRaw<{ day: Date }[]>`
+      SELECT ("started_at" AT TIME ZONE 'UTC')::date AS day
+      FROM "_prisma_migrations"
+      WHERE "migration_name" = ${NAME} AND "finished_at" IS NOT NULL`;
+    return day;
+  };
 
   beforeAll(async () => {
     database = await createMigratedDatabase('dc_migration');
     prisma = new PrismaClient({ datasourceUrl: database.url });
+    migrationDay = await readMigrationDay();
     storyId = (
       await prisma.story.create({
         data: {
@@ -45,17 +55,11 @@ describeDb('one daily challenge per day migration (real Postgres)', () => {
   });
 
   const create = (daysAhead: number, hour = 0, isDeleted = false) => {
-    const now = new Date();
     return prisma.dailyChallenge.create({
       data: {
         storyId,
         challengeDate: new Date(
-          Date.UTC(
-            now.getUTCFullYear(),
-            now.getUTCMonth(),
-            now.getUTCDate() + daysAhead,
-            hour,
-          ),
+          migrationDay.getTime() + (daysAhead * 24 + hour) * 3_600_000,
         ),
         wordOfTheDay: 'w',
         meaning: 'm',
@@ -111,6 +115,8 @@ describeDb('one daily challenge per day migration (real Postgres)', () => {
       await prisma.$executeRawUnsafe(statement);
     }
     expect(await indexExists()).toBe(false);
+    [{ day: migrationDay }] = await prisma.$queryRaw<{ day: Date }[]>`
+      SELECT (now() AT TIME ZONE 'UTC')::date AS day`;
     await create(0);
     await create(0, 15);
     await create(1);
@@ -129,5 +135,6 @@ describeDb('one daily challenge per day migration (real Postgres)', () => {
     database.migrate('deploy');
     expect(await indexExists()).toBe(true);
     expect(await prisma.dailyChallenge.count()).toBe(4);
+    migrationDay = await readMigrationDay();
   }, 300_000);
 });
