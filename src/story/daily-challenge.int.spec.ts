@@ -581,6 +581,32 @@ describeDb('daily challenge generation (real Postgres)', () => {
     });
   });
 
+  describe('admin assign', () => {
+    it.each([
+      ['generated', { aiGenerated: true }, false],
+      ['made by a kid', {}, true],
+    ])(
+      'refuses a challenge on a story %s',
+      async (_name, data, withCreator) => {
+        const kidId = await createKid();
+        const storyId = await createStory({
+          ...data,
+          creatorKidId: withCreator ? kidId : null,
+        });
+        const challengeId = await challengeOn(storyId, indexedDay);
+
+        await expect(
+          service.assignDailyChallenge({ kidId, challengeId }),
+        ).rejects.toThrow(
+          new BadRequestException(
+            'A generated story cannot be the daily challenge',
+          ),
+        );
+        expect(await assignments()).toEqual([]);
+      },
+    );
+  });
+
   describe('a removed assignment', () => {
     let kidId: string;
     let challengeId: string;

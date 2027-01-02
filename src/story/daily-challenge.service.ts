@@ -31,6 +31,16 @@ const firstSentence = (text: string) => {
   return rest.length > 0 ? `${first}.` : first;
 };
 
+const rejectGeneratedStory = (
+  story: Parameters<typeof isGeneratedStory>[0],
+) => {
+  if (isGeneratedStory(story)) {
+    throw new BadRequestException(
+      'A generated story cannot be the daily challenge',
+    );
+  }
+};
+
 @Injectable()
 export class DailyChallengeService {
   private readonly logger = new Logger(DailyChallengeService.name);
@@ -49,11 +59,7 @@ export class DailyChallengeService {
     if (!story || !story.isPublished) {
       throw new NotFoundException('Story not found');
     }
-    if (isGeneratedStory(story)) {
-      throw new BadRequestException(
-        'A generated story cannot be the daily challenge',
-      );
-    }
+    rejectGeneratedStory(story);
     return await this.storyRepository.inDailyChallengeDay(
       startOfUtcDay(dto.challengeDate),
       async (day) => {
@@ -106,6 +112,7 @@ export class DailyChallengeService {
     if (!story || !story.isPublished) {
       throw new NotFoundException('Daily challenge not found');
     }
+    rejectGeneratedStory(story);
 
     const assignment =
       await this.storyRepository.createDailyChallengeAssignment(
